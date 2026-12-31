@@ -29,7 +29,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -96,6 +96,9 @@ from .runtime.fpm_memory_observer import (
     audited_release,
 )
 from .types import KVWARM_STRATEGIES
+
+if TYPE_CHECKING:
+    from .selfbench_api import Backend
 
 logger = logging.getLogger(__name__)
 
@@ -1947,13 +1950,19 @@ def _decode_prefix_caching_mode(
     return "disabled"
 
 
-def _sglang_sampling_metadata(
-    plan: FPMCollectionPlan, cell: FPMCell, *, smoke: bool, request_values: dict[str, Any] | None = None
+def _selfbench_sampling_metadata(
+    backend: Backend,
+    plan: FPMCollectionPlan,
+    cell: FPMCell,
+    *,
+    smoke: bool,
+    request_values: dict[str, Any] | None = None,
 ) -> dict[str, int | str | None]:
-    """Record what an SGLang cell was given.
+    """Record what a cell of a backend of the self-benchmark registry was given.
 
-    An SGLang engine captures its own CUDA graph sizes and the launcher reads them from it, so the record holds no
-    vLLM capture count and no host-side axis count. ``request_values`` is what the request of the cell holds
+    The record holds the points file of a plan with one, what the request of the cell holds, and then what
+    the backend says of its own way to sample (``Backend.sampling_facts``). It holds no capture count and no
+    host-side axis count of Dynamo's vLLM worker. ``request_values`` is what the request of the cell holds
     (selfbench_host.py ``request_values``). The two caps of a generated prefill grid are read from it, so the
     record names the caps that the pod is given; a decode cell and a cell with a points file need no values.
     """
@@ -1962,23 +1971,18 @@ def _sglang_sampling_metadata(
     if points is not None:
         metadata["benchmark_points_sha256"] = points[1]
         metadata["requested_point_count"] = len(json.loads(points[0])[cell.workload_kind])
-    if cell.workload_kind != "prefill":
-        # The launcher seeds every decode context through SGLang's radix cache and refuses a run without it. The
-        # cell's command never switches it off.
-        metadata["decode_radix_cache"] = "enabled"
-    elif points is None:
+    if cell.workload_kind == "prefill" and points is None:
         if request_values is None:
             raise ValueError(
                 f"cell {cell.cell_id}: the sampling record of a generated prefill grid is read from the request "
                 "values of the cell, and none were given"
             )
-        # The two caps of the request of the cell. The new-token cap is the cell's token budget
-        # (sglang_backend.py ``read_collector_flags``): the axis holds distinct values up to that budget, so the
-        # cap cuts nothing. A smoke cell keeps the 2 and 2 of _cell_generator_overrides.
+        # The two caps of the request of the cell, which the backend reads from the collector's argument list
+        # (``Backend.read_collector_flags``). A smoke cell keeps the 2 and 2 of _cell_generator_overrides.
         caps = "workload.points.caps."
         metadata["prefill_max_new_token_samples"] = request_values[f"{caps}prefill_new_token_samples"]
         metadata["prefill_max_kv_read_token_samples"] = request_values[f"{caps}prefill_cached_token_samples"]
-        metadata["prefill_new_token_axis_source"] = "sglang_engine_cuda_graph_sizes"
+    metadata.update(backend.sampling_facts(plan, cell, generated=points is None))
     return metadata
 
 
@@ -1994,8 +1998,9 @@ def _configured_sampling_metadata(
 
     # A cell of a backend of the self-benchmark registry records what its request holds. Every other plan, and a
     # plan that names no backend, records the settings of Dynamo's vLLM worker below.
-    if selfbench_backend(getattr(plan, "backend", None)) is not None:
-        return _sglang_sampling_metadata(plan, cell, smoke=smoke, request_values=request_values)
+    selfbench = selfbench_backend(getattr(plan, "backend", None))
+    if selfbench is not None:
+        return _selfbench_sampling_metadata(selfbench, plan, cell, smoke=smoke, request_values=request_values)
     points = _cell_points(plan, cell, smoke=smoke)
     if points is not None:
         metadata: dict[str, int | str | None] = {
@@ -3598,7 +3603,10 @@ def _run_collection_impl(
                 reported = selfbench_host.environment_summary(cell, cell_dir / "raw", archived_overrides)
                 for names in reported.values():
                     logger.warning(
-                        "cell %s: the pod held %s, which the cell does not read", cell.cell_id, ", ".join(names)
+                        "cell %s: the pod held %s, which no cell of the backend %s reads",
+                        cell.cell_id,
+                        ", ".join(names),
+                        selfbench.name,
                     )
             checkpoint["cells"][cell.cell_id] = {
                 **base_record,

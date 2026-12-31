@@ -52,10 +52,15 @@ AUDIT_SCHEMA_VERSION = 1
 RUNTIME_CONTRACT = "sglbench_launcher_seam_v1"
 
 # The files of the pod, in the order the collector stages them flat beside this one
-# (collector/fpm_forward/runner.py): the contract module, which the launcher's modules read the request and
-# write the result with, and then the launcher's own modules.
+# (collector/fpm_forward/runner.py): the modules every backend shares, the contract module among them, which
+# the launcher's modules read the request and write the result with, and then the launcher's own modules.
 LAUNCHER_MODULES = (
+    "selfbench_adapter",
+    "selfbench_artifact",
+    "selfbench_content",
     "selfbench_contract",
+    "selfbench_driver",
+    "selfbench_grid",
     "sglbench_artifact",
     "sglbench_compat",
     "sglbench_content",

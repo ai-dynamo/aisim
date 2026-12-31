@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from collector.fpm_forward.runtime import selfbench_artifact as core_artifact
 from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
 
@@ -928,6 +929,13 @@ def _failed_facts_check():
     return payload
 
 
+def _under_skip(payload):
+    """The request of the result says that a point that fails is skipped, where it said nothing: a result that
+    is not failed holds a skipped point under such a request only."""
+    payload["request"]["measurement"] = {"on_point_failure": "skip"}
+    payload["run"]["request_sha256"] = contract.request_sha256(contract.request_text(payload["request"]))
+
+
 def _skip_last_point(reason, with_state=False):
     def change(payload):
         row = payload["results"].pop()
@@ -936,8 +944,18 @@ def _skip_last_point(reason, with_state=False):
             skipped |= {"state": row["state"], "state_method": row["state_method"], "detail": "three tries"}
         payload["skipped_points"].append(skipped)
         payload["coverage"] |= {"completed_points": 2, "skipped_points": 1}
+        _under_skip(payload)
 
     return change
+
+
+def _partial_with_a_skipped_point():
+    """A run that its time budget ended after it measured its first point and skipped its second."""
+    payload = partial_result()
+    payload["skipped_points"].append({"point": rank_result()["results"][1]["point"], "reason": "samples_disagree"})
+    payload["coverage"]["skipped_points"] = 1
+    _under_skip(payload)
+    return payload
 
 
 def _retired_name_set(payload):
@@ -1107,6 +1125,16 @@ def _own_estimate_method(payload):
         pytest.param(lambda: rank_result(with_gpu_time=True), id="GPU time on every sample"),
         pytest.param(_gpu_clock_result, id="GPU clock"),
         pytest.param(lambda: _changed(rank_result, _skip_last_point("samples_disagree", True)), id="skipped point"),
+        pytest.param(_partial_with_a_skipped_point, id="skipped point in a partial result"),
+        # The two times of a run are held to their order where both name an instant of one kind.
+        pytest.param(
+            lambda: _changed(rank_result, put("run", "completed_at", "2025-12-31T23:10:00-01:00")),
+            id="an end after the start under another offset",
+        ),
+        pytest.param(
+            lambda: _changed(rank_result, put("run", "completed_at", "FAKE: no time")),
+            id="an end that names no instant",
+        ),
         pytest.param(
             lambda: _changed(rank_result, _skip_last_point("fakeengine:recorder_fault")),
             id="skipped on the backend's own reason",
@@ -1169,6 +1197,7 @@ def _skip_every_point(payload):
     payload["skipped_points"] = [{"point": row["point"], "reason": "samples_disagree"} for row in payload["results"]]
     payload["results"] = []
     payload["coverage"] |= {"completed_points": 0, "skipped_points": 3}
+    _under_skip(payload)
 
 
 def _first_point_also_skipped(payload):
@@ -1176,6 +1205,7 @@ def _first_point_also_skipped(payload):
     point = copy.deepcopy(payload["results"][0]["point"])
     payload["skipped_points"].append({"point": point, "reason": "samples_disagree"})
     payload["coverage"]["skipped_points"] = 1
+    _under_skip(payload)
 
 
 def _second_retired_name_is_not_text(payload):
@@ -1288,7 +1318,11 @@ FPM = ("fpms", 0)
         (_merged, drop("files", 1), "result.files: must list every rank file of a run on one node"),
         (_merged, put("files", 0, "bytes", 0), "result.files[0].bytes: must be at least 1"),
         # Which blocks a result must have.
-        (rank_result, drop("engine"), "result.engine: is required"),
+        (
+            rank_result,
+            drop("engine"),
+            "result.engine: is required; only a result that failed before the engine's facts were read may lack it",
+        ),
         (rank_result, drop("protocol"), "result.protocol: is required for a result with points"),
         (rank_result, drop("protocol", "decode"), "result.protocol.decode: is required for a phase the request asks"),
         (partial_result, drop("grid"), "result.grid: is required"),
@@ -1310,6 +1344,27 @@ FPM = ("fpms", 0)
         (rank_result, put("coverage", "completed_points", 2), "result.coverage.completed_points: is 2"),
         (rank_result, _two_expected, "result.coverage: 3 measured and 0 skipped points are more than the 2 expected"),
         (rank_result, _skip_every_point, "result.results: a complete result holds at least one measured point"),
+        # Under ``stop`` a point that fails ends the run, so only a failed result holds a skipped point. A
+        # request that says nothing says ``stop``.
+        (
+            rank_result,
+            both(_skip_last_point("samples_disagree"), put("request", "measurement", "on_point_failure", "stop")),
+            'result.skipped_points: must be empty in a result with the status "complete": the request says '
+            'measurement.on_point_failure "stop", under which a point that fails ends the run',
+        ),
+        (
+            _partial_with_a_skipped_point,
+            drop("request", "measurement"),
+            'result.skipped_points: must be empty in a result with the status "partial": the request says',
+        ),
+        # The end of a run is not before its start: the two times are compared as instants.
+        (
+            rank_result,
+            put("run", "completed_at", "2026-01-01T01:59:59+02:00"),
+            'result.run.completed_at: is "2026-01-01T01:59:59+02:00", before the start of the run, '
+            '"2026-01-01T00:00:00+00:00"',
+        ),
+        # Two times that name no offset are compared as well.
         (
             rank_result,
             put("grid", "missing_phases", ["decode"]),
@@ -1780,13 +1835,13 @@ def test_exit_code_of_every_outcome(status, reason, code):
 )
 def test_result_names_are_the_artifact_module_names(output_path):
     names = contract.result_paths(output_path, 3)
-    assert names["rank_paths"] == [artifact.rank_output_path(output_path, rank) for rank in range(3)]
-    assert names["merged_path"] == artifact.merged_output_path(output_path)
+    assert names["rank_paths"] == [core_artifact.rank_output_path(output_path, rank) for rank in range(3)]
+    assert names["merged_path"] == core_artifact.merged_output_path(output_path)
 
     # The files of another node's ranks: the merged file is named after the first rank file of the node.
     shard = contract.result_paths(output_path, 2, first_rank=2)
-    assert shard["rank_paths"] == [artifact.rank_output_path(output_path, rank) for rank in (2, 3)]
-    assert shard["merged_path"] == artifact.merged_output_path(shard["rank_paths"][0])
+    assert shard["rank_paths"] == [core_artifact.rank_output_path(output_path, rank) for rank in (2, 3)]
+    assert shard["merged_path"] == core_artifact.merged_output_path(shard["rank_paths"][0])
 
     dump = Path(contract.resolved_arguments_path(output_path))
     assert dump.parent == Path(output_path).parent
@@ -1911,8 +1966,12 @@ def _nested(depth):
         # A file the parser follows is held to the nesting limit of a result as it is read.
         (_nested(63), {}, 0, "result: is nested deeper than 65 levels"),
         (lambda ranks, merged: _rewrite(ranks[1], put("surprise", 1)), {}, 1, 'result: unknown key "surprise"'),
+        # A skipped point that the contract takes, under a request that says so in every file of the run.
         (
-            lambda ranks, merged: _rewrite(ranks[0], _skip_last_point("samples_disagree")),
+            lambda ranks, merged: (
+                _rewrite(ranks[1], _under_skip),
+                _rewrite(ranks[0], _skip_last_point("samples_disagree")),
+            ),
             {},
             0,
             "invalid coverage {'expected_points': 3, 'completed_points': 2, 'skipped_points': 1}",
@@ -1961,8 +2020,20 @@ def test_check_results_reads_version_4_alone(tmp_path, versions):
 # Modules of the runtime folder that load with the standard library alone, each with the modules of the folder
 # that it imports.
 MODULES_ALONE = {
+    "selfbench_adapter": [],
+    "selfbench_artifact": ["selfbench_contract"],
+    "selfbench_content": ["selfbench_contract"],
     "selfbench_contract": [],
-    "sglbench_rules": ["selfbench_contract", "sglbench_artifact", "sglbench_compat", "sglbench_grid"],
+    "selfbench_driver": ["selfbench_adapter", "selfbench_artifact", "selfbench_content", "selfbench_contract"],
+    "selfbench_grid": ["selfbench_contract"],
+    "sglbench_rules": [
+        "selfbench_artifact",
+        "selfbench_contract",
+        "selfbench_grid",
+        "sglbench_artifact",
+        "sglbench_compat",
+        "sglbench_grid",
+    ],
 }
 
 _IMPORT_ALONE = """
@@ -1979,6 +2050,8 @@ print("\\n".join(name for name in loaded if name.partition(".")[0] not in sys.st
 @pytest.mark.parametrize("module", MODULES_ALONE)
 @pytest.mark.parametrize("flat", [True, False], ids=["flat, as in the pod", "package module, as on the host"])
 def test_the_module_imports_alone_with_the_standard_library(module, flat):
+    # Every shared module of the pod has a row, so that a new one cannot miss this test.
+    assert {path.stem for path in RUNTIME.glob("selfbench_*.py")} <= set(MODULES_ALONE)
     package = "collector.fpm_forward.runtime."
     path, name = (RUNTIME, module) if flat else (AISIM_ROOT, package + module)
     code = _IMPORT_ALONE.format(path=str(path), runtime=str(RUNTIME), flat=flat, module=name)

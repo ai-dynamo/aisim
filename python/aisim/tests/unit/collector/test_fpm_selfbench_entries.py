@@ -464,7 +464,7 @@ COMMAND_WAY = (
     'python/aisim/collector/README.md gives under "SGLang cells"'
 )
 NO_EFFECT_NOTICE = (
-    "cell {cell_id}: no effect on this cell: K8sConfig.extra_env sets {names}. The cell reads none of them, "
+    "cell {cell_id}: no effect on this cell: K8sConfig.extra_env sets {names}. An SGLang cell reads none of them, "
     "and its result names each one its pod held."
 )
 
@@ -1262,9 +1262,10 @@ def test_the_refresh_of_a_passed_cell_needs_no_variable_that_no_rule_reads(tmp_p
         monkeypatch, ("SGLANG_PRIVATE_SETTING", "synthetic-private-setting"), ("DYN_BENCHMARK_MODE", "abc")
     )
     plan = _campaign_plan(tmp_path, overrides)
-    errors, records, _pods = _campaign(monkeypatch, tmp_path, plan, overrides)
+    errors, records, pods = _campaign(monkeypatch, tmp_path, plan, overrides)
     assert errors == []
     assert {record["status"] for record in records.values()} == {"passed"}
+    requests = {pod.cell.cell_id: pod.request for pod in pods}
 
     monkeypatch.delenv("SGLANG_PRIVATE_SETTING")
     monkeypatch.delenv("DYN_BENCHMARK_MODE")
@@ -1279,7 +1280,8 @@ def test_the_refresh_of_a_passed_cell_needs_no_variable_that_no_rule_reads(tmp_p
     for cell in plan.cells:
         record = records[cell.cell_id]
         assert record["status"] == "passed"
-        assert {key: record[key] for key in _read_from_the_files(cell)} == _read_from_the_files(cell)
+        of_the_run = _read_from_the_files(cell, requests[cell.cell_id])
+        assert {key: record[key] for key in of_the_run} == of_the_run
 
 
 def test_both_calls_of_the_runner_read_the_entries_with_the_smoke_of_the_run(tmp_path, monkeypatch):
@@ -1526,6 +1528,26 @@ def test_the_host_hands_a_backend_the_names_of_the_shell_and_none_of_their_value
     assert MARKER not in repr(entries)
     assert keywords == {"options": plan.options, "capability": plan.capability, "smoke": True}
     assert lines == ("a line",)
+
+
+# The names that the launch of a cell sets itself: fpm_env.sh of a cell exports the value of the launch for each.
+LAUNCH_NAMES = ("FPM_EXITS_WHEN_DONE", "FPM_DISCOVERY", "FPM_RESULT_SCHEMA_VERSION")
+
+
+def _of_the_launch(channel: str, name: str) -> str:
+    """The sentence that refuses a plan for an entry of ``channel`` under a name that the launch sets itself."""
+    return (
+        f"{channel} sets {name}: the launch of a cell sets this variable itself, and no entry changes its value. "
+        "Remove it."
+    )
+
+
+@pytest.mark.parametrize("name", LAUNCH_NAMES)
+def test_a_plan_is_refused_for_an_entry_under_a_name_that_the_launch_of_a_cell_sets_itself(tmp_path, name):
+    # Such an entry would change nothing of the cell, and the operator would not be told: the plan is refused
+    # for it by its channel and its name, in either list of the deployment inputs, and its value is not named.
+    assert _plan_refused(tmp_path, _with_environment((name, MARKER))) == _of_the_launch(EXTRA_ENV, name)
+    assert _plan_refused(tmp_path, _with_worker_environment((name, MARKER))) == _of_the_launch(POD_SPEC, name)
 
 
 @pytest.mark.parametrize("form", ["literal", "reference"])
@@ -1992,7 +2014,8 @@ def test_the_record_of_a_passed_cell_names_what_its_pod_held_and_the_log_says_it
         assert records[cell.cell_id]["status"] == "passed"
         assert records[cell.cell_id]["retired_names_reported"] == left
     assert _held(caplog) == [
-        f"cell {cell.cell_id}: the pod held {FROM_ELSEWHERE}, DYN_BENCH_POOL_TAG, which the cell does not read"
+        f"cell {cell.cell_id}: the pod held {FROM_ELSEWHERE}, DYN_BENCH_POOL_TAG, which no cell of the backend "
+        "sglang reads"
         for cell in plan.cells
     ]
     lines = [record for record in caplog.records if ": the pod held " in record.getMessage()]

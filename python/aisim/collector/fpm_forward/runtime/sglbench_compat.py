@@ -760,7 +760,7 @@ def generate_batch(engine, prompts, rids, max_new_tokens, timeout_seconds) -> li
     call is never sent again.
 
     ``SystemExit`` and ``KeyboardInterrupt`` pass through; the launcher's stop on a signal is a ``SystemExit``
-    (sglbench_launcher.py ``_StopRequested``). SGLang's own SIGTERM handling ends with ``sys.exit(0)`` inside a
+    (selfbench_driver.py ``StopRequested``). SGLang's own SIGTERM handling ends with ``sys.exit(0)`` inside a
     task of the loop (``TokenizerManager.sigterm_watchdog``). By asyncio's rules that would leave the running
     call as ``SystemExit`` too; that path was read and not run.
     """

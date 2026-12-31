@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Any
 
 from .runtime import selfbench_contract
 from .selfbench_api import (
+    ADAPTERS_WITHOUT_POWER,
     CHANNEL_COLLECTOR,
     CHANNEL_EXTRA_ENV,
     CHANNEL_POD_COMMAND,
@@ -70,6 +71,7 @@ if TYPE_CHECKING:
     from .config import FPMCollectionOptions
     from .native_artifact import NativeCollection, SglangPointsSource
     from .planner import FPMCell, FPMCollectionPlan
+    from .runtime.selfbench_contract import BackendRules
     from .selfbench_api import Backend, EntryReading
 
 # A cell of a registry backend runs on one node: ``target.layout.nodes`` of its request, and the node its label
@@ -80,21 +82,27 @@ _NODES = 1
 # not staged into the pod.
 LAUNCH_FILENAME = "launch.json"
 
+# The digest that the archived form of the deployment inputs holds for an entry whose value is 1
+# (``_placeholder_base``).
+_SWITCHED_ON_SHA256 = hashlib.sha256(b"1").hexdigest()
+
 # The one retired name (``selfbench_contract.RETIRED_ENV_NAMES``) that ``collector-runtime-env.sh`` exports.
 # It is a public control of the collector (config.py ``COLLECTION_CONTROL_NAMES``), which that file carries
 # for a cell of every backend. The pod entry point of a registry backend does not read it and reports its name
 # (``selfbench_contract.retired_names_set``).
 _METRIC_PORT_ENV = "DYN_FORWARDPASS_METRIC_PORT"
+# The variable that carries the versions of the result a launch may write. ``fpm_env.sh`` of a cell exports
+# it with the two lifecycle names of a declared launch (``aisim.fpm_contract.FPM_LAUNCH_ENV_VARS``).
+_RESULT_VERSION_ENV = "FPM_RESULT_SCHEMA_VERSION"
+# The sentence that refuses a plan for an entry of the operator under one of those three names
+# (``_launch_entry_problems``).
+_LAUNCH_ENTRY = (
+    "{channel} sets {name}: the launch of a cell sets this variable itself, and no entry changes its value. Remove it."
+)
 # What the mapping of a backend policy may hold for a cell of a registry backend, as a tree of its keys: the
 # deployment block with whatever it holds (None), and the flags that the policy adds to the collector's argument
 # list of the cell.
 _POLICY_KEYS: dict[str, Any] = {"K8sConfig": None, "params": {"agg": {"extra_cli_args": None}}}
-# The line of ``OperatorEntries.notice``: the cell, the list of the deployment inputs and the names of its
-# entries, joined by a comma and a blank.
-_NO_EFFECT_NOTICE = (
-    "cell {cell_id}: no effect on this cell: {channel} sets {names}. The cell reads none of them, and its "
-    "result names each one its pod held."
-)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -111,13 +119,31 @@ class OperatorEntries:
     notice: str | None = None
 
 
+def _as_the_collectors_own(plan: FPMCollectionPlan) -> FPMCollectionPlan:
+    """``plan`` under the backend that the collector's own functions derive the settings of a cell for.
+
+    The collector writes the argument list, the environment and the points of a cell for Dynamo's vLLM worker
+    (runner.py ``_cell_generator_overrides`` and ``_cell_points``), and takes another branch for a plan of a
+    registry backend. The host reads what the request of a cell holds from those settings, so it hands the
+    functions the plan under the backend they are written for. Nothing else of the plan is changed.
+    """
+    return dataclasses.replace(plan, backend="vllm")
+
+
 def _placeholder_base(generator_overrides: dict[str, Any]) -> dict[str, Any]:
     """The deployment inputs of the campaign in their archived form, with a placeholder for each private entry.
 
     It is the base that runner.py ``_render_cell`` hands to ``_cell_generator_overrides`` when it renders
-    without the caller's environment (``resolve_environment=False``): an entry that the archive holds as a
-    reference to a variable of the caller gets a value made of its name and the digest of its value. The
-    base therefore needs no private value, and every process that holds the inputs builds the same one.
+    without the caller's environment (``resolve_environment=False``), with one difference: an entry that the
+    archive holds as a reference to a variable of the caller gets a value made of its name and the digest of
+    its value. The base therefore needs no private value, and every process that holds the inputs builds the
+    same one.
+
+    The difference is the switch of an adapter that runs without a power window
+    (``selfbench_api.ADAPTERS_WITHOUT_POWER``).
+    The collector reads the value of such an entry: with the value 1 the cell gets no window. The digest of
+    the archive says whether the value is 1, so such an entry gets the value 1 here and not the placeholder,
+    and the settings of the cell are then those of the bound value.
     """
     from .config import archive_generator_overrides
 
@@ -126,7 +152,10 @@ def _placeholder_base(generator_overrides: dict[str, Any]) -> dict[str, Any]:
         if "value_from_env" in item:
             name, digest = item["name"], item["value_sha256"]
             item.clear()
-            item.update(name=name, value=f"/__aisimulate_environment_reference__/{name}/{digest}")
+            if name in ADAPTERS_WITHOUT_POWER and digest == _SWITCHED_ON_SHA256:
+                item.update(name=name, value="1")
+            else:
+                item.update(name=name, value=f"/__aisimulate_environment_reference__/{name}/{digest}")
     return base
 
 
@@ -261,18 +290,17 @@ def request_values(
     argument list it returns (``read_collector_flags`` of the plan's backend), the model path from its
     ``ServiceConfig`` and the result file from its environment. The power window of the cell is read from
     that list here, for every backend, and is taken out of the list before the backend reads it
-    (``_take_power_window``): a cell whose list holds none measures no power. The base of the call is the archived form
-    of the inputs with a placeholder for each private entry (``_placeholder_base``), and not the inputs
-    resolved from the caller's environment. With one exception, nothing that is read from the returned
-    overrides depends on the value of a private entry, so the values are those of the resolved inputs, and
-    they are equal wherever they are derived: for the sampling record of a cell and for the refresh of that
-    record on a resume, neither of which has the caller's values bound, and for both renders of a cell, the
-    one that binds them and the one that does not. The exception is the power window: the collector gives
-    none to a cell whose inputs hold the switch of one of two adapters of Dynamo's vLLM worker with the
-    value 1, and the value of such an entry is private. With the placeholder the cell has a window, and with
-    the bound value it has none, so the render that binds the values refuses the request
-    (``_hold_request_to_cell``). A backend whose plans can measure power refuses such an entry itself, by
-    its name (``Backend.check_deployment``). A refusal of that call is raised as it is.
+    (``_take_power_window``): a cell whose list holds none measures no power. The base of the call is the
+    archived form of the inputs with a placeholder for each private entry (``_placeholder_base``), and not the
+    inputs resolved from the caller's environment. Nothing that is read from the returned overrides depends
+    on the value of a private entry beyond what that base keeps, so the values are those of the resolved
+    inputs, and they are equal wherever they are derived: for the sampling record of a cell and for the
+    refresh of that record on a resume, neither of which has the caller's values bound, and for both renders
+    of a cell, the one that binds them and the one that does not. One private value is read, for the power
+    window: the collector gives none to a cell whose inputs hold the switch of one of two adapters of
+    Dynamo's vLLM worker with the value 1 (``selfbench_api.ADAPTERS_WITHOUT_POWER``). The base keeps that
+    value, which the digest of the archive tells, so such a cell has no window in the request and in either
+    render. A refusal of that call is raised as it is.
 
     A value comes from the first of these that gives one: what the backend decides by itself
     (``request_facts`` of the backend); the collector's argument list; a field of the plan that the operator
@@ -307,7 +335,7 @@ def request_values(
             f"the request of a cell is built for a backend of the self-benchmark registry, not {plan.backend!r}"
         )
     _hold_policy_keys(backend, cell)
-    as_vllm = dataclasses.replace(plan, backend="vllm")
+    as_vllm = _as_the_collectors_own(plan)
     overrides = runner._cell_generator_overrides(as_vllm, cell, _placeholder_base(generator_overrides), smoke=smoke)
     arguments, power_window = _take_power_window(cell, overrides["params"]["agg"]["extra_cli_args"])
     of_the_list = backend.read_collector_flags(arguments)
@@ -500,6 +528,26 @@ def _without_entries(overrides: dict[str, Any], names: Collection[str]) -> dict[
     return copied
 
 
+def _launch_entry_problems(overrides: Any) -> list[str]:
+    """One sentence for each entry of ``overrides`` under a name that the launch of a cell sets itself.
+
+    The names are the two lifecycle facts of a declared launch (``aisim.fpm_contract.FPM_LAUNCH_ENV_VARS``)
+    and the versions of the result (``_RESULT_VERSION_ENV``). ``fpm_env.sh`` of a cell exports the value of
+    the launch for each, so an entry under one changes nothing of the cell: an entry of
+    ``K8sConfig.extra_env`` reaches the worker environment and is exported over, and the Generator refuses
+    the render of a cell for an entry of the pod spec. The sentences stand in the order of the entries,
+    those of ``K8sConfig.extra_env`` first, each once, and none holds a value.
+    """
+    from aisim.fpm_contract import FPM_LAUNCH_ENV_VARS
+
+    names = (*FPM_LAUNCH_ENV_VARS, _RESULT_VERSION_ENV)
+    deployment = _block(overrides, "K8sConfig")
+    container = _block(_block(deployment, "worker_extra_pod_spec"), "mainContainer")
+    found = [(CHANNEL_EXTRA_ENV, name) for name in _entry_names(deployment.get("extra_env")) if name in names]
+    found += [(CHANNEL_POD_SPEC, name) for name in _entry_names(container.get("env")) if name in names]
+    return [_LAUNCH_ENTRY.format(channel=channel, name=name) for channel, name in dict.fromkeys(found)]
+
+
 def check_plan_entries(
     backend: Backend,
     *,
@@ -513,7 +561,11 @@ def check_plan_entries(
 
     ``planner.build_collection_plan`` calls this for a plan of a registry backend after every other check of
     the plan, with the options and the capability profile of the plan, the deployment inputs of the campaign,
-    the environment of the collector process and whether the start is a smoke run. The variables are:
+    the environment of the collector process and whether the start is a smoke run.
+
+    First, an entry of the deployment inputs under a name that the launch of a cell sets itself refuses the
+    plan, for every backend (``_launch_entry_problems``): the cell would run with the value of the launch,
+    and the operator would not be told. Then the backend is handed the variables below:
 
     - the entries of the deployment inputs under a retired name (``_entries_of``): a literal with its text, a
       reference to a variable of the caller without a value, which is not read for a plan;
@@ -529,9 +581,12 @@ def check_plan_entries(
     with it (``operator_entries``).
 
     Returns the lines of the backend that name the entries without an effect (``Backend.check_plan_entries``),
-    for the caller to print. Raises ``ValueError`` with the refusal of the backend, which names every refused
-    entry by its channel and its name, and no value.
+    for the caller to print. Raises ``ValueError`` with the sentences of the first step, or else with the
+    refusal of the backend; either names every refused entry by its channel and its name, and no value.
     """
+    problems = _launch_entry_problems(generator_overrides or {})
+    if problems:
+        raise ValueError(" ".join(problems))
     entries = _entries_of(generator_overrides or {})
     if options.executor == "slurm":
         given = {entry.name for entry in entries if entry.channel == CHANNEL_EXTRA_ENV}
@@ -583,6 +638,10 @@ def operator_entries(
        the collector takes for no backend. A backend that leaves an entry undecided in this reading, where
        every entry holds its value, is refused by the names of those entries.
 
+    A reading that names one of the two warm-up names (config.py ``FPM_KV_WARMUP_DEFAULTS``) as without an
+    effect is refused, in either pass: the render of a cell sends neither name to the pod, so an entry under
+    one is taken into the request or the cell is refused for it (``Backend.read_cell_entries``).
+
     The result holds what the entries give the request (``entries`` of ``request_values``), and the
     deployment inputs that the request and the render of the cell work from: the given object where no entry
     is taken, and else a copy without the taken entries, so that no variable of the pod carries a value that
@@ -598,7 +657,7 @@ def operator_entries(
     entry by its channel and its name, and no value.
     """
     from . import runner
-    from .config import archive_generator_overrides, resolve_archived_generator_overrides
+    from .config import FPM_KV_WARMUP_DEFAULTS, archive_generator_overrides, resolve_archived_generator_overrides
     from .planner import BackendPolicy
 
     _hold_policy_keys(backend, cell)
@@ -617,7 +676,7 @@ def operator_entries(
         )
         of_the_cell = dataclasses.replace(cell, backend_policy=without)
     overrides = runner._cell_generator_overrides(
-        dataclasses.replace(plan, backend="vllm"),
+        _as_the_collectors_own(plan),
         of_the_cell,
         _placeholder_base(_without_entries(generator_overrides, retired)),
         smoke=smoke,
@@ -628,7 +687,17 @@ def operator_entries(
 
     def read(values: Mapping[str, str] | None = None) -> EntryReading:
         entries = [*_entries_of(generator_overrides, values), *_entries_of(of_the_policy, policy=True)]
-        return backend.read_cell_entries(entries, plan=plan, cell=cell, collector_fields=collector_fields)
+        reading = backend.read_cell_entries(entries, plan=plan, cell=cell, collector_fields=collector_fields)
+        not_sent = sorted(set(FPM_KV_WARMUP_DEFAULTS).intersection(reading.ignored))
+        if not_sent:
+            # The render sends neither warm-up name to the pod, so an entry under one is taken or refused.
+            raise ValueError(
+                f"cell {cell.cell_id}: the backend {backend.name} reported "
+                + ", ".join(not_sent)
+                + f" of {CHANNEL_EXTRA_ENV} as without an effect, and the pod of a cell is sent neither warm-up "
+                "name: a backend takes an entry under one or refuses the cell for it"
+            )
+        return reading
 
     reading = read()
     without_effect: list[str] = []
@@ -661,9 +730,7 @@ def operator_entries(
         inputs = _without_entries(generator_overrides, reading.consumed)
     notice = None
     if without_effect:
-        notice = _NO_EFFECT_NOTICE.format(
-            cell_id=cell.cell_id, channel=CHANNEL_EXTRA_ENV, names=", ".join(without_effect)
-        )
+        notice = backend.entries_notice(cell, CHANNEL_EXTRA_ENV, without_effect)
     return OperatorEntries(request_values=reading.request_values, generator_overrides=inputs, notice=notice)
 
 
@@ -741,9 +808,7 @@ def _startup_environment(
     validated = archive_generator_overrides(public_deployment)
     if any("value_from_env" in item for item in validated["K8sConfig"]["extra_env"]):
         raise ValueError("public startup contains a private deployment input")
-    generated = runner._cell_generator_overrides(
-        dataclasses.replace(plan, backend="vllm"), cell, public_deployment, smoke=smoke
-    )
+    generated = runner._cell_generator_overrides(_as_the_collectors_own(plan), cell, public_deployment, smoke=smoke)
     exports = []
     for item in generated["K8sConfig"]["extra_env"]:
         name, value = item["name"], item["value"]
@@ -893,9 +958,7 @@ def render_cell(
         if resolve_environment
         else _placeholder_base(generator_overrides)
     )
-    overrides = runner._cell_generator_overrides(
-        dataclasses.replace(plan, backend="vllm"), cell, rendering, smoke=smoke
-    )
+    overrides = runner._cell_generator_overrides(_as_the_collectors_own(plan), cell, rendering, smoke=smoke)
     arguments = overrides["params"]["agg"]["extra_cli_args"]
     # The Generator's FPM target takes no argument list beside a declared launch: the command of the launch is
     # the whole command.
@@ -1115,7 +1178,43 @@ _REFUSALS = {
         "the measured points differ from the {phase} points of the frozen manifest (batch_size, "
         "total_prefill_tokens, total_kv_read_tokens): missing {missing}, unexpected {unexpected}"
     ),
+    "limits_restated": (
+        "rank result {rank}: the engine block of the result states a limit of the rank with two values: {differences}"
+    ),
+    "prompt_above_context": (
+        "rank result {rank}: engine.native.limits.max_req_input_len of the result is {found}, which is not below "
+        "engine.limits.context_length, {context}"
+    ),
+    # The points of a result against the grid rules of the backend: its text is one of those below.
+    "grid": "the result files of cell {cell_id} in {folder} do not hold the points of their grid: {error}",
+    "grid_request": (
+        "rank result {rank}: grid.inputs of the result is not what the request of the cell and "
+        "engine.native.limits of the result give: they differ in {keys}"
+    ),
+    "grid_request_inputs": (
+        "rank result {rank}: no grid inputs follow from the request of the cell and engine.native.limits of the "
+        "result: {error}"
+    ),
+    "grid_inputs": (
+        "rank result {rank}: the grid rules {rules!r} version {version!r} plan no grid from grid.inputs of the "
+        "result: {error}"
+    ),
+    "grid_rerun": (
+        "rank result {rank}: grid.{key} is {found!r}, and the grid rules {rules!r} version {version!r} give "
+        "{expected!r} for grid.inputs of the result"
+    ),
+    "grid_points": (
+        "rank result {rank}: results[] does not hold the points that the grid rules {rules!r} version "
+        "{version!r} plan from grid.inputs of the result: {problem}"
+    ),
 }
+
+# How many differing fields a refusal names of a request echo that is not the request of the cell.
+_SHOWN_FIELDS = 5
+# The keys of the ``grid`` block of a result that the grid rules of a backend give again for the inputs of the
+# block. The block also names its rule set, which the contract validator holds to the rules of the backend, and
+# its inputs.
+_GRID_KEYS = ("digest", "source", "expected_points", "missing_phases", "excluded")
 
 # The word of ``NativePointMeasurement.kv_seed_regime`` for the state of a row, by the phase of its point.
 # These are the words Dynamo's vLLM producer writes for the stamp that the contract ties to each state
@@ -1136,7 +1235,8 @@ def refusal(name: str, /, **values: Any) -> str:
     alone, so a text may name a value ``name`` of its own. Every refusal of
     ``validate_collection`` and ``require_results`` and of the evidence check of a backend is worded here, so
     two refusals of one cause have one text. ``validate_collection`` puts an evidence refusal into the text
-    ``evidence`` and a refusal of the contract validator into the text ``contract``.
+    ``evidence``, a refusal of the contract validator into the text ``contract`` and a refusal of the points
+    of a result (``hold_grid``) into the text ``grid``.
     """
     text = _REFUSALS.get(name)
     if text is None:
@@ -1339,6 +1439,171 @@ def environment_summary(cell: FPMCell, raw_root: Path, generator_overrides: Any)
     return {"retired_names_reported": left} if left else {}
 
 
+def _differing_fields(left: Any, right: Any, path: str = "") -> list[str]:
+    """The fields in which two request documents differ, by their dotted names, in sorted order.
+
+    Two values are the same when their JSON text is, so 1 and 1.0 differ, as they do in the text of a
+    request file (``selfbench_contract.request_text``). A block that only one document has is one field.
+    """
+    if isinstance(left, dict) and isinstance(right, dict):
+        fields: list[str] = []
+        for key in sorted(set(left) | set(right)):
+            name = f"{path}.{key}" if path else str(key)
+            if key not in left or key not in right:
+                fields.append(name)
+            else:
+                fields.extend(_differing_fields(left[key], right[key], name))
+        return fields
+    same = json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+    return [] if same else [path or "the whole document"]
+
+
+def hold_evidence(evidence: CellEvidence, cell: FPMCell) -> None:
+    """Refuse the results of a collected cell that are not those of the request and the launch of the cell.
+
+    This is what a cell of every backend is held to, before the evidence check of its backend
+    (``Backend.validate_evidence``). ``evidence`` holds rank results that the contract validator accepted
+    with the rules of the backend, so every result agrees with the request it echoes. What is held, in this
+    order, each with a text of ``refusal``:
+
+    - Every rank result echoes the request file of the cell folder, and its ``run.request_sha256`` is the
+      digest of the bytes of that file.
+    - ``engine.argv`` of every rank result is the argument list in the record of the launch. Nothing else
+      holds an argument of the engine that no fact rule of the backend reads.
+    - The request is that of the cell, and that of the plan and of the attempt where the caller names them.
+    - The request measures the phase of the cell, in the layout of the cell and under its KV-cache label.
+      The rows of the cell are published under the cell's own layout and label.
+    - ``engine.version`` of every rank result is the release that the provenance file of the pod records
+      as installed.
+
+    A result that is refused raises ``ValueError``; ``validate_collection`` puts its text into the text
+    ``evidence``.
+    """
+    from .config import PARALLEL_AXES
+
+    staged = evidence.request
+    for rank, result in enumerate(evidence.rank_results):
+        differing = _differing_fields(result["request"], staged)
+        if differing:
+            fields = ", ".join(differing[:_SHOWN_FIELDS]) + (" and more" if len(differing) > _SHOWN_FIELDS else "")
+            raise ValueError(refusal("echo", rank=rank, request_file=REQUEST_FILENAME, fields=fields))
+        found = result["run"]["request_sha256"]
+        if found != evidence.request_sha256:
+            raise ValueError(
+                refusal(
+                    "request_digest",
+                    rank=rank,
+                    found=found,
+                    request_file=REQUEST_FILENAME,
+                    expected=evidence.request_sha256,
+                )
+            )
+    rendered = list(evidence.engine_argv)
+    for rank, result in enumerate(evidence.rank_results):
+        if result["engine"]["argv"] != rendered:
+            raise ValueError(
+                refusal(
+                    "argv", rank=rank, found=result["engine"]["argv"], expected=rendered, launch_file=LAUNCH_FILENAME
+                )
+            )
+
+    request = selfbench_contract.read_request(staged)
+    run = request["run"]
+    identity = (
+        ("cell_id", run["cell_id"], cell.cell_id),
+        ("plan", run["plan_sha256"], evidence.plan_sha256),
+        ("attempt", run["attempt_id"], evidence.attempt_id),
+    )
+    for name, found, expected in identity:
+        if expected is not None and found != expected:
+            raise ValueError(refusal(name, found=found, expected=expected))
+    phases = request["workload"]["phases"]
+    if phases != [cell.workload_kind]:
+        raise ValueError(refusal("phases", found=" and ".join(phases), expected=cell.workload_kind))
+    layout = {axis: request["target"]["layout"][axis] for axis in PARALLEL_AXES}
+    of_the_cell = {axis: getattr(cell.topology, axis) for axis in PARALLEL_AXES}
+    if layout != of_the_cell:
+        raise ValueError(refusal("layout", found=layout, expected=of_the_cell))
+    if request["engine"]["kv_cache_dtype"] != cell.kv_cache_dtype:
+        raise ValueError(refusal("kv_label", found=request["engine"]["kv_cache_dtype"], expected=cell.kv_cache_dtype))
+
+    for rank, result in enumerate(evidence.rank_results):
+        if result["engine"]["version"] != evidence.runtime_version:
+            raise ValueError(
+                refusal("release", rank=rank, found=result["engine"]["version"], expected=evidence.runtime_version)
+            )
+
+
+def _planned_text(point: Mapping[str, Any]) -> str:
+    """The JSON text of what the grid rules plan of a point: the point without the stamps of its cached state."""
+    reasons = [reason for reason in point["sample_reasons"] if reason not in selfbench_contract.STATE_STAMPS]
+    return json.dumps({**point, "sample_reasons": reasons}, sort_keys=True)
+
+
+def hold_grid(rules: BackendRules, rank_results: Sequence[Mapping[str, Any]]) -> None:
+    """Refuse rank results whose points are not those that the grid rules plan from the inputs they record.
+
+    The pod plans the points of a run with the grid function of the rules of its backend and records the
+    inputs of that call as ``grid.inputs`` (``selfbench_contract.BackendRules.grid``). The function is pure,
+    so the host runs it again on those inputs, for every rank result. What is held, in this order, each with
+    a text of ``refusal``:
+
+    - The function plans a grid from the inputs. Whatever it raises refuses the result: the inputs are
+      what a file says, and the class of an error of this validation says what a resume does with the cell.
+    - The digest, the source, the number of points, the phases without a point and the regions left out
+      that the function gives are those of the ``grid`` block, compared as JSON text.
+    - Every row of ``results[]`` holds the planned point of its id, as JSON text, no id stands in two
+      rows, and no planned point is without a row. The order of the rows is not held: it is that of the run.
+      Neither are the stamps of the cached state of a point (``selfbench_contract.STATE_STAMPS`` among its
+      ``sample_reasons``): they say how the run made that state, and the contract validator holds them
+      against the state of the row.
+
+    ``rank_results`` are complete results that the contract validator accepted with ``rules``, so the block
+    names this rule set. Not held here: that the inputs are those of the request of the cell and of the
+    limits the engine reported. How a request gives the inputs of a grid function is the backend's, so that
+    is held by its evidence check, which runs before this one (``Backend.validate_evidence``; for SGLang,
+    sglang_backend.py). A result that is refused raises ``ValueError``; ``validate_collection`` puts its text
+    into the text ``grid``.
+    """
+    named = {"rules": rules.name, "version": rules.version}
+    for rank, result in enumerate(rank_results):
+        block = result["grid"]
+        try:
+            planned = rules.grid(copy.deepcopy(block["inputs"]))
+            given = {key: json.dumps(planned[key], sort_keys=True) for key in _GRID_KEYS}
+            points = {point["benchmark_id"]: _planned_text(point) for point in planned["points"]}
+        except Exception as error:
+            problem = str(error) if type(error) is ValueError else f"{type(error).__name__}: {error}"
+            raise ValueError(refusal("grid_inputs", rank=rank, error=problem, **named)) from error
+        for key in _GRID_KEYS:
+            if json.dumps(block[key], sort_keys=True) != given[key]:
+                raise ValueError(
+                    refusal("grid_rerun", rank=rank, key=key, found=block[key], expected=planned[key], **named)
+                )
+        problem = None
+        seen: set[Any] = set()
+        for index, row in enumerate(result["results"]):
+            point = row["point"]
+            benchmark_id = point["benchmark_id"]
+            if benchmark_id not in points:
+                problem = f"results[{index}] has the id {benchmark_id!r}, and no planned point has it"
+            elif benchmark_id in seen:
+                problem = f"results[{index}] has the id {benchmark_id!r} of an earlier row"
+            elif _planned_text(point) != points[benchmark_id]:
+                problem = (
+                    f"results[{index}] holds the point {_planned_text(point)}, and the planned point of its id "
+                    f"is {points[benchmark_id]}"
+                )
+            if problem is not None:
+                break
+            seen.add(benchmark_id)
+        if problem is None and len(seen) != len(points):
+            missing = sorted(benchmark_id for benchmark_id in points if benchmark_id not in seen)
+            problem = f"no row holds the planned points with the ids {missing}"
+        if problem is not None:
+            raise ValueError(refusal("grid_points", rank=rank, problem=problem, **named))
+
+
 def validate_collection(
     backend: Backend,
     cell: FPMCell,
@@ -1375,8 +1640,11 @@ def validate_collection(
        (``selfbench_contract.validate_rank_set``), each file holds the rank its name stands for, and the
        merged file is theirs (``validate_merged``, with the digest and the size of each rank file taken
        from the bytes that were parsed). A cell without its merged file is refused.
-    6. The evidence check of the backend (``Backend.validate_evidence``): the results against the request
-       file, the record of the launch, the cell and what the caller holds of the plan.
+    6. The results against the request file, the record of the launch, the cell and what the caller holds
+       of the plan: what a cell of every backend is held to (``hold_evidence``), and then the evidence check
+       of the backend (``Backend.validate_evidence``).
+    7. The points of every rank result against the grid rules of the backend, run again on the inputs that
+       the result records (``hold_grid``).
 
     The class of the error says what a resume does with a passed cell (runner.py, the refresh of a passed cell). A
     file that is missing, that cannot be read as what it is (a result file that holds no JSON object, a request file
@@ -1395,15 +1663,17 @@ def validate_collection(
     a point is the one the results name (``protocol.timing.metric``, one name for the ranks of a run, which
     share a clock), and the collection carries that name (``measurement_metric``).
 
-    7. The power of each point, for a cell whose request asks for a power window. The contract has held
+    8. The power of each point, for a cell whose request asks for a power window. The contract has held
        that every step record of such a cell holds a power block and that no step record of any other cell
-       does, and it has refused a result whose block is not of the shape of the contract, where a collection
-       outside the registry keeps the latency of such a point and drops its power. The blocks of all ranks
-       of a point are then combined by the rules of every collection that measures power
-       (``native_artifact._validate_power`` and ``_point_power_w``): a block is at least the shortest
-       window the collector takes, the ranks together name each GPU of the cell once, they agree on the
-       window, and a decode window holds its latency on every rank. A point whose window a rank reports as
-       unavailable, or whose decode latency drifted, keeps its latency and has no power. The collection
+       does, and it has refused a result whose block is not of the shape of the contract. It does not hold
+       the step times of a block (``step_wall_times_s``): they are read here, as in a collection outside
+       the registry. The blocks of all ranks of a point are then combined by the rules of every collection
+       that measures power (``native_artifact._validate_power`` and ``_point_power_w``): a block is at
+       least the shortest window the collector takes, the ranks together name each GPU of the cell once,
+       they agree on the window, and a decode window holds its latency on every rank. A point whose window
+       a rank reports as unavailable, whose decode latency drifted, or whose decode step times are no list
+       of one time above zero for each step of the window keeps its latency and has no power
+       (``latency_evidence_invalid``); the step times of a prefill point are not read. The collection
        says that it carries power (``NativeCollection.powered``), and ``power_w`` of each point is its mean
        power per GPU in watts or None. One line of the log says for how many points of the cell power was
        measured and why the others have none.
@@ -1504,7 +1774,8 @@ def validate_collection(
         coverage = payload.get("coverage")
         skipped = coverage.get("skipped_points") if isinstance(coverage, dict) else None
         if payload.get("skipped_points") != [] or type(skipped) is not int or skipped != 0:
-            # The contract takes a complete result with a skipped point; the gate and the host do not.
+            # The contract takes a complete result with a skipped point where the request says ``skip``; the
+            # gate and the host take none.
             raise _InvalidGlmMeasurement(refusal("skipped", path=path))
     payloads = [payload for _path, payload, _data in read]
     try:
@@ -1538,9 +1809,14 @@ def validate_collection(
         measures_power=expected_power,
     )
     try:
+        hold_evidence(evidence, cell)
         backend.validate_evidence(evidence, cell)
     except ValueError as error:
         raise _InvalidGlmMeasurement(refusal("evidence", cell_id=cell.cell_id, folder=pod, error=error)) from error
+    try:
+        hold_grid(backend.rules, payloads)
+    except ValueError as error:
+        raise _InvalidGlmMeasurement(refusal("grid", cell_id=cell.cell_id, folder=pod, error=error)) from error
 
     # The rank results hold the same points with the same states in one order, and one clock, which names
     # the time they publish (``validate_rank_set``).

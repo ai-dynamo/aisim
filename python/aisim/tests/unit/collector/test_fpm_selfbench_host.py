@@ -548,12 +548,15 @@ def test_a_private_entry_that_run_sh_would_overwrite_is_refused(tmp_path, monkey
     assert sorted(path.name for path in (tmp_path / "cell").iterdir()) == ["fpm_env.sh", "k8s_deploy.yaml", "run.sh"]
 
 
-@pytest.mark.parametrize("name", ["FPM_EXITS_WHEN_DONE", "FPM_DISCOVERY"])
-def test_a_name_of_the_lifecycle_of_a_declared_launch_is_reserved_in_the_pod_spec(tmp_path, monkeypatch, name):
+@pytest.mark.parametrize("name", ["FPM_EXITS_WHEN_DONE", "FPM_DISCOVERY", "FPM_RESULT_SCHEMA_VERSION"])
+def test_a_name_that_the_launch_of_a_cell_sets_itself_is_reserved_in_the_pod_spec(tmp_path, monkeypatch, name):
+    # The plan is made without the entry: a plan with it is refused when it is made
+    # (selfbench_host.py ``check_plan_entries``). This is what the render does with such an entry.
     plan = _plan(tmp_path, monkeypatch)
     cell = _cell(plan, "prefill")
 
-    # The Generator exports the two names through fpm_env.sh for a declared launch and reserves them there.
+    # The Generator exports the names through fpm_env.sh, the two of the lifecycle for a declared launch, and
+    # reserves them there.
     with pytest.raises(ValueError, match=f"^Environment variable {name} is a reserved FPM contract variable$"):
         _render(plan, cell, tmp_path / "pod-spec", _with_worker_environment((name, "0")))
     assert list((tmp_path / "pod-spec").iterdir()) == []
@@ -564,7 +567,7 @@ def test_a_name_of_the_lifecycle_of_a_declared_launch_is_reserved_in_the_pod_spe
     _render(plan, cell, tmp_path / "extra-env", _with_environment((name, "0")), worker_environment=environment)
     assert environment == {name: "0"}
     assert name not in (tmp_path / "extra-env" / "run.sh").read_text()
-    expected = {"FPM_EXITS_WHEN_DONE": "1", "FPM_DISCOVERY": "none"}[name]
+    expected = {"FPM_EXITS_WHEN_DONE": "1", "FPM_DISCOVERY": "none", "FPM_RESULT_SCHEMA_VERSION": "4"}[name]
     assert f"export {name}={expected}" in (tmp_path / "extra-env" / "fpm_env.sh").read_text().splitlines()
 
 
@@ -711,7 +714,7 @@ def test_a_pod_without_entries_of_the_operator_holds_no_retired_name(tmp_path, m
     assert request["target"]["model"]["has_expert_layers"] is (strategy == "dep")
     # What the three settings that a pod of Dynamo's vLLM worker is given as variables stand in for a cell of
     # the registry: the label and the result file in its request, and the cache folder of the dataset left to
-    # the pod, which looks for one by itself (runtime/sglbench_content.py ``dataset_cache_folder``).
+    # the pod, which looks for one by itself (runtime/selfbench_content.py ``dataset_cache_folder``).
     assert (request["run"]["label"], request["run"]["output_path"]) == (
         f"{request['run']['cell_id']}-node0",
         "/results/benchmark.json",
@@ -925,11 +928,12 @@ def test_the_sampling_record_of_a_generated_prefill_grid_holds_the_caps_of_the_r
     def record(cell, smoke=False, **keywords):
         return runner._configured_sampling_metadata(plan, cell, smoke=smoke, **keywords)
 
-    assert record(prefill, request_values=values) == {
-        "prefill_max_new_token_samples": 8192,
-        "prefill_max_kv_read_token_samples": 29,
-        "prefill_new_token_axis_source": "sglang_engine_cuda_graph_sizes",
-    }
+    of_the_request = {"prefill_max_new_token_samples": 8192, "prefill_max_kv_read_token_samples": 29}
+    # What the request holds, and then what the backend says of its own way to sample.
+    assert list(record(prefill, request_values=values).items()) == [
+        *of_the_request.items(),
+        ("prefill_new_token_axis_source", "sglang_engine_cuda_graph_sizes"),
+    ]
     # The record names what the request holds: another cap among the values is the cap of the record.
     assert record(prefill, request_values={**values, new_token_cap: 7})["prefill_max_new_token_samples"] == 7
     assert record(prefill, request_values={**values, cached_cap: 7})["prefill_max_kv_read_token_samples"] == 7

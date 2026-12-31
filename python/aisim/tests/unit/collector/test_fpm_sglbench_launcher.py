@@ -134,7 +134,15 @@ from collector.fpm_forward.selfbench_api import REQUEST_FILENAME
 from collector.fpm_forward.types import ParallelTopology
 
 from .test_fpm_runner import _cell
-from .test_fpm_sglbench_artifact import GATE_ACCEPT, GATE_INVALID, _contract, _gate, _pod, _sglang_plan, _validate
+from .test_fpm_sglbench_artifact import (
+    GATE_ACCEPT,
+    GATE_INVALID,
+    _contract,
+    _gate,
+    _pod,
+    _sglang_plan,
+    _validate,
+)
 from .test_fpm_sglbench_content import PageCacheModel
 from .test_fpm_sglbench_preflight import SOURCES_ENV, seam_rows_not_in_source, sglang_source_roots
 from .test_fpm_sglbench_recorder import FAKE_HOST, FakeTorch
@@ -149,7 +157,10 @@ SGLANG_SOURCES_AT_IMPORT = os.environ.get(SOURCES_ENV)
 if str(RUNTIME) not in sys.path:
     sys.path.append(str(RUNTIME))
 
+import selfbench_artifact as core_artifact
+import selfbench_content as core_content
 import selfbench_contract as contract
+import selfbench_driver as core_driver
 import sglbench_artifact as artifact
 import sglbench_compat as compat
 import sglbench_content as content
@@ -162,7 +173,7 @@ import sglbench_rules as rules
 pytestmark = pytest.mark.unit
 
 # The real writer of the result files. The tests put a wrapper around it that notes when it ran.
-REAL_WRITE_ARTIFACTS = artifact.write_artifacts
+REAL_WRITE_RESULTS = core_artifact.write_results
 # The functions of sglbench_compat the launcher calls, as they are before a test replaces them.
 REAL_COMPAT = {
     name: getattr(compat, name)
@@ -1795,9 +1806,12 @@ def _install_fakes(monkeypatch, world: _FakeWorld, *, real_compat: bool = False,
             world.events.append("clock")
         return world.clock.monotonic()
 
-    # The launcher and the driver read the fake clock in the place of time.monotonic and time.sleep. The
-    # recorder reads the clock of the FAKE scheduler process that is running.
+    # The launcher and the drivers read the fake clock in the place of time.monotonic and time.sleep. The
+    # shared driver also reads the wall clock from its ``time``, which stays the real one. The recorder reads
+    # the clock of the FAKE scheduler process that is running.
     monkeypatch.setattr(launcher, "time", types.SimpleNamespace(monotonic=monotonic, sleep=sleep))
+    wall = {name: getattr(core_driver.time, name) for name in ("strftime", "gmtime")}
+    monkeypatch.setattr(core_driver, "time", types.SimpleNamespace(monotonic=monotonic, sleep=sleep, **wall))
     monkeypatch.setattr(recorder, "time", types.SimpleNamespace(monotonic=world.scheduler_seconds))
     if fake_pids or world.tp_size > 1:
         # Two recorder objects in one process would share a process id and so a log file. Each FAKE scheduler
@@ -1813,11 +1827,11 @@ def _install_fakes(monkeypatch, world: _FakeWorld, *, real_compat: bool = False,
         return
 
     # Not a fake: the real writer of the result files, with a note of when it ran.
-    def noted_write(output_path, rank_payloads):
+    def noted_write(output_path, rank_payloads, backend_rules):
         world.events.append("write")
-        return REAL_WRITE_ARTIFACTS(output_path, rank_payloads)
+        return REAL_WRITE_RESULTS(output_path, rank_payloads, backend_rules)
 
-    monkeypatch.setattr(artifact, "write_artifacts", noted_write)
+    monkeypatch.setattr(core_artifact, "write_results", noted_write)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1841,7 +1855,7 @@ def _process_state(monkeypatch, tmp_path):
         if name.startswith(("DYN_", "SGLANG_", "SGL_", "FPM_", "AISIM_SGLBENCH_")) or name == "HF_HOME":
             monkeypatch.delenv(name)
     monkeypatch.setattr(launcher.urllib.request, "urlopen", _refuse_the_network)
-    monkeypatch.setattr(content, "DEFAULT_DATASET_CACHE_DIR", str(tmp_path / "FAKE-default-cache"))
+    monkeypatch.setattr(core_content, "DEFAULT_DATASET_CACHE_DIR", str(tmp_path / "FAKE-default-cache"))
     # The launcher sets these variables for the life of its process: the first in every launch, the second
     # in a launch with several attention-DP ranks, the third in a launch whose request asks for a power
     # window. Setting and deleting them here makes pytest take the launcher's values out again after the test.
@@ -2547,7 +2561,7 @@ def _tree(directory: Path) -> dict[str, bytes]:
 
 def _assert_no_module_of_the_benchmark_is_replaced() -> None:
     assert all(getattr(compat, name) is real for name, real in REAL_COMPAT.items())
-    assert artifact.write_artifacts is REAL_WRITE_ARTIFACTS
+    assert core_artifact.write_results is REAL_WRITE_RESULTS
     assert launcher.compat is compat and launcher.driver is driver and launcher.recorder is recorder
     assert launcher.artifact is artifact and launcher.grid is grid and driver.content is content
     assert launcher.content is content and launcher.contract is contract and launcher.rules is rules
@@ -2745,7 +2759,7 @@ def test_collector_plan_owns_content_source_despite_inherited_environment(tmp_pa
     retired = {name: value for name, value in started["environ"].items() if name in contract.RETIRED_ENV_NAMES}
     assert retired[ENV_CONTENT] == inherited
 
-    cached = Path(content.DEFAULT_DATASET_CACHE_DIR) / content.DEFAULT_DATASET_URI.rpartition("/")[2]
+    cached = Path(core_content.DEFAULT_DATASET_CACHE_DIR) / core_content.DEFAULT_DATASET_URI.rpartition("/")[2]
     data = json.dumps(_fake_dataset_records()).encode()
     if option == "dataset_text":
         # The request of a plan names no dataset, so the pod reads the default one from its cache folder, which
@@ -2753,7 +2767,7 @@ def test_collector_plan_owns_content_source_despite_inherited_environment(tmp_pa
         # the default dataset, and its digest stands in for the pinned one.
         cached.parent.mkdir()
         cached.write_bytes(data)
-        monkeypatch.setattr(content, "DEFAULT_DATASET_SHA256", _sha256(data))
+        monkeypatch.setattr(core_content, "DEFAULT_DATASET_SHA256", _sha256(data))
 
     # Run the real launcher, driver and recorder against the FAKE SGLang engine with the request file and the
     # arguments of the cell and with every retired name the script left in the environment, and inspect the
@@ -3169,8 +3183,8 @@ def test_exit_code_64_and_no_file_when_the_command_line_or_the_request_cannot_be
     request_path = _write_request(tmp_path / "FAKE-request", document)
     if wrong.endswith("that is its own rank file"):
         # The launch has both faults: the check of the input files would refuse it as well.
-        read = launcher._read_request(str(request_path))["request"]
-        assert launcher._input_problem(read, str(request_path), None) == (
+        read = core_driver.read_request(str(request_path))["request"]
+        assert core_driver.input_problem(read, str(request_path), None) == (
             f"the request file {str(request_path)!r} is one of the result files of the run"
         )
     if wrong == "a file that is not there":
@@ -3392,7 +3406,7 @@ def test_old_rank_files_are_deleted_in_the_directory_the_output_path_reaches(tmp
     for path in (stale, bystander, tmp_path / "b" / "benchmark.json", tmp_path / "b" / "benchmark_merged.json"):
         path.write_text("{}")
 
-    launcher._remove_old_outputs(f"{tmp_path}/a/link/../benchmark.json")
+    core_driver.remove_old_outputs(f"{tmp_path}/a/link/../benchmark.json")
 
     assert sorted(path.name for path in (tmp_path / "b").iterdir()) == ["subdir"]
     assert bystander.exists()
@@ -3593,10 +3607,11 @@ class Refuse:
 
 sys.meta_path.insert(0, Refuse())
 sys.path.append(sys.argv[1])
+import selfbench_driver
 import sglbench_launcher
 
 # No gate polls the files of this test, so the launcher need not stay alive for it.
-sglbench_launcher.FINAL_WAIT_SECONDS = 0.0
+selfbench_driver.FINAL_WAIT_SECONDS = 0.0
 sys.exit(sglbench_launcher.main(sys.argv[2:]))
 """
 
@@ -3806,13 +3821,13 @@ def test_no_signal_changes_anything_once_the_final_write_has_started(tmp_path, m
 
 def test_the_stop_exception_leaves_an_event_loop_and_is_raised_once():
     # asyncio lets only SystemExit and KeyboardInterrupt leave a callback or a task step.
-    assert issubclass(launcher._StopRequested, SystemExit)
-    assert not issubclass(launcher._StopRequested, Exception)
-    stops = launcher._SignalStops()
+    assert issubclass(core_driver.StopRequested, SystemExit)
+    assert not issubclass(core_driver.StopRequested, Exception)
+    stops = core_driver.SignalStops()
     stops.install()
     assert signal.getsignal(signal.SIGTERM) == signal.getsignal(signal.SIGINT)
 
-    with pytest.raises(launcher._StopRequested) as raised:
+    with pytest.raises(core_driver.StopRequested) as raised:
         _deliver(signal.SIGINT)
     assert raised.value.what == "signal SIGINT"
     # The handler disarmed itself: a second signal is noted and does not interrupt the handling of the first.
@@ -4824,7 +4839,7 @@ FAKE_PART_TOKEN = "FAKE0123456789ab"
 
 def _fake_part_name(monkeypatch, cached: object) -> str:
     """Fix the random part of the next part files and return the name of the part file of ``cached``."""
-    monkeypatch.setattr(content.secrets, "token_hex", lambda _bytes: FAKE_PART_TOKEN)
+    monkeypatch.setattr(core_content.secrets, "token_hex", lambda _bytes: FAKE_PART_TOKEN)
     return f"{cached}.{os.getpid()}.{FAKE_PART_TOKEN}.part"
 
 
@@ -4903,7 +4918,7 @@ def test_the_digest_of_the_request_is_compared_with_a_download_and_with_a_cached
 
 
 def test_the_default_dataset_is_dynamos_address_with_its_pinned_digest(tmp_path, monkeypatch):
-    url, pinned = content.DEFAULT_DATASET_URI, content.DEFAULT_DATASET_SHA256
+    url, pinned = core_content.DEFAULT_DATASET_URI, core_content.DEFAULT_DATASET_SHA256
     data = b'[{"FAKE": "these bytes are not the default dataset"}]'
     cache = tmp_path / "cache"
     fake = _fake_download(monkeypatch, data)
@@ -5222,14 +5237,14 @@ def test_a_dataset_file_that_is_replaced_after_it_was_hashed_fails_the_run(tmp_p
     path.write_bytes(b'[{"FAKE": "the file that was hashed"}]')
     hashed = hashlib.sha256(path.read_bytes()).hexdigest()
     replaced = b'[{"FAKE": "the file another launcher put in its place"}]'
-    resolve = content.resolve_dataset
+    resolve = core_content.resolve_dataset
 
     def resolve_then_replace(*args, **kwargs):
         resolved = resolve(*args, **kwargs)
         path.write_bytes(replaced)
         return resolved
 
-    monkeypatch.setattr(content, "resolve_dataset", resolve_then_replace)
+    monkeypatch.setattr(core_content, "resolve_dataset", resolve_then_replace)
 
     failure = _dataset_failure(_dataset_request(tmp_path, uri=str(path)))
 
@@ -6510,27 +6525,27 @@ OUTPUT_NAMES = ["benchmark.json", "benchmark_results.json"]
 @pytest.mark.parametrize("name", OUTPUT_NAMES)
 def test_the_name_of_a_rank_file_is_read_off_the_artifact_module(tmp_path, name):
     output = str(tmp_path / name)
-    head, tail = launcher._rank_file_frame(output)
-    rank_0, merged = launcher._result_paths(output)
-    assert (rank_0, merged) == (output, artifact.merged_output_path(output))
+    head, tail = core_driver.rank_file_frame(output)
+    rank_0, merged = core_driver.result_paths(output)
+    assert (rank_0, merged) == (output, core_artifact.merged_output_path(output))
     for rank in (1, 2, 9, 10, 11, 123, 4096):
         # The file the writer would write for this rank is one the launcher takes for a rank file.
-        written = artifact.rank_output_path(output, rank)
+        written = core_artifact.rank_output_path(output, rank)
         assert Path(written).name == f"{head}{rank}{tail}"
-        assert launcher._is_rank_file_name(Path(written).name, head, tail)
-        assert launcher._is_result_file(output, written)
+        assert core_driver.is_rank_file_name(Path(written).name, head, tail)
+        assert core_driver.is_result_file(output, written)
     # The file of rank 0 and the merged file are result files and have no name of a rank above 0.
     for own in (rank_0, merged):
-        assert launcher._is_result_file(output, own) and not launcher._is_rank_file_name(Path(own).name, head, tail)
+        assert core_driver.is_result_file(output, own) and not core_driver.is_rank_file_name(Path(own).name, head, tail)
     # A name with nothing, or with more than digits, in the place of the rank is none. The last one is a digit
     # of another script, which is no digit of a rank.
     for middle in ("", "0", "01", "007", "1x", chr(0x661)):
-        assert chr(0x661).isdigit() and not launcher._is_rank_file_name(f"{head}{middle}{tail}", head, tail), middle
-    assert not launcher._is_rank_file_name(f"x{head}1{tail}", head, tail)
-    assert not launcher._is_rank_file_name(f"{head}1{tail}x", head, tail)
+        assert chr(0x661).isdigit() and not core_driver.is_rank_file_name(f"{head}{middle}{tail}", head, tail), middle
+    assert not core_driver.is_rank_file_name(f"x{head}1{tail}", head, tail)
+    assert not core_driver.is_rank_file_name(f"{head}1{tail}x", head, tail)
     # The same name in another directory is another file.
-    assert not launcher._is_result_file(output, str(tmp_path / "other" / f"{head}1{tail}"))
-    assert not launcher._is_result_file(output, str(tmp_path / "other" / name))
+    assert not core_driver.is_result_file(output, str(tmp_path / "other" / f"{head}1{tail}"))
+    assert not core_driver.is_result_file(output, str(tmp_path / "other" / name))
 
 
 # ---------------------------------------------------------------------------------------------------------------

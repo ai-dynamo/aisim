@@ -70,8 +70,9 @@ Statuses
                   point or between two points (stop reason ``timeout``).
     ``failed``    the run ended on a failure, with ``error.reason`` from the lists below, or on a stop
                   (reason ``stopped``): stop reason ``signal`` at any time, and ``timeout`` when the time
-                  budget ended the run before its grid existed. A result that failed before the engine was
-                  built may lack ``engine`` and ``grid``.
+                  budget ended the run before its grid existed. A result that failed before the engine's
+                  facts were read may lack ``engine``, and one that failed before its grid was built may
+                  lack ``grid``.
     A grid without a point gives the time budget no result: a partial result leaves points unmeasured, and a
     failed result with the stop reason ``timeout`` has no grid.
 
@@ -90,6 +91,7 @@ Command line
 from __future__ import annotations
 
 import copy
+import datetime
 import hashlib
 import json
 import math
@@ -246,7 +248,9 @@ GC_POLICIES = ("default", "freeze")
 CLOCK_HOST = "host"
 CLOCK_GPU = "gpu"
 CLOCKS = (AUTO, CLOCK_HOST, CLOCK_GPU)
-ON_POINT_FAILURE = ("stop", "skip")
+POINT_FAILURE_STOP = "stop"
+POINT_FAILURE_SKIP = "skip"
+ON_POINT_FAILURE = (POINT_FAILURE_STOP, POINT_FAILURE_SKIP)
 
 # Words of the result.
 STATE_NOT_APPLICABLE = "not_applicable"  # a prefill point without cached tokens and without a stamp: no state
@@ -409,8 +413,8 @@ def environment_record(
 # Value checks. Nothing here repairs or coerces. Every refusal is a ValueError that starts with the key path.
 # ---------------------------------------------------------------------------------------------------------------
 
-_SHA256_HEX_DIGITS = 64
-_LOWER_HEX_DIGITS = frozenset("0123456789abcdef")
+SHA256_HEX_DIGITS = 64
+LOWER_HEX_DIGITS = frozenset("0123456789abcdef")
 _SHOWN_CHARACTERS = 200
 
 
@@ -598,7 +602,7 @@ def _keys(value: dict[str, Any], path: str, required: Any, optional: Any = ()) -
 
 
 def _sha256(value: Any, path: str) -> str:
-    if not isinstance(value, str) or len(value) != _SHA256_HEX_DIGITS or not set(value) <= _LOWER_HEX_DIGITS:
+    if not isinstance(value, str) or len(value) != SHA256_HEX_DIGITS or not set(value) <= LOWER_HEX_DIGITS:
         _fail(path, f"must be the 64 lower-case hexadecimal digits of a SHA-256, got {_shown(value)}")
     return value
 
@@ -1459,16 +1463,24 @@ class BackendRules:
     measurement_env: tuple[str, ...] = ()
 
     def capabilities(self, backend_version: str | None = None) -> dict[str, Any]:
-        """The capability table of the backend, for one release where the releases differ."""
+        """The capability table of the backend, for one release where the releases differ.
+
+        The shared code asks with the release that a request names before the request is held against the
+        table (``request_refusals``), so the request may still be for another backend. The method therefore
+        returns a table for every value, ``None`` and a release the backend does not know included, and
+        raises for none. A backend that does not serve a release refuses it by a rule of the table for
+        ``target.backend_version``.
+        """
         raise NotImplementedError
 
     def fact_checks(self, request: dict[str, Any], engine: dict[str, Any]) -> list[dict[str, Any]]:
         """Hold what the engine resolved against what the request asks for.
 
         ``request`` is a request with its defaults and ``engine`` the ``engine`` block of a result, as far as
-        it is known: a pod calls this before the engine is built with the part it has resolved by then, and
-        again once the engine is built; a host calls it with the block of a finished result. A rule whose
-        resolved value is not in the block yet gives no row.
+        it is known. The shared driver of a pod calls this once, when the session has read what the engine
+        resolved; a backend's own pod code may call it before the engine is built, with the part it has
+        resolved by then; a host calls it with the block of a finished result. A rule whose resolved value
+        is not in the block yet gives no row.
 
         Returns the rows of ``checks[]``, each ``{"rule": name, "verdict": one of CHECK_VERDICTS,
         "requested": value, "resolved": value}`` and optionally ``"detail": text``. A row with the verdict
@@ -1504,7 +1516,12 @@ class BackendRules:
         raise NotImplementedError
 
     def point_types(self, request: dict[str, Any]) -> list[str]:
-        """The point types a result of this request may hold. By default the phases the request asks for."""
+        """The point types a result of this request may hold. By default the phases the request asks for.
+
+        The validator asks this. The shared builder of a pod writes points of the two phases only
+        (selfbench_artifact.py ``validate_point``), so a type beyond them is one the validator accepts and a
+        pod cannot write.
+        """
         return list(request["workload"]["phases"])
 
     def validate_native(self, native: dict[str, Any]) -> None:
@@ -1697,6 +1714,14 @@ def _check_status(result: dict[str, Any]) -> str:
     return status
 
 
+def _instant(text: str) -> datetime.datetime | None:
+    """The time that ``text`` names in ISO 8601, or None for a text that names none."""
+    try:
+        return datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
 def _check_run(run: Any, request: dict[str, Any]) -> None:
     _keys(_mapping(run, "result.run"), "result.run", _RUN_KEYS)
     _text(run["run_id"], "result.run.run_id")
@@ -1706,6 +1731,16 @@ def _check_run(run: Any, request: dict[str, Any]) -> None:
     _sha256(run["request_sha256"], "result.run.request_sha256")
     for key in ("started_at", "completed_at"):
         _text(run[key], f"result.run.{key}")
+    started, completed = _instant(run["started_at"]), _instant(run["completed_at"])
+    # Two instants are compared where both or neither name an offset.
+    comparable = (
+        started is not None and completed is not None and (started.tzinfo is None) == (completed.tzinfo is None)
+    )
+    if comparable and completed < started:
+        _fail(
+            "result.run.completed_at",
+            f"is {_shown(run['completed_at'])}, before the start of the run, {_shown(run['started_at'])}",
+        )
     elapsed = _number(run["elapsed_seconds"], "result.run.elapsed_seconds", minimum=0)
     measured = _number(run["measured_seconds"], "result.run.measured_seconds", minimum=0)
     if measured > elapsed:
@@ -2154,7 +2189,9 @@ def expected_scheduled_requests(point: dict[str, Any]) -> dict[str, int]:
 #                       for a prefill point, whose repeats are equal requests. Unavailable: null.
 #   step_wall_times_s   measured: the wall times in seconds of the steps of the window on this rank, or null
 #                       where the backend records none. A reader decides from them whether the latency held
-#                       over the window. Unavailable: null.
+#                       over the window, and what they are is the reader's to judge: the form of this key
+#                       is not held here, so a list that a reader cannot use costs the point its power and
+#                       not its latency, and the result stands. Unavailable: null.
 #
 # The power of a point is not in the block: a reader computes it from the blocks of all ranks (the energy of
 # all GPUs over the window and the number of GPUs).
@@ -2207,9 +2244,7 @@ def _check_power(power: Any, path: str, point: dict[str, Any], window: float) ->
     drift = _int(block["kv_drift_tokens"], f"{path}.kv_drift_tokens", minimum=0)
     if point["point_type"] == PHASE_PREFILL and drift != 0:
         _fail(f"{path}.kv_drift_tokens", f"must be 0 for a prefill point, got {drift}")
-    if block["step_wall_times_s"] is not None:
-        for index, value in enumerate(_list(block["step_wall_times_s"], f"{path}.step_wall_times_s")):
-            _number(value, f"{path}.step_wall_times_s[{index}]")
+    # ``step_wall_times_s`` of a measured block is not held: see the table above.
 
 
 def _check_fpm(
@@ -2391,14 +2426,17 @@ def validate_result(payload: Any, rules: Any = None) -> None:
     - the point types are those of ``rules.point_types``.
 
     What it checks in every case: the envelope and its three identifying keys; the status rule, with
-    ``valid`` derived from the status; the ``run`` block against the request echo; ``producer``; the echo
+    ``valid`` derived from the status; the ``run`` block against the request echo, and its end against its
+    start (``run.completed_at`` is not before ``run.started_at``, where both are ISO 8601 texts and both or
+    neither name an offset; a text of another form is held as a text alone); ``producer``; the echo
     itself, through the request reader; ``environment``; ``checks[]``; ``files[]`` (required in the merged
     file of a complete run, never in a rank file); the ``engine`` block, which only a failed result may
     lack, with the six sizes of its layout and its number of ranks equal to the layout of the request in
     every result that is not failed; ``protocol``, which a result with points must have; ``grid``, which a
     result with points or with any status but ``failed`` must have, and which a failed result with the stop
     reason ``timeout`` must lack; ``coverage``, with its identity for a complete run (expected = measured +
-    skipped, with at least one point measured) and with fewer points than expected in a partial one; every
+    skipped, with at least one point measured) and with fewer points than expected in a partial one; no
+    skipped point in a result that is not failed whose request says ``measurement.on_point_failure: stop``; every
     row with its point, its state against the stamps of the point and against ``protocol.state``, and its
     step records with their estimate and samples; the ids of the rows and of the skipped points together,
     each a whole number from 1 to ``coverage.expected_points`` and none of them twice, in any order; the
@@ -2464,7 +2502,7 @@ def validate_result(payload: Any, rules: Any = None) -> None:
     grid = result.get("grid")
     protocol = result.get("protocol")
     if engine is None and status != STATUS_FAILED:
-        _fail("result.engine", "is required; only a result that failed before the engine was built may lack it")
+        _fail("result.engine", "is required; only a result that failed before the engine's facts were read may lack it")
     if grid is None and (status != STATUS_FAILED or rows):
         _fail("result.grid", "is required; only a result that failed before the grid was built may lack it")
     if grid is not None and engine is None:
@@ -2538,6 +2576,13 @@ def validate_result(payload: Any, rules: Any = None) -> None:
         _fail(
             "result.coverage",
             f"{len(rows)} measured and {len(skipped)} skipped points are more than the {expected} expected",
+        )
+    if skipped and status != STATUS_FAILED and request["measurement"]["on_point_failure"] == POINT_FAILURE_STOP:
+        # Under ``stop`` the first point that fails ends the run, and its result is failed.
+        _fail(
+            "result.skipped_points",
+            f"must be empty in a result with the status {_shown(status)}: the request says "
+            f"measurement.on_point_failure {_shown(POINT_FAILURE_STOP)}, under which a point that fails ends the run",
         )
     if status == STATUS_PARTIAL and len(rows) + len(skipped) >= expected:
         # The time budget ends a run before its first point or between two points, so a grid with points is

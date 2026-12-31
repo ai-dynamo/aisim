@@ -47,8 +47,10 @@ from collector.fpm_forward.native_artifact import (
     select_native_measurements,
     validate_native_collection,
 )
+from collector.fpm_forward.runtime import selfbench_artifact as core_artifact
 from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
+from collector.fpm_forward.runtime import sglbench_grid as grid
 from collector.fpm_forward.runtime import sglbench_rules as rules
 from collector.fpm_forward.selfbench_api import REQUEST_FILENAME, Infrastructure, Launch
 from collector.fpm_forward.selfbench_registry import selfbench_backend
@@ -84,6 +86,12 @@ EXPECTED_KVWARM = {"enabled": True, "warm_eligible": True, "skip_reason": None, 
 
 FAKE_RUN_ID = "fake-run-1"
 FAKE_GRID_DIGEST = "fake-grid-digest"
+# The digests that the grid rules give the points of the FAKE run of each phase (``_points``), typed in from
+# a run of the rules.
+GRID_DIGESTS = {
+    "prefill": "f32a83bc732a3186cac68288a48b91c67430acb591cd623bc1d9de293a793b18",
+    "decode": "d131e0fb1ba1318aa103f417b53c342daea131ed60ad7141933984043ecd06d0",
+}
 FAKE_ELAPSED_SECONDS = 12.5
 # The plan hash of the fixture: the request, the provenance file and the stand-in plan carry this one value.
 FAKE_PLAN_SHA256 = "5" * 64
@@ -95,7 +103,7 @@ FAKE_OUTPUT_PATH = "/results/benchmark.json"
 # the three limits a request asks for, which that rank resolves.
 FAKE_RANK_LIMITS = {
     "page_size": 1,
-    "max_req_input_len": 4090,
+    "max_req_input_len": 16378,
     "max_total_num_tokens": 100000,
     "max_running_requests": 64,
     "max_prefill_tokens": 8192,
@@ -103,7 +111,7 @@ FAKE_RANK_LIMITS = {
     "decode_graph_sizes": [1, 2, 4],
     "prefill_graph_sizes": [],
 }
-FAKE_REQUESTED_LIMITS = {"max_num_batched_tokens": 8192, "max_num_seqs": 64, "context_length": 4096}
+FAKE_REQUESTED_LIMITS = {"max_num_batched_tokens": 8192, "max_num_seqs": 64, "context_length": 16384}
 # A FAKE record of the dataset whose text the prompts of a run were made of: no such file exists and nothing
 # was hashed.
 FAKE_DATASET = {
@@ -158,20 +166,24 @@ def _point(phase: str, benchmark_id: int, batch: int, total_new: int, total_kv: 
     }
 
 
+# The points of the FAKE run, typed in as the grid rules plan them from a points list that names their
+# coordinates in this order (``_points_file``): the ids count from 1 within a phase, and every point of a list
+# carries the stamp ``explicit``.
 def _prefill_points() -> list[dict]:
     return [
-        _point("prefill", 1, 2, 256, 128, ["prefill_real_seed"]),  # 2 requests of 128 new and 64 cached tokens
-        _point("prefill", 2, 2, 256, 0),  # the same without cached tokens
-        _point("prefill", 3, 1, 48, 32, ["explicit", "prefill_real_seed"]),  # manifest point, cached
-        _point("prefill", 4, 4, 64, 0, ["explicit"]),  # manifest point, not cached
+        # 2 requests of 128 new and 64 cached tokens
+        _point("prefill", 1, 2, 256, 128, ["explicit", "prefill_real_seed"]),
+        _point("prefill", 2, 2, 256, 0, ["explicit"]),  # the same without cached tokens
+        _point("prefill", 3, 1, 48, 32, ["explicit", "prefill_real_seed"]),  # one request, cached
+        _point("prefill", 4, 4, 64, 0, ["explicit"]),  # four requests, not cached
     ]
 
 
 def _decode_points() -> list[dict]:
     return [
-        _point("decode", 1, 2, 0, 2048, ["kvwarm_real_kv"]),  # 2 requests with 1024 past tokens each
-        _point("decode", 2, 2, 0, 8, ["kvwarm_real_kv"]),  # the 4-token minimum context
-        _point("decode", 3, 3, 0, 300, ["explicit", "kvwarm_real_kv"]),  # manifest point
+        _point("decode", 1, 2, 0, 2048, ["explicit", "kvwarm_real_kv"]),  # 2 requests with 1024 past tokens each
+        _point("decode", 2, 2, 0, 8, ["explicit", "kvwarm_real_kv"]),  # the 4-token minimum context
+        _point("decode", 3, 3, 0, 300, ["explicit", "kvwarm_real_kv"]),  # 3 requests with 100 past tokens each
     ]
 
 
@@ -249,6 +261,8 @@ def _request(
 
     One rank is a cell of a model without expert layers. More ranks are a cell of a model with them, its
     experts spread over the ranks; such a cell declares the input blocker and its prompts are dataset text.
+    The points of every request are one points list, that of the points of the FAKE run of both phases
+    (``_agg_points``), as the cells of a plan with a points file carry the text of that one file.
 
     With ``cell`` the request is that of the cell: it carries the id of the cell, its layout and its KV-cache
     label, and ``dp`` is not read. The model then has expert layers when the cell spreads them over more than
@@ -263,6 +277,8 @@ def _request(
         layout = {axis: getattr(cell.topology, axis) for axis in ("tp", "pp", "dp", "cp", "moe_tp", "moe_ep")}
         layout["nodes"] = 1
     has_expert_layers = layout["moe_ep"] > 1 if experts is None else experts
+    listed = _points_file(_agg_points())
+    points = {"source": "manifest", "manifest": listed, "sha256": contract.sha256_hex(listed.encode("utf-8"))}
     document = {
         "schema": "aisim.selfbench.request",
         "schema_version": 1,
@@ -285,7 +301,7 @@ def _request(
             "layout": layout,
         },
         "engine": {"kv_cache_dtype": label, "limits": dict(FAKE_REQUESTED_LIMITS)},
-        "workload": {"phases": list(PHASES[mode])},
+        "workload": {"phases": list(PHASES[mode]), "points": points},
     }
     if layout["dp"] > 1:
         document["engine"]["environment"] = {rules.INPUT_BLOCKER_VARIABLE: "1"}
@@ -343,7 +359,7 @@ def _engine(request: dict) -> dict:
         "moe": {"ep_size": layout["moe_ep"]} if model["has_expert_layers"] else None,
         "limits": FAKE_RANK_LIMITS
         | {
-            # SGLang keeps a few tokens of the context for itself: 4090 of the 4096 of the default request.
+            # SGLang keeps a few tokens of the context for itself: 16378 of the 16384 of the default request.
             "max_req_input_len": limits["context_length"] - 6,
             "max_running_requests": limits["max_num_seqs"],
             "max_prefill_tokens": limits["max_num_batched_tokens"],
@@ -423,18 +439,77 @@ def _protocol(request: dict, points: list[dict]) -> dict:
     return block
 
 
-def _grid(request: dict, expected_points: int) -> dict:
-    """A ``grid`` block with a FAKE digest and FAKE inputs: no grid was planned for it. Its source is the one
-    the request names for its points."""
+def _points_file(points: list[dict]) -> str:
+    """The text of a points file that lists ``points`` in their order."""
+    listed: dict = {"prefill": [], "decode": []}
+    for point in points:
+        row = {"batch_size": point["batch_size"], "total_kv_read_tokens": point["total_kv_read_tokens"]}
+        if point["point_type"] == "prefill":
+            row["total_prefill_tokens"] = point["total_prefill_tokens"]
+        listed[point["point_type"]].append(row)
+    return json.dumps({"schema_version": 3, **listed})
+
+
+def _write_points_file(folder: Path) -> str:
+    """Write the points file of the FAKE run of both phases into ``folder`` and return its path: the points
+    file of a plan whose cells the FAKE pods measure with the points of ``_points``."""
+    path = folder / "fake-run-points.json"
+    path.write_text(_points_file(_agg_points()))
+    return str(path)
+
+
+def _run_points(request: dict) -> list[dict]:
+    """The points a FAKE pod measures for ``request``: those the grid rules plan for it on the FAKE rank.
+
+    For a request with a points list these are the points of the list for the phases of the request, which
+    are the points of ``_points`` for the list of ``_points_file(_agg_points())``. For a request that
+    generates its grid they are the generated grid.
+    """
+    listed = contract.read_request(request)["workload"]["points"]["manifest"]
+    manifest = None if listed is None else grid.parse_points_manifest(listed)
+    return rules.grid(rules.grid_inputs(request, _engine(request)["native"]["limits"], manifest))["points"]
+
+
+def _grid(request: dict, points: list[dict], limits: dict) -> dict:
+    """The ``grid`` block of a run of ``points`` under ``request`` on ranks that report ``limits``.
+
+    Where the grid rules plan exactly ``points`` for the request, the block is what they return, as the pod
+    plans it (sglbench_driver.py ``_build_grid``): from the points list of the request, or from the request
+    alone where it generates its grid. The host plans the same points from the inputs of such a block
+    (``selfbench_host.hold_grid``), and the inputs are those the request gives
+    (``SglangBackend.validate_evidence``).
+
+    Every other run gets a block with a FAKE digest and FAKE inputs, for which no grid was planned: points
+    that the rules refuse or number otherwise, and points that are not those of the request. The contract
+    validator takes such a block, and the host refuses the cell that carries it.
+    """
+    read = contract.read_request(request)
+    listed = read["workload"]["points"]["manifest"]
+    try:
+        manifest = None if listed is None else grid.parse_points_manifest(listed)
+        planned = rules.grid(rules.grid_inputs(request, limits, manifest))
+    except ValueError:
+        planned = None
+    if planned is not None and planned["points"] == points:
+        return {key: value for key, value in planned.items() if key != "points"}
     return {
         "digest": FAKE_GRID_DIGEST,
-        "source": contract.read_request(request)["workload"]["points"]["source"],
+        "source": read["workload"]["points"]["source"],
         "rules": {"name": rules.RULES_NAME, "version": rules.RULES_VERSION},
         "inputs": {"FAKE": "typed into test_fpm_sglbench_artifact.py"},
-        "expected_points": expected_points,
+        "expected_points": len(points),
         "missing_phases": [],
         "excluded": [],
     }
+
+
+def _elapsed_seconds(measured_seconds: float) -> float:
+    """The time a FAKE run took whose FAKE times sum to ``measured_seconds``: ``FAKE_ELAPSED_SECONDS``, or the
+    first of its tenfolds that holds them, as the run of a generated grid needs."""
+    elapsed = FAKE_ELAPSED_SECONDS
+    while elapsed < measured_seconds:
+        elapsed *= 10
+    return elapsed
 
 
 def _build_kwargs(
@@ -450,12 +525,14 @@ def _build_kwargs(
     """The arguments of ``build_rank_artifact`` for rank 0 of a run of ``points``, of which ``completed`` ran.
 
     The run is that of ``request``, and without one that of ``_request`` for ``mode``, ``dp``, ``output_path``
-    and ``cell``. The engine block, the checks, the protocol and the digest are those of that request.
+    and ``cell``. The engine block, the checks, the protocol and the digest are those of that request. The run
+    took the time of ``_elapsed_seconds``.
     """
     measured = points if completed is None else points[:completed]
     if request is None:
         request = _request(mode, dp, output_path, cell=cell)
     engine = _engine(request)
+    slowest = sum(max(_expected_wall_time(point, rank) for rank in range(dp)) for point in measured)
     return {
         "dp_rank": 0,
         "request": request,
@@ -463,12 +540,12 @@ def _build_kwargs(
         "run_id": FAKE_RUN_ID,
         "started_at": FAKE_STARTED_AT,
         "completed_at": FAKE_COMPLETED_AT,
-        "elapsed_seconds": FAKE_ELAPSED_SECONDS,
+        "elapsed_seconds": _elapsed_seconds(slowest),
         "environment": {"retired_set": [], "engine": {}, "declared": dict(request["engine"].get("environment", {}))},
         "checks": rules.fact_checks(request, engine),
         "engine": engine,
         "protocol": _protocol(request, points),
-        "grid": _grid(request, len(points)),
+        "grid": _grid(request, points, engine["native"]["limits"]),
         "measurements": [_measurement(point, dp) for point in measured],
         "diagnostics": [],
     }
@@ -613,7 +690,7 @@ def test_complete_artifacts_pass_the_validator_and_the_gate(tmp_path, phase, dp,
         # The floats reach the reader unrounded.
         assert measurement.rank_wall_times == tuple((rank, _expected_wall_time(point, rank)) for rank in range(dp))
         assert measurement.power_w is None
-    assert (collection.runtime_run_id, collection.runtime_grid_digest) == (FAKE_RUN_ID, FAKE_GRID_DIGEST)
+    assert (collection.runtime_run_id, collection.runtime_grid_digest) == (FAKE_RUN_ID, GRID_DIGESTS[phase])
     # The measured time of a run is the plain sum, in id order, of the slower rank's sample of each point.
     measured = 0.0
     for point in points:
@@ -960,14 +1037,16 @@ def test_files_written_through_a_link_to_the_results_folder_keep_the_names_they_
 def test_the_gate_check_waits_for_rank_zero_and_then_for_the_merged_file(tmp_path):
     output_path = str(tmp_path / "benchmark.json")
     payloads = _rank_artifacts("decode", _decode_points(), dp=2, output_path=output_path)
-    paths = [artifact.rank_output_path(output_path, rank) for rank in range(2)]
+    paths = [core_artifact.rank_output_path(output_path, rank) for rank in range(2)]
 
     assert _gate(paths, "decode").returncode == GATE_RANK_PENDING  # nothing on disk
-    artifact.atomic_write_json(paths[1], payloads[1])
+    core_artifact.atomic_write_json(paths[1], payloads[1])
     assert _gate(paths, "decode").returncode == GATE_RANK_PENDING  # rank 0 is written last
-    artifact.atomic_write_json(paths[0], payloads[0])
+    core_artifact.atomic_write_json(paths[0], payloads[0])
     assert _gate(paths, "decode").returncode == GATE_MERGED_PENDING
-    artifact.atomic_write_json(artifact.merged_output_path(paths[0]), artifact.build_merged_artifact(payloads))
+    core_artifact.atomic_write_json(
+        core_artifact.merged_output_path(paths[0]), artifact.build_merged_artifact(payloads)
+    )
     assert _gate(paths, "decode").returncode == GATE_ACCEPT
 
 
@@ -975,11 +1054,11 @@ def test_the_gate_check_reacts_to_a_partial_run_only_once_rank_zero_is_on_disk(t
     output_path = str(tmp_path / "benchmark.json")
     points = _decode_points()
     payloads = _rank_artifacts("decode", points, dp=2, completed=1, stop_reason="timeout", output_path=output_path)
-    paths = [artifact.rank_output_path(output_path, rank) for rank in range(2)]
+    paths = [core_artifact.rank_output_path(output_path, rank) for rank in range(2)]
 
-    artifact.atomic_write_json(paths[1], payloads[1])
+    core_artifact.atomic_write_json(paths[1], payloads[1])
     assert _gate(paths, "decode").returncode == GATE_RANK_PENDING  # rank 0 is read first, and it is not there
-    artifact.atomic_write_json(paths[0], payloads[0])
+    core_artifact.atomic_write_json(paths[0], payloads[0])
     assert _gate(paths, "decode").returncode == GATE_INVALID
 
 
@@ -1664,7 +1743,7 @@ def test_every_document_is_serialised_before_the_first_file_is_written(tmp_path,
     }[status]
     payloads = _rank_artifacts("decode", _decode_points(), dp=2, **keywords)
     events = []
-    real_serialize, real_write = artifact._serialize, artifact._atomic_write_text
+    real_serialize, real_write = core_artifact.serialize, core_artifact.atomic_write_text
 
     def noted_serialize(payload):
         events.append("serialize")
@@ -1674,8 +1753,8 @@ def test_every_document_is_serialised_before_the_first_file_is_written(tmp_path,
         events.append("write")
         return real_write(path, text)
 
-    monkeypatch.setattr(artifact, "_serialize", noted_serialize)
-    monkeypatch.setattr(artifact, "_atomic_write_text", noted_write)
+    monkeypatch.setattr(core_artifact, "serialize", noted_serialize)
+    monkeypatch.setattr(core_artifact, "atomic_write_text", noted_write)
 
     artifact.write_artifacts(str(tmp_path / "benchmark.json"), payloads)
 
@@ -1699,9 +1778,9 @@ PATH_VECTORS = [
 def test_rank_output_path_equals_the_aisim_contract(output_path, dp_rank):
     expected = fpm_benchmark_result_name(output_path, dp_rank)
 
-    assert artifact.rank_output_path(output_path, dp_rank) == expected
+    assert core_artifact.rank_output_path(output_path, dp_rank) == expected
     assert contract.result_paths(output_path, dp_rank + 1)["rank_paths"][dp_rank] == expected
-    assert artifact.merged_output_path(output_path) == contract.result_paths(output_path, 1)["merged_path"]
+    assert core_artifact.merged_output_path(output_path) == contract.result_paths(output_path, 1)["merged_path"]
 
 
 def test_atomic_write_replaces_an_existing_target_in_one_rename(tmp_path, monkeypatch):
@@ -1717,7 +1796,7 @@ def test_atomic_write_replaces_an_existing_target_in_one_rename(tmp_path, monkey
 
     monkeypatch.setattr(os, "replace", spy)
 
-    artifact.atomic_write_json(target, {"key": [1, 2.5, None]})
+    core_artifact.atomic_write_json(target, {"key": [1, 2.5, None]})
 
     ((temporary, new_text, old_text),) = calls
     assert temporary.startswith(".benchmark.json.") and temporary.endswith(".tmp")
@@ -1726,9 +1805,9 @@ def test_atomic_write_replaces_an_existing_target_in_one_rename(tmp_path, monkey
     assert [path.name for path in tmp_path.iterdir()] == ["benchmark.json"]
     # A payload that cannot be written leaves the target and the folder as they are.
     with pytest.raises(ValueError):
-        artifact.atomic_write_json(target, {"key": float("nan")})
+        core_artifact.atomic_write_json(target, {"key": float("nan")})
     with pytest.raises(TypeError):
-        artifact.atomic_write_json(target, {"key": object()})
+        core_artifact.atomic_write_json(target, {"key": object()})
     assert [path.name for path in tmp_path.iterdir()] == ["benchmark.json"]
     assert json.loads(target.read_text()) == {"key": [1, 2.5, None]}
 

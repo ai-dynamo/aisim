@@ -8,10 +8,11 @@
 """Build and write the result files of AISim's SGLang self-benchmark.
 
 This module runs inside the SGLang pod, where AISim is not installed: standard library only. It imports the
-contract module ``selfbench_contract`` when it is loaded and SGLang's rules ``sglbench_rules`` at the first
-call that needs them (``sglbench_rules`` reads the two decode constants of this module when it is loaded), by
-their bare names in the pod and as modules of this package on the collector host. Points, samples and results
-are plain dicts, lists, ints, floats and strings.
+contract module ``selfbench_contract`` and the builder that every backend shares, ``selfbench_artifact``,
+when it is loaded and SGLang's rules ``sglbench_rules`` at the first call that needs them (``sglbench_rules``
+reads the two decode constants of this module when it is loaded), by their bare names in the pod and as
+modules of this package on the collector host. Points, samples and results are plain dicts, lists, ints,
+floats and strings.
 
 Files
     One rank file per attention-DP rank and one merged file, each a result of the schema
@@ -77,13 +78,9 @@ docstrings only.
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import itertools
-import json
 import math
-import os
-import secrets
 import statistics
 from typing import Any
 
@@ -96,6 +93,13 @@ except ModuleNotFoundError as error:
     if not __package__ or error.name != "selfbench_contract":
         raise
     from . import selfbench_contract as contract
+
+if __package__:
+    # On the collector host this file is a module of a package, and so are the modules beside it.
+    from . import selfbench_artifact as core_artifact
+else:
+    # In the pod the files of this folder are staged flat and the folder is on ``sys.path``.
+    import selfbench_artifact as core_artifact
 
 # ---------------------------------------------------------------------------------------------------------------
 # Constants
@@ -181,8 +185,11 @@ SAMPLE_BASIS = {PREFILL: "extend_batch_launch_to_output", DECODE: "decode_step_o
 PRODUCER_NAME = "aisim_sglbench"
 # The version of the producer block: it changes when what this producer writes into a result changes.
 PRODUCER_VERSION = 2
-# ``sglbench_rules.BACKEND``; that module cannot be read while this one is loaded.
+# The backend's name: ``target.backend`` of a request this producer serves and ``engine.name`` of its
+# result. sglbench_rules.py takes it from here; that module cannot be read while this one is loaded.
 BACKEND = "sglang"
+# The ``producer`` block of every result of this producer.
+PRODUCER = {"name": PRODUCER_NAME, "version": PRODUCER_VERSION, "backend": BACKEND, "variant": None}
 
 # The kind of the diagnostics[] entry that records the point a run failed on: ``{"kind", "point"}``.
 DIAGNOSTIC_FAILED_POINT = "failed_point"
@@ -190,8 +197,6 @@ DIAGNOSTIC_FAILED_POINT = "failed_point"
 _FAILURE_KEYS = ("point", "reason", "detail", "engine_message")
 _SAMPLE_INPUT_KEYS = ("wall_time", "start", "end")
 _MEASUREMENT_KEYS = ("point", "state", "state_method", "rank_fpms")
-_POINT_INT_KEYS = ("benchmark_id", "total_prefill_tokens", "total_kv_read_tokens", "batch_size")
-_POINT_KEYS = ("point_type", *_POINT_INT_KEYS, "sample_reasons")
 # The keys of a step record this module owns, and one it never writes: this producer measures no GPU time,
 # and the contract ties ``gpu_time`` to the timing status of a run. ``power`` is the power block of the record
 # (selfbench_contract.py ``POWER_KEYS``), which ``build_fpm`` takes by its own argument: a run whose request
@@ -226,12 +231,10 @@ def _require_int(value: Any, name: str, *, minimum: int) -> int:
     return value
 
 
-def _require_text(value: Any, name: str) -> str:
-    if not isinstance(value, str):
-        raise TypeError(f"{name} must be a str, got {value!r}")
-    if not value:
-        raise ValueError(f"{name} must not be empty")
-    return value
+_require_json = core_artifact.require_json
+_require_mapping = core_artifact.require_mapping
+_require_sequence = core_artifact.require_sequence
+validate_point = core_artifact.validate_point
 
 
 def _require_wall_time(value: Any, name: str) -> float:
@@ -254,139 +257,14 @@ def _require_stamp(value: Any, name: str) -> float | None:
     return value
 
 
-def _require_sequence(value: Any, name: str) -> list[Any]:
-    if not isinstance(value, (list, tuple)):  # a str or a dict would iterate, but is never what is meant
-        raise TypeError(f"{name} must be a list or tuple, got {type(value).__name__}")
-    return list(value)
-
-
-def _require_mapping(value: Any, name: str) -> dict[str, Any]:
-    if not isinstance(value, dict):
-        raise TypeError(f"{name} must be a dict, got {type(value).__name__}")
-    for key in value:
-        if not isinstance(key, str):
-            raise TypeError(f"{name} keys must be str, got {key!r}")
-    return value
-
-
-def _require_str_keys(value: Any, name: str, ancestors: tuple[Any, ...] = ()) -> None:
-    """Raise TypeError, naming the argument and the key, if a dict key at any depth of ``value`` is not a str.
-
-    Dicts, lists and tuples are searched, which are the containers json writes. ``ancestors`` holds the
-    containers the search is inside of: one that contains itself is not entered again, and the serialisation
-    that follows this check in ``_require_json`` reports the reference cycle.
-    """
-    if isinstance(value, dict):
-        for key in value:
-            if not isinstance(key, str):
-                raise TypeError(f"{name} is not JSON data: dict keys must be str at every depth, got {key!r}")
-        children: Any = value.values()
-    elif isinstance(value, (list, tuple)):
-        children = value
-    else:
-        return
-    if any(value is ancestor for ancestor in ancestors):
-        return
-    for child in children:
-        _require_str_keys(child, name, (*ancestors, value))
-
-
-def _require_json(value: Any, name: str) -> None:
-    """Raise, naming the argument, unless ``value`` is strict JSON data in which every dict key is a str.
-
-    Two rules:
-
-    - Every dict key, at every depth, is a str (``_require_str_keys``; TypeError, naming the key). json would
-      write an int, float, bool or None key as text, so the file would not read back equal to the payload,
-      and ``{1: "a", "1": "b"}`` would be written as one JSON object with the key ``"1"`` twice.
-    - The value can be written as strict JSON, with no NaN and no infinity (the TypeError or ValueError of
-      the serialisation, with the argument's name in front).
-
-    A tuple is accepted and is written as a JSON list, so it reads back as a list.
-
-    The files are written only after the sweep (``write_artifacts``), where a value that cannot be written
-    loses the whole run with nothing on disk. Evidence is therefore serialised once, and thrown away, by the
-    call that receives it, so the error surfaces at the point or the setting that produced the value.
-    """
-    _require_str_keys(value, name)
-    try:
-        _serialize(value)  # the same serialisation as the write, so the two can never disagree
-    except TypeError as error:
-        raise TypeError(f"{name} is not JSON data: {error}") from error
-    except ValueError as error:
-        raise ValueError(f"{name} is not JSON data: {error}") from error
-
-
 # ---------------------------------------------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def rank_output_path(output_path: str, dp_rank: int) -> str:
-    """Result path of one attention-DP rank: the name ``selfbench_contract.result_paths`` gives that rank.
-
-    Rank 0 writes the configured output path unchanged; rank ``r`` inserts ``_dp<r>`` before the suffix. A
-    path that names no file raises ValueError there. A caller should call this for every rank at startup, so
-    that a bad path fails before the sweep and not after it.
-    """
-    _require_int(dp_rank, "dp_rank", minimum=0)
-    return contract.result_paths(output_path, 1, dp_rank)["rank_paths"][0]
-
-
-def merged_output_path(first_rank_path: str) -> str:
-    """Path of the merged file: the first local rank file's name with ``_merged`` before the suffix.
-
-    The name ``selfbench_contract.result_paths`` gives the merged file of a node whose first rank file is
-    ``first_rank_path``.
-    """
-    return contract.result_paths(first_rank_path, 1)["merged_path"]
-
-
 # ---------------------------------------------------------------------------------------------------------------
 # Per-point pieces
 # ---------------------------------------------------------------------------------------------------------------
-
-
-def validate_point(point: Any) -> None:
-    """Raise unless ``point`` is a point dict a result may hold.
-
-    These are the point rules of the contract validator (selfbench_contract.py, ``_check_point``). Points from
-    ``sglbench_grid`` satisfy them by construction; checking again here names a driver bug at the point that
-    has it, before a result is built around it.
-    """
-    if not isinstance(point, dict):
-        raise TypeError(f"benchmark point must be a dict, got {type(point).__name__}")
-    missing = [key for key in _POINT_KEYS if key not in point]
-    if missing:
-        raise ValueError(f"benchmark point lacks {missing}: {point!r}")
-    phase = point["point_type"]
-    if phase not in (PREFILL, DECODE):
-        raise ValueError(f"benchmark point has unknown point_type {phase!r}")
-    for key in _POINT_INT_KEYS:
-        if type(point[key]) is not int:  # the validator rejects bool and float coordinates
-            raise TypeError(f"benchmark point field {key!r} must be an int, got {point[key]!r}")
-    batch = point["batch_size"]
-    total_new = point["total_prefill_tokens"]
-    total_kv = point["total_kv_read_tokens"]
-    if point["benchmark_id"] < 1:
-        raise ValueError(f"benchmark_id must be >= 1: {point!r}")
-    if batch < 1:
-        raise ValueError(f"batch_size must be >= 1: {point!r}")
-    if phase == PREFILL:
-        # Every prefill request computes at least one new token; cached tokens may be zero.
-        if total_new < batch:
-            raise ValueError(f"prefill point schedules fewer new tokens than requests: {point!r}")
-        if total_kv < 0:
-            raise ValueError(f"prefill point has negative cached tokens: {point!r}")
-    else:
-        # A decode step computes no prompt tokens, and every request reads at least one past token.
-        if total_new != 0:
-            raise ValueError(f"decode point carries prefill tokens: {point!r}")
-        if total_kv < batch:
-            raise ValueError(f"decode point reads fewer past tokens than requests: {point!r}")
-    reasons = point["sample_reasons"]
-    if not isinstance(reasons, list) or any(not isinstance(reason, str) for reason in reasons):
-        raise TypeError(f"sample_reasons must be a list of str: {point!r}")
 
 
 def scheduled_requests(point: dict[str, Any]) -> dict[str, int]:
@@ -804,16 +682,18 @@ def _check_measurement(measurement: Any, *, position: int, ranks: int) -> None:
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def _check_failure(failure: Any, *, completed: int) -> dict[str, Any]:
-    """Validate ``failure`` and return ``{"point", "reason", "detail", "engine_message"}`` with a copied point."""
-    if not isinstance(failure, dict):
-        raise TypeError(f"failure must be a dict, got {type(failure).__name__}")
-    if set(failure) != set(_FAILURE_KEYS):
-        raise ValueError(f"failure must have exactly the keys {list(_FAILURE_KEYS)}, got {sorted(failure, key=repr)}")
-    _require_text(failure["reason"], "failure reason")
+def _check_failure(failure: Any, *, completed: int) -> None:
+    """Hold the point a run failed on to this producer's order: the stamps of the point, and its id.
+
+    The shape of ``failure`` is held by the shared builder (selfbench_artifact.py); a failure of another
+    shape is left to it.
+    """
+    if not isinstance(failure, dict) or set(failure) != set(_FAILURE_KEYS):
+        return
+    core_artifact.require_text(failure["reason"], "failure reason")
     for key in ("detail", "engine_message"):
         if failure[key] is not None:
-            _require_text(failure[key], f"failure {key}")
+            core_artifact.require_text(failure[key], f"failure {key}")
     point = failure["point"]
     if point is not None:
         point_state(point)  # validates the point and its stamps
@@ -822,19 +702,21 @@ def _check_failure(failure: Any, *, completed: int) -> dict[str, Any]:
             raise ValueError(
                 f"the failed point has benchmark_id={point['benchmark_id']}, but {completed} points completed before it"
             )
-    return {**failure, "point": copy.deepcopy(point)}
 
 
-def failure_text(failure: dict[str, Any]) -> str:
-    """The one line that says why a run failed, as it stands in ``errors`` of the result.
+def check_rows(measured: Any, ranks: int, failed: Any) -> None:
+    """Hold the rows of a result and the point a run failed on to this producer's own rules.
 
-    ``<reason>`` or ``<reason>: <detail>``, and for a failed point
-    ``benchmark_id=<id>: benchmark point failed: `` in front of it.
+    The shared builder calls it at every build of a result (``selfbench_artifact.build_rank_result``), for
+    a result of the launcher's run (sglbench_launcher.py ``SglangAdapter.check_rows``) and for one of
+    ``build_rank_artifact``. ``measured`` are the completed points in execution order, ``ranks`` the number
+    of attention-DP ranks and ``failed`` the failure of the run or None. ``TypeError`` or ``ValueError`` for
+    what the rules refuse (``_check_measurement``, ``_check_failure``).
     """
-    text = failure["reason"] if failure["detail"] is None else f"{failure['reason']}: {failure['detail']}"
-    if failure["point"] is None:
-        return text
-    return f"benchmark_id={failure['point']['benchmark_id']}: benchmark point failed: {text}"
+    for position, measurement in enumerate(measured):
+        _check_measurement(measurement, position=position, ranks=ranks)
+    if failed is not None:
+        _check_failure(failed, completed=len(measured))
 
 
 def build_rank_artifact(
@@ -856,235 +738,49 @@ def build_rank_artifact(
     stop_reason: str | None = None,
     failure: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build the result of one attention-DP rank.
+    """Build the result of one attention-DP rank: the shared builder with SGLang's rules, producer and rows.
 
-    Call it once per rank with the SAME arguments but ``dp_rank``: the rank results of one run differ only in
-    the rank of their ``engine.layout`` and in the step record each row holds. The number of ranks is
-    ``target.layout.dp`` of the request.
+    The arguments, the status rule and what is raised are those of
+    ``selfbench_artifact.build_rank_result``, which this calls with ``sglbench_rules.RULES`` and the
+    ``producer`` block of this producer. What this producer holds beyond it, before the rows are built
+    (``check_rows``):
 
-    request, request_sha256
-        The request document as the pod read it, which is echoed whole, and the SHA-256 of the bytes of the
-        request file.
-    run_id, started_at, completed_at, elapsed_seconds
-        The pod's own identifier of this launch, the two wall-clock times of the run as text, and the seconds
-        the benchmark took. The time spent in the timed steps (``run.measured_seconds``) is summed here: over
-        the points, the largest ``wall_time`` of the point over the ranks, by plain left-to-right addition in
-        id order. A sum above ``elapsed_seconds`` raises.
-    environment
-        The record of ``selfbench_contract.environment_record``.
-    checks
-        The rows of the facts check, in the order they were made.
-    engine
-        The ``engine`` block, or None for a run that failed before the engine was built. Its ``layout`` holds
-        the six sizes and ``dp_size``; ``dp_rank`` is set here.
-    protocol
-        The ``protocol`` block, or None. A result with points needs it.
-    grid
-        The ``grid`` block, or None for a run that failed before the grid existed. The dict
-        ``sglbench_rules.grid`` returns may be handed over as it is: its ``points`` are left out.
     measurements
         The completed points in execution order, from ``build_measurement``. Their ids must be exactly
-        ``1..len(measurements)`` and each must have one step record for every rank.
-    diagnostics
-        The ``diagnostics[]`` entries of the run. The entry of a failed point is added here.
-    stop_reason
-        None, ``"timeout"`` (the time budget ended the run) or ``"signal"`` (the run was told to stop).
+        ``1..len(measurements)``, each must have one step record for every rank, and its state must be the
+        one its stamps give (``point_state``).
     failure
-        None, or ``{"point": point dict or None, "reason": word, "detail": text or None, "engine_message":
-        text or None}`` for what ended the run. A failed point must be the next one in id order; its id goes
-        in front of ``error.detail``.
+        A failed point must be the next one in id order and carry the stamps of its state.
 
-    Every argument is copied, and must be JSON data without NaN or infinity, with a str for every dict key at
-    every depth; a tuple is accepted and is written as a list. The result is serialised once here, so a value
-    that cannot be written raises at this call and not in ``write_artifacts`` after the sweep.
-
-    Status, in this order:
-        1. ``failure`` given: ``failed``.
-        2. ``stop_reason`` is ``"timeout"``: ``partial``.
-        3. otherwise ``complete``. A stop reason ``"signal"`` without a failure raises: a stop fails the run.
-    Whether the status fits what the result holds (a complete run measured every point of its grid, a partial
-    one fewer, a failed result names a reason the contract knows, a stop reason goes with the reason
-    ``stopped``, the fact rules find their rows in ``checks``) is decided by
-    ``selfbench_contract.validate_result`` with SGLang's rules, which is run on the result before it is
-    returned. Its refusal is raised as it is (ValueError); every other inconsistency is a producer bug and
-    raises TypeError or ValueError.
+    This producer ends a run at the first point that fails and never skips one, so a result has no skipped
+    point.
     """
-    _require_int(dp_rank, "dp_rank", minimum=0)
-    _require_text(run_id, "run_id")
-    if stop_reason not in (None, STOP_REASON_TIMEOUT, STOP_REASON_SIGNAL):
-        raise ValueError(
-            f"stop_reason must be None, {STOP_REASON_TIMEOUT!r} or {STOP_REASON_SIGNAL!r}, got {stop_reason!r}"
-        )
-    if type(elapsed_seconds) not in (float, int):
-        raise TypeError(f"elapsed_seconds must be a number, got {elapsed_seconds!r}")
-    if not math.isfinite(elapsed_seconds) or elapsed_seconds < 0:
-        raise ValueError(f"elapsed_seconds must be finite and >= 0, got {elapsed_seconds!r}")
-    blocks = {"request": request, "environment": environment, "engine": engine, "protocol": protocol, "grid": grid}
-    for name, block in blocks.items():
-        if block is not None:
-            _require_json(_require_mapping(block, name), name)
-    check_rows = _require_sequence(checks, "checks")
-    _require_json(check_rows, "checks")
-    entries = _require_sequence(diagnostics, "diagnostics")
-    _require_json(entries, "diagnostics")
-    try:
-        read = contract.read_request(request)
-    except ValueError as error:
-        raise ValueError(f"request: {error}") from error
-    ranks = read["target"]["layout"]["dp"]
-    if dp_rank >= ranks:
-        raise ValueError(f"dp_rank {dp_rank} is outside the {ranks} ranks of the request")
-
-    measured = _require_sequence(measurements, "measurements")
-    coordinates: set[tuple[str, int, int, int]] = set()
-    for position, measurement in enumerate(measured):
-        _check_measurement(measurement, position=position, ranks=ranks)
-        point = measurement["point"]
-        # AISim publishes one row per physical coordinate and raises on a second sample of the same one
-        # (native_artifact.py, select_native_measurements), after the whole run has been collected.
-        coordinate = (
-            point["point_type"],
-            point["batch_size"],
-            point["total_prefill_tokens"],
-            point["total_kv_read_tokens"],
-        )
-        if coordinate in coordinates:
-            raise ValueError(f"benchmark_id={point['benchmark_id']}: second measurement of coordinate {coordinate}")
-        coordinates.add(coordinate)
-    completed = len(measured)
-
-    grid_block = None
-    if grid is not None:
-        grid_block = {key: copy.deepcopy(value) for key, value in grid.items() if key != "points"}
-    expected_points = grid_block.get("expected_points", 0) if grid_block is not None else 0
-    written_diagnostics = copy.deepcopy(entries)
-    error: dict[str, Any] | None = None
-    errors: list[str] = []
-    if failure is not None:
-        status = STATUS_FAILED
-        failed = _check_failure(failure, completed=completed)
-        detail = failed["detail"]
-        if failed["point"] is not None:
-            place = f"benchmark_id={failed['point']['benchmark_id']}"
-            detail = place if detail is None else f"{place}: {detail}"
-            written_diagnostics.append({"kind": DIAGNOSTIC_FAILED_POINT, "point": failed["point"]})
-        error = {"reason": failed["reason"], "detail": detail, "engine_message": failed["engine_message"]}
-        errors = [failure_text(failed)]
-    elif stop_reason == STOP_REASON_TIMEOUT:
-        status = STATUS_PARTIAL
-        # "error" stays None (the run did not fail). The gate prints "errors" when it refuses the file, so
-        # the reason for the refusal is put there.
-        errors = [f"the time budget ended the run after {completed} of {expected_points} points"]
-    elif stop_reason is not None:
-        raise ValueError(f"the stop reason {stop_reason!r} needs a failure: a run that was told to stop failed")
-    else:
-        status = STATUS_COMPLETE
-
-    results = []
-    measured_seconds = 0.0
-    for measurement in measured:
-        fpms = measurement["rank_fpms"]
-        results.append(
-            {
-                "point": copy.deepcopy(measurement["point"]),
-                "state": measurement["state"],
-                "state_method": measurement["state_method"],
-                # A row holds this rank's own step record only.
-                "fpms": [copy.deepcopy(fpms[dp_rank])],
-            }
-        )
-        # The time of a point is the largest rank wall_time. For prefill each rank's wall_time is its one
-        # extend batch of the point, so the point's time is the slowest rank's batch. For decode with more
-        # than one rank it is the largest per-rank SAMPLE: each rank's wall_time is its own upper median of
-        # steps 3 to 5 (decode_wall_time) and the ranks need not pick the same step, so the point's time is
-        # not the time of any one step. It is never above, and can be below, the upper median of the per-step
-        # slowest-rank times: this module does not reduce across ranks before it takes the median. max()
-        # returns one of the floats unchanged, and the sum is plain left-to-right addition in id order.
-        measured_seconds += max(fpms[rank]["wall_time"] for rank in range(ranks))
-    if measured_seconds > elapsed_seconds:
-        raise ValueError(
-            f"the measured steps sum to {measured_seconds!r} s, more than the elapsed {elapsed_seconds!r} s of the run"
-        )
-
-    payload: dict[str, Any] = {
-        "schema": contract.RESULT_SCHEMA,
-        "schema_version": contract.RESULT_SCHEMA_VERSION,
-        "artifact_type": contract.ARTIFACT_RANK,
-        "status": status,
-        "valid": status == STATUS_COMPLETE,
-        "stop_reason": stop_reason,
-        "error": error,
-        "errors": errors,
-        "run": {
-            "run_id": run_id,
-            **{key: read["run"][key] for key in ("cell_id", "plan_sha256", "attempt_id")},
-            "request_sha256": request_sha256,
-            "started_at": started_at,
-            "completed_at": completed_at,
-            "elapsed_seconds": elapsed_seconds,
-            "measured_seconds": measured_seconds,
-        },
-        "producer": {"name": PRODUCER_NAME, "version": PRODUCER_VERSION, "backend": BACKEND, "variant": None},
-        "request": copy.deepcopy(request),
-        "environment": copy.deepcopy(environment),
-        "checks": copy.deepcopy(check_rows),
-    }
-    if engine is not None:
-        block = copy.deepcopy(engine)
-        if not isinstance(block.get("layout"), dict):
-            raise TypeError("engine must hold its layout as a dict")
-        block["layout"]["dp_rank"] = dp_rank
-        payload["engine"] = block
-    if protocol is not None:
-        payload["protocol"] = copy.deepcopy(protocol)
-    if grid_block is not None:
-        payload["grid"] = grid_block
-    payload.update(
-        {
-            "coverage": {"expected_points": expected_points, "completed_points": completed, "skipped_points": 0},
-            "results": results,
-            # This producer ends a run at the first point that fails and never skips one.
-            "skipped_points": [],
-            "diagnostics": written_diagnostics,
-        }
+    return core_artifact.build_rank_result(
+        rules=_rules().RULES,
+        producer=PRODUCER,
+        dp_rank=dp_rank,
+        request=request,
+        request_sha256=request_sha256,
+        run_id=run_id,
+        started_at=started_at,
+        completed_at=completed_at,
+        elapsed_seconds=elapsed_seconds,
+        environment=environment,
+        checks=checks,
+        engine=engine,
+        protocol=protocol,
+        grid=grid,
+        measurements=measurements,
+        diagnostics=diagnostics,
+        stop_reason=stop_reason,
+        failure=failure,
+        check_rows=check_rows,
     )
-    contract.validate_result(payload, _rules().RULES)
-    return payload
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # Merged file
 # ---------------------------------------------------------------------------------------------------------------
-
-
-def _rank_names(rank_payloads: list[Any]) -> list[str]:
-    """The names of the rank files of ``rank_payloads``, from the output path of the request they echo."""
-    for position, payload in enumerate(rank_payloads):
-        if not isinstance(payload, dict):
-            raise TypeError(f"rank_payloads[{position}] must be a dict, got {type(payload).__name__}")
-    try:
-        output_path = contract.read_request(rank_payloads[0].get("request"))["run"]["output_path"]
-    except ValueError as error:
-        raise ValueError(f"rank_payloads[0]: result.{error}") from error
-    return contract.result_paths(output_path, len(rank_payloads))["rank_paths"]
-
-
-def _merged(rank_payloads: list[Any], texts: list[str]) -> dict[str, Any]:
-    """The merged file of ``rank_payloads``, whose files will hold ``texts``. Checked before it is returned."""
-    rules = _rules().RULES
-    if not rank_payloads:
-        raise ValueError("there is no rank result")
-    names = _rank_names(rank_payloads)
-    # The rank set first: its refusal names the rank result, where the checks below would name a key.
-    contract.validate_rank_set(rank_payloads, rules)
-    files = [contract.file_entry(name, text.encode("ascii")) for name, text in zip(names, texts, strict=True)]
-    merged = copy.deepcopy(rank_payloads[0])
-    merged["artifact_type"] = contract.ARTIFACT_MERGED
-    merged["files"] = files
-    for index, row in enumerate(merged["results"]):
-        row["fpms"] = [copy.deepcopy(payload["results"][index]["fpms"][0]) for payload in rank_payloads]
-    contract.validate_merged(merged, rank_payloads, files, rules)
-    return merged
 
 
 def build_merged_artifact(rank_payloads: Any) -> dict[str, Any]:
@@ -1100,8 +796,7 @@ def build_merged_artifact(rank_payloads: Any) -> dict[str, Any]:
     be theirs (``validate_merged``); a refusal is raised as it is (ValueError). A ``failed`` run has no merged
     file: ``validate_merged`` refuses failed rank results. A ``partial`` run has one.
     """
-    payloads = _require_sequence(rank_payloads, "rank_payloads")
-    return _merged(payloads, [_serialize(payload) for payload in payloads])
+    return core_artifact.build_merged_result(rank_payloads, _rules().RULES)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1109,64 +804,13 @@ def build_merged_artifact(rank_payloads: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def _serialize(payload: Any) -> str:
-    """JSON text of a payload. NaN and infinity raise instead of producing a file no strict reader accepts.
-
-    The default ``ensure_ascii`` keeps the text pure ASCII: every character outside ASCII is written as an
-    escape, a stray byte of an engine message or of a variable (which Python holds as a lone surrogate)
-    included. The file then reads the same under UTF-8 and under the locale's default encoding, and the text
-    is recorded as it was.
-    """
-    return json.dumps(payload, allow_nan=False)
-
-
-def _atomic_write_text(path: str, text: str) -> None:
-    directory, name = os.path.split(path)
-    if not name:
-        raise ValueError(f"path must name a file, got {path!r}")
-    # The leading dot and the ".tmp" ending keep the temporary out of every "benchmark*.json" sweep: AISim
-    # parses each match as a rank result (native_artifact.py, _rank_artifacts; runner.py,
-    # _runtime_timing_summary). The random token keeps a temporary left behind by a killed earlier process
-    # with the same pid (pids repeat across container restarts) from colliding with this one.
-    temporary = os.path.join(directory, f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
-    created = False
-    replaced = False
-    try:
-        with open(temporary, "x", encoding="utf-8") as handle:  # "x": never write into an existing file
-            created = True
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        # The rename is atomic: a reader sees the old file or the complete new one. The gate treats a
-        # missing file as "still running" and any readable one as final, so a half-written file must not exist.
-        os.replace(temporary, path)
-        replaced = True
-    finally:
-        if created and not replaced:  # remove only a temporary this call created
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(temporary)
-
-
-def atomic_write_json(path: str | os.PathLike[str], payload: Any) -> None:
-    """Write ``payload`` as JSON to ``path`` so that the file appears complete or not at all.
-
-    The payload is serialised first, so a value that is not JSON (or NaN, infinity) raises before anything
-    touches the disk. The parent directory must exist; it is not created here. The payload is not checked
-    against the contract.
-    """
-    target = os.fspath(path)
-    if not isinstance(target, str):
-        raise TypeError(f"path must be a str path, got {path!r}")
-    _atomic_write_text(target, _serialize(payload))
-
-
 def write_artifacts(output_path: str, rank_payloads: Any) -> dict[str, Any]:
     """Write the rank files of one run, then the merged file.
 
     ``rank_payloads`` is the list for ranks ``0..dp-1`` (every rank of the run is written here, so all ranks
     are on one node), with the result of rank ``i`` at index ``i``; it goes to
-    ``rank_output_path(output_path, i)``. ``output_path`` is ``run.output_path`` of the request the results
-    echo; the gate refuses a result file that stands under another name
+    ``selfbench_artifact.rank_output_path(output_path, i)``. ``output_path`` is ``run.output_path`` of the
+    request the results echo; the gate refuses a result file that stands under another name
     (``selfbench_contract.check_results``).
 
     Everything is checked and serialised before the first file is written, so an error leaves the disk
@@ -1183,21 +827,4 @@ def write_artifacts(output_path: str, rank_payloads: Any) -> dict[str, Any]:
 
     Returns ``{"rank_files": [...], "merged_output_path": str | None}``.
     """
-    payloads = _require_sequence(rank_payloads, "rank_payloads")
-    if not payloads:
-        raise ValueError("there is no rank result")
-    rank_paths = contract.result_paths(output_path, len(payloads))["rank_paths"]
-    texts = [_serialize(payload) for payload in payloads]
-    documents = list(zip(rank_paths, texts, strict=True))
-    merged_path: str | None = None
-    if all(isinstance(payload, dict) for payload in payloads) and payloads[0].get("status") == STATUS_FAILED:
-        contract.validate_rank_set(payloads, _rules().RULES)
-    else:
-        merged = _merged(payloads, texts)
-        merged_path = merged_output_path(rank_paths[0])
-        documents.insert(0, (merged_path, _serialize(merged)))
-
-    # "documents" is [merged, rank 0, rank 1, ...]; written back to front, the merged file lands last.
-    for path, text in reversed(documents):
-        _atomic_write_text(path, text)
-    return {"rank_files": list(rank_paths), "merged_output_path": merged_path}
+    return core_artifact.write_results(output_path, rank_payloads, _rules().RULES)

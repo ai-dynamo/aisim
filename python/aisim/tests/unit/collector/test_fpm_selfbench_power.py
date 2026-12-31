@@ -118,8 +118,6 @@ def _no_block(payload):
 # The power block of the result contract
 # -----------------------------------------------------------------------------------------------------------------
 
-PREFILL, CACHED, DECODE = 0, 1, 2  # the rows of a default result
-
 
 @pytest.mark.parametrize(
     "build",
@@ -138,7 +136,6 @@ def test_a_result_of_a_request_with_a_power_window_holds_a_power_block_in_every_
 
 
 POWER = "result.results[0].fpms[0].power"
-DECODE_POWER = "result.results[2].fpms[0].power"
 
 
 @pytest.mark.parametrize(
@@ -179,9 +176,6 @@ DECODE_POWER = "result.results[2].fpms[0].power"
         (_with(kv_drift_tokens=-1), f"{POWER}.kv_drift_tokens: must be"),
         (_with(kv_drift_tokens=None), f"{POWER}.kv_drift_tokens: must be"),
         (_with(kv_drift_tokens=8), f"{POWER}.kv_drift_tokens: must be 0 for a prefill point, got 8"),
-        (_with(step_wall_times_s=0.05), f"{POWER}.step_wall_times_s: must be a list"),
-        (_with(DECODE, step_wall_times_s=[0.05, "0.05"]), f"{DECODE_POWER}.step_wall_times_s[1]: must be"),
-        (_with(DECODE, step_wall_times_s=[0.05, None]), f"{DECODE_POWER}.step_wall_times_s[1]: must be"),
     ],
 )
 def test_validate_result_refuses_a_power_block_that_does_not_follow_the_contract(change, message):

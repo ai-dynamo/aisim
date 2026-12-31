@@ -11,8 +11,11 @@
 """Driver of the SGLang self-benchmark: one run, from the recorder headers to the result files.
 
 This module runs in the launcher's process inside the SGLang pod, where AISim is not installed. It uses the
-standard library and the sibling modules ``selfbench_contract``, ``sglbench_rules``, ``sglbench_grid``,
-``sglbench_content`` and ``sglbench_artifact``. It imports no SGLang and reads no environment variable. The
+standard library and the sibling modules: of those every backend shares ``selfbench_adapter``,
+``selfbench_artifact``, ``selfbench_content``, ``selfbench_contract`` and ``selfbench_driver``, and of
+SGLang's ``sglbench_rules``, ``sglbench_grid``, ``sglbench_content``, ``sglbench_artifact`` and, for the names
+of its log files and the formats of its records, ``sglbench_recorder``. It imports no SGLang and reads no
+environment variable. The
 engine is an object the caller hands over: anything with ``generate(prompts, rids, max_new_tokens) ->
 list[dict]`` and ``stop_requested() -> bool``. Every setting is an argument (``RunSettings``): the request
 document of the run, from which the driver takes the phases, the caps, the points manifest, the time budget,
@@ -21,7 +24,8 @@ out about the engine before it built it. For a run whose prompts are dataset tex
 the text pool (``sglbench_content.TextPool``) and the record of the dataset it was made from; the driver
 reads no file and tokenizes nothing.
 
-A run (``BenchmarkRun.execute``), in this order:
+A run, in this order. The order is the shared driver's (selfbench_driver.py ``Run._run``), which asks the
+fact rules of step 4 and builds the result of step 8 itself and asks ``BenchmarkRun`` for the other steps:
 
 1. wait for one recorder header per scheduler process, check each one and find the leader of every
    attention-DP rank;
@@ -218,34 +222,38 @@ file and recorded in THIRD_PARTY_NOTICES.md.
 from __future__ import annotations
 
 import collections
-import copy
 import dataclasses
+import functools
 import json
 import math
 import os
 import time
 from collections.abc import Callable, Iterable
 
+import selfbench_adapter as core_adapter
+import selfbench_artifact as core_artifact
+import selfbench_content as core_content
 import selfbench_contract as contract
+import selfbench_driver as core_driver
 import sglbench_artifact as artifact
 import sglbench_content as content
 import sglbench_grid as grid
+import sglbench_recorder as recorder
 import sglbench_rules as rules
 
 # ---------------------------------------------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------------------------------------------
 
-# What the recorder writes, repeated here because this module imports only the sibling modules named in its
-# docstring, and the recorder is not one of them. The end-to-end tests of
+# What the recorder writes (sglbench_recorder.py). The end-to-end tests of
 # tests/unit/collector/test_fpm_sglbench_launcher.py run this driver on the logs of the real recorder. The
 # releases a run is taken for are not among these names: the list is ``sglbench_rules.TESTED_RELEASES``, and
-# the facts check holds the release of the headers to it (``BenchmarkRun._check_facts``).
-RECORD_FORMAT = 3
+# the facts check holds the release of the headers to it (sglbench_rules.py ``fact_checks``).
+RECORD_FORMAT = recorder.RECORD_FORMAT
 # The format of the recorder in a run that measures power: the same lines, with the GPU of each scheduler
 # process in its header and the two boundary lines of every power window in the leader log
 # (sglbench_recorder.py ``POWER_RECORD_FORMAT``).
-POWER_RECORD_FORMAT = 4
+POWER_RECORD_FORMAT = recorder.POWER_RECORD_FORMAT
 # The points whose power window is measured, as (phase, batch size, new tokens and cached tokens of one
 # request): the two points the window has run for (sglbench_rules.py, the note on power). The window of every
 # other point is reported as unavailable, with the word ``unsupported_power_point``.
@@ -255,9 +263,9 @@ POWER_POINTS = frozenset({(grid.PREFILL, 4, 2048, 0), (grid.DECODE, 4, 0, 8192)}
 POWER_WINDOW_MARGIN = 1.25
 # The most engine steps one power window takes.
 POWER_MAX_STEPS = 2000
-RECORDER_CLASS_NAME = "SglbenchRecorderScheduler"
-LOG_FILE_PREFIX = "sched-"
-LOG_FILE_SUFFIX = ".jsonl"
+RECORDER_CLASS_NAME = recorder.RECORDER_CLASS_NAME
+LOG_FILE_PREFIX = recorder.LOG_FILE_PREFIX
+LOG_FILE_SUFFIX = recorder.LOG_FILE_SUFFIX
 
 # The global warm-up is one prompt of 256 tokens, as in Dynamo's vLLM self-benchmark (_bench_step_warmup).
 WARMUP_PROMPT_TOKENS = 256
@@ -331,7 +339,7 @@ DEADLINE_PASSED = contract.DETAIL_TIME_BUDGET_PASSED
 # them: ``{"kind", "blocks", "error"}``.
 DIAGNOSTIC_LIMIT_REDUCED = "engine_limit_reduced"
 DIAGNOSTIC_HOST_UNREADABLE = "host_value_unreadable"
-DIAGNOSTIC_BLOCKS_OMITTED = "blocks_omitted"
+DIAGNOSTIC_BLOCKS_OMITTED = core_driver.DIAGNOSTIC_BLOCKS_OMITTED
 
 # ``protocol.timing`` of every result: a step is timed on the monotonic clock of the scheduler process, which
 # is a host clock, and SGLang offers no GPU time of a model step. The status therefore says ``unavailable``
@@ -362,18 +370,18 @@ _ONE_OUTPUT_TOKEN = grid.PREFILL_OUTPUT_TOKENS
 
 # The keys the record of the dataset of a text run must have. They are the four keys Dynamo's vLLM
 # self-benchmark writes about its dataset (_kvwarm_load_texts). The record may hold the three other keys the
-# content module writes (sglbench_content.py ``load_dataset``) and none beside these seven; it goes into
+# content module writes (selfbench_content.py ``load_dataset``) and none beside these seven; it goes into
 # ``protocol.content.dataset`` of the result as it is.
 _KVWARM_DATASET_KEYS = ("path", "sha256", "collection_pool", "conversations")
 _DATASET_KEYS = (*_KVWARM_DATASET_KEYS, "url", "downloaded", "cache_dir")
 # The form of the digest of the record: the one ``selfbench_contract.sha256_hex`` gives, which the reader of a
 # request holds every digest to.
-_SHA256_HEX_DIGITS = 64
-_LOWER_HEX_DIGITS = frozenset("0123456789abcdef")
+_SHA256_HEX_DIGITS = contract.SHA256_HEX_DIGITS
+_LOWER_HEX_DIGITS = contract.LOWER_HEX_DIGITS
 
 # How the message of the content plan begins when a text chain has used every conversation of the pool
-# (sglbench_content.py). test_fpm_sglbench_content.py expects these words of the plan; no test compares this copy.
-_POOL_EXHAUSTED = "text pool exhausted"
+# (selfbench_content.py ``check_chain_tokens``).
+_POOL_EXHAUSTED = core_content.POOL_EXHAUSTED
 
 # The response keys of one request, as the engine object returns them.
 _RESPONSE_INT_KEYS = ("prompt_tokens", "cached_tokens", "completion_tokens", "num_retractions")
@@ -479,12 +487,16 @@ _COUNTER_REASONS = (
 )
 
 
-class _Failure(Exception):
-    """A failure of the run. ``reason`` is ``<word>`` or ``<word>: <detail>``; ``_reason_and_detail`` parts it."""
+class _Failure(core_adapter.Failure):
+    """A failure of the run, made from ``<word>`` or ``<word>: <detail>``, which ``_reason_and_detail`` parts.
 
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
+    It is the failure the shared driver records (selfbench_adapter.py ``Failure``); its text is the words it
+    was made from.
+    """
+
+    def __init__(self, text: str) -> None:
+        reason, detail = _reason_and_detail(text)
+        super().__init__(reason, detail)
 
 
 def _reason_and_detail(text: str) -> tuple[str, str | None]:
@@ -497,35 +509,17 @@ def _reason_and_detail(text: str) -> tuple[str, str | None]:
     return word, (detail if separator else None)
 
 
-def _is_reason(word: object) -> bool:
-    """Whether ``word`` is a reason a result of this producer may carry (selfbench_contract.py, ``_check_reason``)."""
-    if type(word) is not str:
-        return False
-    if word in contract.RUN_FAILURE_REASONS or word in contract.POINT_FAILURE_REASONS:
-        return True
-    own = word[len(_OWN) :] if word.startswith(_OWN) else ""
-    return bool(own) and not any(character.isspace() for character in own)
-
-
-def utc_now() -> str:
-    """The wall-clock time as the text a result carries in ``run.started_at`` and ``run.completed_at``.
-
-    ISO 8601 in UTC with seconds, for example ``2026-11-14T10:00:00+00:00``. The launcher takes one reading when
-    it starts and hands it over as ``RunSettings.started_at_utc``.
-    """
-    return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+# The wall-clock time as the text a result carries (selfbench_driver.py ``utc_now``). The launcher takes one
+# reading when it starts and hands it over as ``RunSettings.started_at_utc``.
+utc_now = core_driver.utc_now
 
 
 class _CacheMiss(Exception):
     """A request found another number of cached tokens than planned. A point is then staged once more."""
 
 
-class _Stopped(Exception):
-    """The engine object said, after an engine call, that the run was told to stop. ``detail`` says after which."""
-
-    def __init__(self, detail: str) -> None:
-        super().__init__(detail)
-        self.detail = detail
+# The engine object said, after an engine call, that the run was told to stop (selfbench_adapter.py).
+_Stopped = core_adapter.Stopped
 
 
 def pool_cut_diagnostic(lines: Iterable[str]) -> dict:
@@ -550,11 +544,6 @@ def _shown(value: object) -> str:
     return str(value)
 
 
-def _same_json(first: object, second: object) -> bool:
-    """True when two values are written as the same JSON; ``true`` is not ``1``. ``TypeError`` for other data."""
-    return json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
-
-
 def _is_int(value: object) -> bool:
     """True for an ``int`` that is not a ``bool``."""
     return type(value) is int
@@ -567,11 +556,11 @@ def _is_int_list(value: object, length: int) -> bool:
 def _check_dataset_record(dataset: object) -> None:
     """Raise ``TypeError`` unless ``dataset`` is the record of the dataset of a text run.
 
-    The record is the one ``sglbench_content.load_dataset`` returns: a dict with the four keys of
+    The record is the one ``selfbench_content.load_dataset`` returns: a dict with the four keys of
     ``_KVWARM_DATASET_KEYS`` and no key beside the seven of ``_DATASET_KEYS``. Its ``path`` is the file the
     texts were read from, a text that is not empty, and its ``sha256`` the 64 lower-case hexadecimal digits
     of a SHA-256. Its ``collection_pool`` is the name under which the kept half of the conversations is
-    recorded (sglbench_content.py ``COLLECTION_POOL``), a text that is not empty, and its ``conversations``
+    recorded (selfbench_content.py ``COLLECTION_POOL``), a text that is not empty, and its ``conversations``
     the number of kept texts, a whole number of at least 1: a text run cannot have taken its text from no
     conversation. Each of the three other keys is held when the record has it: ``url`` is the address a file
     was fetched from and ``cache_dir`` the folder it is kept in, each None for a local file and else a text
@@ -991,17 +980,33 @@ _MODES = {
     (grid.PREFILL, grid.DECODE): grid.AGG,
 }
 
-# How much of a failed result is written when it cannot be written whole (``BenchmarkRun.write``): everything;
-# without the rows of the measured points; also without the ``engine``, ``protocol`` and ``grid`` blocks;
-# and, last, with nothing but the request, the environment, the retired names and the reason
-# ``internal_error``. Every level but the first says what it left out in a ``diagnostics[]`` entry of the
-# kind ``DIAGNOSTIC_BLOCKS_OMITTED``.
-_WHOLE, _WITHOUT_ROWS, _WITHOUT_BLOCKS, _BARE = range(4)
-_OMITTED_AT = {
-    _WITHOUT_ROWS: ["results"],
-    _WITHOUT_BLOCKS: ["results", "engine", "protocol", "grid"],
-    _BARE: ["results", "engine", "protocol", "grid", "checks", "diagnostics"],
-}
+
+def _step(method: Callable) -> Callable:
+    """A step of the run that the shared driver asks for: words two of its failures as the run records them.
+
+    - A text chain that used every conversation of the pool before a prompt was complete is a finding about
+      the dataset and about the point that asked for the prompt, not a fault of the code: the failure
+      ``content_too_shallow``. The check before the sweep is meant to make it impossible.
+    - A failure names the point that is being staged, and none when the run says there is none: a batch
+      that was written late for an earlier call is no failure of the point after it.
+    """
+
+    @functools.wraps(method)
+    def step(self: BenchmarkRun, *args: object, **kwargs: object) -> object:
+        try:
+            return method(self, *args, **kwargs)
+        except core_adapter.Failure as failure:
+            failure.no_point = self._current_point is None
+            raise
+        except ValueError as error:
+            if self._text_pool is not None and str(error).startswith(_POOL_EXHAUSTED):
+                shallow = core_adapter.Failure(
+                    REASON_CONTENT_TOO_SHALLOW, str(error), no_point=self._current_point is None
+                )
+                raise shallow from error
+            raise
+
+    return step
 
 
 class BenchmarkRun:
@@ -1015,17 +1020,19 @@ class BenchmarkRun:
     The constructor raises for what not even a failed result can be written without: a request the
     contract's reader refuses (``ValueError`` that starts with the key path), an output path or a run id that
     no result file and no request id can carry, and a request digest, a start time or an environment record
-    with which the barest failed result does not pass the contract validator. Every other setting is checked
-    by ``execute``, which records a bad one as a failure.
+    with which the barest failed result does not pass the contract validator. The last three are held by the
+    shared run (selfbench_driver.py ``Run``): the constructor makes one unless it is handed one (``run``), as
+    a launch hands it the run that the shared driver made, and that one raised for them where it was made.
+    Every other setting is checked by ``execute``, which records a bad one as a failure.
 
     ``mode`` is the grid module's word for the phases of the request, ``dp_size`` the number of attention-DP
     ranks (``target.layout.dp``) and ``output_path`` the path of the rank 0 result file
     (``run.output_path``); rank ``r`` above 0 is written beside it, at
-    ``sglbench_artifact.rank_output_path(output_path, r)``.
+    ``selfbench_artifact.rank_output_path(output_path, r)``.
 
     ``status`` is ``None`` until ``execute`` has returned or a failure was recorded, then ``"complete"``,
     ``"partial"`` or ``"failed"``. ``reason`` is ``None``, ``"timeout"`` or the failure in one line
-    (``sglbench_artifact.failure_text``), which is the entry of ``errors`` of the result. ``failure`` is the
+    (``selfbench_artifact.failure_text``), which is the entry of ``errors`` of the result. ``failure`` is the
     record behind that line, ``stop_reason`` the stop reason of the result and ``exit_code`` the exit code
     the launcher ends with for the outcome (``selfbench_contract.exit_code``).
     """
@@ -1039,6 +1046,7 @@ class BenchmarkRun:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], object] = time.sleep,
         now: Callable[[], str] = utc_now,
+        run: core_driver.Run | None = None,
     ) -> None:
         if not isinstance(settings, RunSettings):
             raise TypeError(f"settings must be a RunSettings record, got {type(settings).__name__}")
@@ -1049,15 +1057,13 @@ class BenchmarkRun:
         # The request with its defaults. What the reader refuses is raised: without a request there is no
         # output path, and so no file a failure could be written to.
         self._request = contract.read_request(settings.request)
-        run = self._request["run"]
+        asked = self._request["run"]
         self._mode = _MODES[tuple(self._request["workload"]["phases"])]
         # The number of rank files, and of the ranks every stage is sent to.
         self._dp_size = self._request["target"]["layout"]["dp"]
-        self._output_path = run["output_path"]
-        # The soft deadline in seconds, counted from ``started_at``.
-        self._timeout_seconds = run["time_budget_seconds"]
+        self._output_path = asked["output_path"]
         # Written into every step record as ``worker_id``.
-        self._label = run["label"]
+        self._label = asked["label"]
         self._content_seed = self._request["content"]["seed"]
         # Output tokens of the global warm-up; 0 skips it.
         self._warmup_iterations = self._request["measurement"]["warmup_iterations"]
@@ -1065,41 +1071,29 @@ class BenchmarkRun:
         self._power_window = self._request["measurement"]["power_window_seconds"]
         # These raise for a value that no result file and no request id can carry, for every rank.
         for rank in range(self._dp_size):
-            artifact.rank_output_path(self._output_path, rank)
-        artifact.merged_output_path(artifact.rank_output_path(self._output_path, 0))
+            core_artifact.rank_output_path(self._output_path, rank)
+        core_artifact.merged_output_path(core_artifact.rank_output_path(self._output_path, 0))
         self._run_tag = settings.run_id[:RUN_TAG_CHARACTERS]
         content.request_id(self._run_tag, 0, "free", 0, self._dp_size - 1, 0)
 
         self.settings = settings
         self.recorder_dir = os.fspath(recorder_dir)
         self.logs = RecorderLogs(self.recorder_dir)
-        self._started_at = started_at
         self._clock = clock
         self._sleep = sleep
-        self._now = now
 
-        self._executed = False
-        self._finished = False
-        self._execute_started_at: float | None = None
-        self._ended_at: float | None = None
-        # The wall-clock time of ``run.completed_at``: taken when ``execute`` ends, or when the first result
-        # of a run that was never executed is built.
-        self._completed_at: str | None = None
-        self._failure: dict | None = None
-        # Whether the soft deadline ended the sweep. The result is then partial, unless a failure is recorded
-        # as well: a failed result has no stop reason of the deadline and says ``DEADLINE_PASSED``.
-        self._timed_out = False
+        # Whether ``attach`` was called, and what it was given.
+        self._attached = False
+        self._engine_object: object = None
+        self._token_low = self._token_high = 0
+        # The recorder headers of the scheduler processes, None until they were accepted.
+        self._headers: dict[str, dict] | None = None
         self._grid: grid.Grid | None = None
-        # The ``grid`` block of the result: what ``sglbench_rules.grid`` returned, without its points.
-        self._grid_block: dict | None = None
         # The caps of the request as the record of the grid module, None until the grid was planned.
         self._caps: grid.SampleCaps | None = None
         # The ``engine`` block of the result without its ``native`` block, None until the headers were
-        # accepted; and the rows of the facts check made from it.
+        # accepted.
         self._engine: dict | None = None
-        self._fact_rows: list[dict] = []
-        # The ``diagnostics[]`` entries of the driver and those given to ``add_diagnostic``.
-        self._diagnostics: list[dict] = []
         self._limits: grid.Limits | None = None
         self._plan: content.ContentPlan | None = None
         # The text pool and the record of its dataset, both None in a run with seeded token ids.
@@ -1113,7 +1107,6 @@ class BenchmarkRun:
         self._enable_overlap: bool | None = None
         # The dtype of the KV pool that every scheduler process reported, None until the headers were checked.
         self._kv_cache_stored_dtype: str | None = None
-        self._measurements: list[dict] = []
         self._restaged: list[int] = []
         self._current_point: dict | None = None
         self._free_calls = 0
@@ -1123,18 +1116,26 @@ class BenchmarkRun:
         self._self_test_passed: list[str] = []
         self._first_tokens: dict[str, int] | None = None
         self._spare_first_tokens = 0
-        # How much of the result is written (``_WHOLE`` to ``_BARE``), and the entry that says what a level
-        # below ``_WHOLE`` left out and why.
-        self._level = _WHOLE
-        self._omission: dict | None = None
-        self._write_started = False
-        self._written: dict | None = None
-        # The barest failed result must be one the contract validator accepts, for every rank: the launcher
-        # then always has a file to say a failure in. What the artifact module raises for the request digest,
-        # the start time or the environment record is raised here.
-        trial = {"point": None, "reason": REASON_INTERNAL, "detail": None, "engine_message": None}
-        for rank in range(self._dp_size):
-            self._payload(rank, level=_BARE, failure=trial, completed_at=settings.started_at_utc)
+        # The outcome, the order of the steps and the result files are the shared run's
+        # (selfbench_driver.py ``Run``). A run that is given none makes its own; it raises for what not even
+        # a failed result can be written without.
+        if run is None:
+            run = core_driver.Run(
+                request=settings.request,
+                request_sha256=settings.request_sha256,
+                run_id=settings.run_id,
+                started_at_utc=settings.started_at_utc,
+                environment=settings.environment,
+                rules=rules.RULES,
+                producer=artifact.PRODUCER,
+                checks=settings.checks,
+                diagnostics=settings.diagnostics,
+                started_at=started_at,
+                clock=clock,
+                now=now,
+                check_rows=artifact.check_rows,
+            )
+        self._core = run
 
     # ------------------------------------------------------------------ outcome
 
@@ -1152,45 +1153,31 @@ class BenchmarkRun:
 
     @property
     def status(self) -> str | None:
-        if self._failure is not None:
-            return artifact.STATUS_FAILED
-        if not self._finished:
-            return None
-        if self._timed_out and len(self._measurements) < self._expected_points():
-            return artifact.STATUS_PARTIAL
-        return artifact.STATUS_COMPLETE
+        return self._core.status
 
     @property
     def reason(self) -> str | None:
-        status = self.status
-        if status == artifact.STATUS_PARTIAL:
-            return artifact.STOP_REASON_TIMEOUT
-        if status != artifact.STATUS_FAILED:
-            return None
-        return artifact.failure_text(self._failure)
+        return self._core.reason
 
     @property
     def failure(self) -> dict | None:
         """``{"point", "reason", "detail", "engine_message"}`` of the failure that was recorded, or ``None``."""
-        return copy.deepcopy(self._failure)
+        return self._core.failure
 
     @property
     def stop_reason(self) -> str | None:
         """``"timeout"`` for a partial run, ``"signal"`` for a run that failed as ``stopped``, else ``None``."""
-        status = self.status
-        if status == artifact.STATUS_PARTIAL:
-            return artifact.STOP_REASON_TIMEOUT
-        if status == artifact.STATUS_FAILED:
-            return self._stop_reason_of(self._failure)
-        return None
+        return self._core.stop_reason
 
     @property
     def exit_code(self) -> int:
         """The exit code of the launcher for the outcome. ``RuntimeError`` while the run has none."""
-        status = self.status
-        if status is None:
-            raise RuntimeError("the run has no outcome yet: execute has not returned and no failure was recorded")
-        return contract.exit_code(status, None if self._failure is None else self._failure["reason"])
+        return self._core.exit_code
+
+    @property
+    def _measurements(self) -> list:
+        """The measured points so far: the list of the shared run."""
+        return self._core.measurements
 
     def record_failure(self, reason: str, detail: str | None = None, engine_message: str | None = None) -> None:
         """Record a failure that belongs to no point. The first failure of a run is kept; later ones change nothing.
@@ -1207,35 +1194,7 @@ class BenchmarkRun:
         failure recorded after the soft deadline had ended the sweep has ``DEADLINE_PASSED`` at the end of
         its detail.
         """
-        if not _is_reason(reason):
-            raise ValueError(
-                f"reason must be a shared reason word of the contract or {_OWN}<word>, got {reason!r}; the "
-                "detail is another argument"
-            )
-        for name, text in (("detail", detail), ("engine_message", engine_message)):
-            if text is not None and (type(text) is not str or not text):
-                raise TypeError(f"{name} must be a str that is not empty, or None, got {text!r}")
-        if reason == REASON_ENGINE_REFUSED and engine_message is None:
-            raise ValueError(f"the reason {REASON_ENGINE_REFUSED!r} needs the engine's text as engine_message")
-        self._fail(reason, detail, None, engine_message)
-
-    def _fail(self, reason: str, detail: str | None, point: dict | None, engine_message: str | None = None) -> None:
-        # Once the files are written the outcome is the one they carry: a later failure changes nothing.
-        if self._failure is not None or self._written is not None:
-            return
-        if self._timed_out:
-            detail = DEADLINE_PASSED if detail is None else f"{detail}; {DEADLINE_PASSED}"
-        self._failure = {"point": point, "reason": reason, "detail": detail, "engine_message": engine_message}
-
-    def _fail_as(self, text: str, point: dict | None) -> None:
-        """Record the failure a ``_Failure`` carries: ``<word>`` or ``<word>: <detail>``."""
-        reason, detail = _reason_and_detail(text)
-        self._fail(reason, detail, point)
-
-    @staticmethod
-    def _stop_reason_of(failure: dict) -> str | None:
-        """The stop reason of a failed result: ``signal`` exactly for the reason ``stopped``."""
-        return artifact.STOP_REASON_SIGNAL if failure["reason"] == REASON_STOPPED else None
+        self._core.record_failure(reason, detail, engine_message)
 
     def add_diagnostic(self, entry: dict) -> None:
         """Add one entry to ``diagnostics[]`` of the result.
@@ -1243,24 +1202,12 @@ class BenchmarkRun:
         ``entry`` is a dict of JSON data with a ``kind`` that is a str, for example ``pool_cut_diagnostic``
         of the lines the launcher prints, or what the launcher has to say about the engine's shutdown. An
         entry that is the same JSON as one the run or the launcher's list already holds is written once
-        (``_diagnostic_entries``), and nothing is added once the files are written. ``TypeError`` for
+        (selfbench_driver.py ``Run._diagnostic_entries``), and nothing is added once the files are written.
+        ``TypeError`` for
         another shape; ``ValueError`` for the kind of a retired name, whose entries the driver makes itself
         from the environment record.
         """
-        if not isinstance(entry, dict) or type(entry.get("kind")) is not str or not entry["kind"]:
-            raise TypeError(f"a diagnostics entry must be a dict with a kind that is a str, got {entry!r}")
-        if entry["kind"] == contract.DIAGNOSTIC_RETIRED_NAME:
-            raise ValueError("the entries of the retired names are made from the environment record")
-        try:
-            # The serialization the result is written with (sglbench_artifact.py): no NaN, and no key that
-            # json would have to turn into text.
-            copied = json.loads(json.dumps(entry, allow_nan=False, skipkeys=False))
-        except (TypeError, ValueError) as error:
-            raise TypeError(f"a diagnostics entry must be JSON data: {error}") from error
-        if copied != entry:
-            raise TypeError(f"a diagnostics entry must be JSON data with a str for every key, got {entry!r}")
-        if self._written is None:
-            self._diagnostics.append(copied)
+        self._core.add_diagnostic(entry)
 
     def prefill_pool_cut(self) -> grid.PoolCut | None:
         """What the KV pool takes from the generated prefill block of this run, or ``None``.
@@ -1318,8 +1265,29 @@ class BenchmarkRun:
         A failure of the run is recorded, not raised: see ``status`` and ``reason``. An exception that is not
         an ``Exception`` (``SystemExit``, ``KeyboardInterrupt``) passes through, for the caller to record as a
         stop. A second call raises ``RuntimeError``. A run that already holds a failure sends nothing.
+
+        The order of the run is the shared driver's (selfbench_driver.py ``Run.execute``), which asks this
+        run for each step as the session of its engine: ``read_facts``, ``plan_points``, ``note_plan``,
+        ``settle_protocol`` and ``run``. ``attach`` takes the arguments alone, for a caller whose shared run
+        is executed elsewhere (the launcher's).
         """
-        if self._executed:
+        self.attach(
+            engine, token_low=token_low, token_high=token_high, text_pool=text_pool, dataset=dataset, on_grid=on_grid
+        )
+        self._core.execute(self)
+
+    def attach(
+        self,
+        engine: object,
+        *,
+        token_low: int,
+        token_high: int,
+        text_pool: content.TextPool | None = None,
+        dataset: dict | None = None,
+        on_grid: Callable[[], object] | None = None,
+    ) -> None:
+        """Give the run its engine and its content: the arguments of ``execute``, once."""
+        if self._attached:
             raise RuntimeError("execute was already called for this run")
         if (text_pool is None) != (dataset is None):
             given, absent = ("text_pool", "dataset") if dataset is None else ("dataset", "text_pool")
@@ -1328,66 +1296,71 @@ class BenchmarkRun:
             if not isinstance(text_pool, content.TextPool):
                 raise TypeError(f"text_pool must be a TextPool, got {type(text_pool).__name__}")
             _check_dataset_record(dataset)
-        self._executed = True
+        self._attached = True
+        self._engine_object = engine
+        self._token_low, self._token_high = token_low, token_high
         self._text_pool, self._dataset = text_pool, dataset
         self._on_grid = on_grid
-        if self._failure is not None:
-            return
-        self._execute_started_at = self._clock()
-        try:
-            self._run(engine, token_low, token_high)
-            self._finished = True
-        except _Failure as failure:
-            self._fail_as(failure.reason, self._current_point)
-        except _Stopped as stop:
-            # A stop is no finding about the point that was being staged, so the failure names none; the
-            # detail says which call the stop was found after.
-            self._fail(REASON_STOPPED, stop.detail, None)
-        except Exception as error:
-            exhausted = isinstance(error, ValueError) and str(error).startswith(_POOL_EXHAUSTED)
-            if self._text_pool is not None and exhausted:
-                # A text chain used every conversation of the pool before a prompt was complete. That is a
-                # finding about the dataset and about the point that asked for the prompt, not a fault of the
-                # code. The check before the sweep is meant to make it impossible.
-                self._fail(REASON_CONTENT_TOO_SHALLOW, str(error), self._current_point)
-                return
-            # An unexpected exception is not a finding about a point, so it names none in the result. The
-            # point that was being staged is said in the text.
-            point = self._current_point
-            where = "" if point is None else f" (while staging benchmark_id={point['benchmark_id']})"
-            self._fail(REASON_INTERNAL, f"{type(error).__name__}: {error}{where}", None)
-        finally:
-            self._ended_at = self._clock()
-            self._completed_at = self._now()
 
-    def _run(self, engine: object, token_low: int, token_high: int) -> None:
+    # ------------------------------------------------------------------ the session of the shared run
+
+    def prepare(self) -> None:
+        """Nothing: ``attach`` has given the run what it needs of the engine."""
+
+    @_step
+    def read_facts(self) -> None:
+        """Check the settings and the request, read the recorder headers and make the ``engine`` block."""
         self._check_settings()
         self._check_request()
         headers = self._wait_for_headers()
         self._check_headers(headers)
         self._limits = self._limits_of(headers)
         self._engine = self._engine_block(headers)
-        self._check_facts()
-        built = self._build_grid()
+        self._headers = headers
+        self._note_reduced_limits()
+
+    def engine(self) -> dict | None:
+        """The ``engine`` block for the state now (``_engine_now``)."""
+        return self._engine_now()
+
+    @_step
+    def plan_points(self) -> dict:
+        """Hold the layout the engine resolved, then plan the points (``_build_grid``)."""
+        self._check_layout()
+        return self._build_grid()
+
+    @_step
+    def note_plan(self) -> None:
+        """Call ``on_grid`` of ``execute``, when one was given."""
         if self._on_grid is not None:
             self._on_grid()
-        if built.missing_phases:
-            # The rows of a phase the request asks for cannot be measured on this engine at all.
-            phases = ", ".join(built.missing_phases)
-            raise _Failure(f"{REASON_REJECTED}: no feasible benchmark points for phase(s): {phases}")
-        self._check_request_caps(headers)
-        self._plan = self._content_plan(token_low, token_high)
-        self._check_protocol()
-        self._dry_build()
+
+    @_step
+    def settle_protocol(self) -> None:
+        """Hold the request caps of the engine to the planned points and make the content plan."""
+        self._check_request_caps(self._headers)
+        self._plan = self._content_plan(self._token_low, self._token_high)
+
+    def protocol(self) -> dict | None:
+        """The ``protocol`` block for the state now (``_protocol_block``)."""
+        return self._protocol_block()
+
+    @_step
+    def run(self, points: object, sink: core_adapter.Sink, stop: core_adapter.Stop) -> None:
+        """The self-test, the warm-up and the sweep over the planned points, in their order.
+
+        ``points`` are the point dicts ``plan_points`` returned; the sweep stages from the records of the
+        grid module it kept for them.
+        """
+        engine = self._engine_object
         self._require_no_fault()
         self._run_self_test(engine)
         self._warm_up(engine)
-        for point in built.points:
+        for point in self._grid.points:
             self._require_no_fault()
             # The soft deadline is looked at between two points only, and before the first one. A point that
             # has started is finished; a deadline that passes after the last point leaves the run complete.
-            if self._clock() - self._started_at >= self._timeout_seconds:
-                self._timed_out = True
+            if stop.deadline_passed():
                 # No call follows the last one, so the look for a batch that was written late for it is made
                 # here, as at the end of the sweep. The deadline is noted first: a late batch then fails the
                 # run, and the failed result says in its detail that the deadline had passed
@@ -1396,10 +1369,17 @@ class BenchmarkRun:
                 return
             record = point.as_dict()
             self._current_point = record
-            self._measurements.append(self._measure(engine, point, record))
+            sink.begin(record)
+            sink.completed(self._measure(engine, point, record))
             self._current_point = None
         self._require_no_fault()
         self._refuse_late_batches()
+
+    def prepare_stop(self) -> None:
+        """Nothing: the engine is the caller's."""
+
+    def close(self) -> None:
+        """Nothing: the engine is the caller's."""
 
     def _check_settings(self) -> None:
         settings = self.settings
@@ -1725,7 +1705,8 @@ class BenchmarkRun:
         """
         leader = self._leaders[0]
         header = headers[leader]
-        limits = self._limits.as_dict()
+        # The keys that restate the limits record, which ``native.limits`` holds whole (``_native_facts``).
+        restated = rules.restated_limits(self._limits.as_dict())
         parts = self.settings.engine
         expert_layers = self._request["target"]["model"]["has_expert_layers"]
         try:
@@ -1752,18 +1733,11 @@ class BenchmarkRun:
             "argv": parts["argv"],
             "layout": {**layout, "dp_size": self._dp_size},
             "limits": {
-                "max_num_batched_tokens": limits["chunked_prefill_size"],
-                "max_num_seqs": limits["max_running_requests"],
+                **restated["limits"],
                 "context_length": _header_value(leader, header, _CONTEXT_LENGTH_NAME),
-                "max_kv_tokens": limits["max_total_num_tokens"],
-                "kv_block_tokens": limits["page_size"],
                 "scope": "identical",
             },
-            "graphs": {
-                "decode_batch_sizes": limits["decode_graph_sizes"],
-                "prefill_token_sizes": limits["prefill_graph_sizes"],
-                "resolution": "resolved",
-            },
+            "graphs": {**restated["graphs"], "resolution": "resolved"},
             "kv_cache": {
                 "dtype": self._request["engine"]["kv_cache_dtype"],
                 "stored_dtype": self._kv_cache_stored_dtype,
@@ -1827,34 +1801,31 @@ class BenchmarkRun:
             raise ValueError(f"settings.engine['native'] may not contain {clash}: the driver writes these keys")
         return {**self._engine, "native": {**launcher, **self._native_facts()}}
 
-    def _check_facts(self) -> None:
-        """Hold what the engine resolved against the request, once the headers say it.
+    def _note_reduced_limits(self) -> None:
+        """Repeat a limit SGLang lowered as a ``diagnostics[]`` entry.
 
         The rows are those ``sglbench_rules.fact_checks`` gives for the request and the ``engine`` block:
         the release, the layout, the expert layers, the three facts of the KV cache (the stored dtype and
         the state of the prefix cache are known from the headers only) and the limits, which are held whole
-        and together with SGLang's own. They go into ``checks[]`` behind the launcher's rows. A row with the
-        verdict ``fail`` ends the run with the reason ``resolved_facts_mismatch`` before any request is sent;
-        the result then holds the row and the ``engine`` block. A limit SGLang lowered (the verdict
+        and together with SGLang's own. The shared driver makes them once more, puts them into ``checks[]``
+        behind the launcher's rows and ends the run on a row with the verdict ``fail``, with the reason
+        ``resolved_facts_mismatch`` and before any request is sent; the result then holds the row and the
+        ``engine`` block (selfbench_driver.py ``Run._check_facts``). A limit SGLang lowered (the verdict
         ``adjusted`` of a limit rule: the cap of running requests, which SGLang lowers to what the KV pool
-        allows) is no mismatch: the run goes on with the lower cap, and the row is repeated as a
+        allows) is no mismatch: the run goes on with the lower cap, and the row is repeated here as a
         ``diagnostics[]`` entry.
+        """
+        for row in rules.fact_checks(self.settings.request, self._engine_now()):
+            if row["verdict"] == contract.VERDICT_ADJUSTED and row["rule"].startswith("limits."):
+                self.add_diagnostic({"kind": DIAGNOSTIC_LIMIT_REDUCED, **row})
 
-        The six sizes of ``engine.layout`` are held to the layout of the request as well, as the contract
-        validator holds them in every result that is not failed. The layout rule of the fact rows compares
-        SGLang's own sizes and leaves ``moe_tp`` out.
+    def _check_layout(self) -> None:
+        """Hold the six sizes of ``engine.layout`` to the layout of the request.
+
+        The contract validator holds them in every result that is not failed. The layout rule of the fact
+        rows compares SGLang's own sizes and leaves ``moe_tp`` out.
         """
         engine = self._engine_now()
-        rows = rules.fact_checks(self.settings.request, engine)
-        self._fact_rows = copy.deepcopy(rows)
-        failed = []
-        for row in rows:
-            if row["verdict"] == contract.VERDICT_FAIL:
-                failed.append(f"{row['rule']}: {row.get('detail') or 'the resolved value is not the requested one'}")
-            elif row["verdict"] == contract.VERDICT_ADJUSTED and row["rule"].startswith("limits."):
-                self.add_diagnostic({"kind": DIAGNOSTIC_LIMIT_REDUCED, **row})
-        if failed:
-            raise _Failure(f"{REASON_FACTS_MISMATCH}: {'; '.join(failed)}")
         resolved = {key: value for key, value in engine["layout"].items() if key != "dp_size"}
         cell = {key: self._request["target"]["layout"][key] for key in resolved}
         differing = sorted(key for key in resolved if resolved[key] != cell[key])
@@ -1864,15 +1835,16 @@ class BenchmarkRun:
                 f"they differ in {', '.join(differing)}"
             )
 
-    def _build_grid(self) -> grid.Grid:
-        """Plan the points of the run through the rule function, and keep its result as the ``grid`` block.
+    def _build_grid(self) -> dict:
+        """Plan the points of the run through the rule function, and return what it returned.
 
         ``sglbench_rules.grid`` plans from the phases, the source and the six caps of the request, the
         limits every rank reported and, for a request whose points come from a file, the parsed text of
         ``workload.points.manifest``. What it refuses rejects the run: a limit or a cap the grid module does
         not take, a manifest that cannot be parsed, a manifest point that does not fit. The points come back
         as the dicts a result carries; the driver stages from the records of the grid module, so each dict
-        is turned back into its record and must give the same dict again.
+        is turned back into its record and must give the same dict again. The shared driver keeps what is
+        returned, without its points, as the ``grid`` block of the result.
         """
         points = self._request["workload"]["points"]
         try:
@@ -1896,9 +1868,8 @@ class BenchmarkRun:
             records.append(point)
         caps = planned["inputs"]["caps"]
         self._caps = grid.SampleCaps(**{rules.CAP_FIELDS[name]: caps[name] for name in rules.CAP_FIELDS})
-        self._grid_block = {key: value for key, value in planned.items() if key != "points"}
         self._grid = grid.Grid(tuple(records), planned["digest"], tuple(planned["missing_phases"]), planned["source"])
-        return self._grid
+        return planned
 
     def _check_request_caps(self, headers: dict[str, dict]) -> None:
         """Both request caps must be unset or at least the largest batch of the grid.
@@ -2028,37 +1999,6 @@ class BenchmarkRun:
             )
         self._spare_first_tokens -= needed
 
-    def _check_protocol(self) -> None:
-        """Refuse a run whose ``protocol`` block no measured result could carry, before any request is sent.
-
-        The contract validator asks SGLang's rule about the block of every result that is not failed
-        (sglbench_rules.py ``protocol_refusal``: a model with expert layers, named by the request or found by
-        the pod, is measured with dataset text). The launcher decides the content before it builds the
-        engine; asked here as well, a run that reaches this point against the rule ends before its first
-        point and not when its rows are written.
-        """
-        refusal = rules.protocol_refusal(self.settings.request, self._engine_now(), self._protocol_block())
-        if refusal is not None:
-            raise _Failure(f"{REASON_REJECTED}: {refusal}")
-
-    def _dry_build(self) -> None:
-        """Build one result without points from the blocks of the run, for every rank.
-
-        A value that cannot be written (a part of the launcher's that is not JSON data, a block the contract
-        validator refuses) fails here, before any request, and not after the sweep. The result is built as a
-        failed one, the only status a result without points can have. The run then fails with the reason
-        ``internal_error``, and its result is written without the ``engine``, ``protocol`` and ``grid``
-        blocks, which are what could not be written.
-        """
-        trial = {"point": None, "reason": REASON_INTERNAL, "detail": "dry build", "engine_message": None}
-        try:
-            for rank in range(self._dp_size):
-                self._payload(rank, failure=trial, completed_at=self.settings.started_at_utc)
-        except (TypeError, ValueError) as error:
-            text = f"{type(error).__name__}: {error}"
-            self._leave_out(_WITHOUT_BLOCKS, text)
-            raise _Failure(f"{REASON_INTERNAL}: {text}") from error
-
     # ------------------------------------------------------------------ stages
 
     def _require_no_fault(self) -> None:
@@ -2099,7 +2039,9 @@ class BenchmarkRun:
             return
         rank, line, owner, decode_run = late[0]
         if self._current_point is not None and self._current_point["benchmark_id"] != owner:
-            self._current_point = None  # the batch belongs to a call outside the point that is being staged
+            # The batch belongs to a call outside the point that is being staged: the failure names no point
+            # (``_step``).
+            self._current_point = None
         raise _Failure(
             f"{REASON_DECODE_CONTEXT if decode_run else REASON_PREFILL_TOKENS}: {self._where(rank)}a "
             f"{line['mode']} batch (seq {line['seq']}) holds requests of a call that had already been checked"
@@ -2205,8 +2147,11 @@ class BenchmarkRun:
         the output-token count, ``max_new_tokens`` of srt/sampling/sampling_params.py ``SamplingParams``.
 
         After the call, whether it returned or raised, the engine object is asked whether the run was told
-        to stop (``_require_no_stop``). A stop ends the run before the responses and the logs of the call are
-        looked at: a call that a stop cut short says nothing about the engine.
+        to stop (selfbench_driver.py ``engine_call``). A stop ends the run before the responses and the logs
+        of the call are looked at: a call that a stop cut short says nothing about the engine. The launcher
+        says true when SGLang took a stop signal for itself, after which SGLang ends its scheduler processes
+        within seconds (sglbench_compat.py ``stop_requested``), and when its own handler noted a stop that
+        the engine call kept from reaching it (sglbench_launcher.py ``_EngineAdapter``).
         """
         size = self._dp_size
         batch = len(prompts[0]) if prompts else 0
@@ -2237,13 +2182,7 @@ class BenchmarkRun:
         self._refuse_late_batches()
         self.logs.forget()
         what = f"the {stage} call" if benchmark_id == 0 else f"the {stage} call of benchmark_id={benchmark_id}"
-        try:
-            responses = engine.generate(call_prompts, call_rids, output_tokens)
-        except Exception as error:
-            raised = f"{type(error).__name__}: {error}"
-            self._require_no_stop(engine, f"{what}, which raised {raised}")
-            raise _Failure(f"{REASON_ENGINE_CALL}: {raised}") from error
-        self._require_no_stop(engine, what)
+        responses = core_driver.engine_call(engine, call_prompts, call_rids, output_tokens, what)
         self._check_responses(call_rids, call_prompts, output_tokens, responses)
         for part in parts:
             part.responses = responses[part.rank :: size]
@@ -2257,21 +2196,6 @@ class BenchmarkRun:
         self._wait_for_batches(parts, _ONE_OUTPUT_TOKEN if missed else output_tokens, followers)
         self._checked = (benchmark_id, output_tokens, [(frozenset(part.rids), len(part.batches)) for part in parts])
         return _Stage(output_tokens, parts)
-
-    def _require_no_stop(self, engine: object, what: str) -> None:
-        """Ask the engine object whether the run was told to stop, and end the run when it was.
-
-        ``what`` names the engine call that has just ended. The answer must be a bool. The launcher says
-        true when SGLang took a stop signal for itself, after which SGLang ends its scheduler processes
-        within seconds (sglbench_compat.py ``stop_requested``), and when its own handler noted a stop
-        that the engine call kept from reaching it (sglbench_launcher.py ``_EngineAdapter``). Requests
-        sent after either would fail one by one for a reason that is not theirs.
-        """
-        stopped = engine.stop_requested()
-        if type(stopped) is not bool:
-            raise TypeError(f"engine.stop_requested() must return a bool, got {stopped!r}")
-        if stopped:
-            raise _Stopped(f"the run was told to stop; the engine said so after {what}")
 
     def _check_responses(
         self, rids: list[str], prompts: list[list[int]], output_tokens: int, responses: object
@@ -2656,8 +2580,8 @@ class BenchmarkRun:
         for name, check in zip(SELF_TEST_CHECKS, checks, strict=True):
             try:
                 check(engine, unit)
-            except _Failure as failure:
-                raise _Failure(f"{REASON_SELF_TEST}: {name}: {failure.reason}") from failure
+            except core_adapter.Failure as failure:
+                raise _Failure(f"{REASON_SELF_TEST}: {name}: {failure}") from failure
             except _CacheMiss as miss:
                 raise _Failure(f"{REASON_SELF_TEST}: {name}: {miss}") from miss
             self._self_test_passed.append(name)
@@ -2868,13 +2792,7 @@ class BenchmarkRun:
         def generate(prompts: list[list[int]], tag: str, outputs: int) -> list[dict]:
             rids = [f"{tag}-{index}" for index in range(len(prompts))]
             what = f"the power window of benchmark_id={point.benchmark_id}"
-            try:
-                responses = engine.generate(prompts, rids, outputs)
-            except Exception as error:
-                raised = f"{type(error).__name__}: {error}"
-                self._require_no_stop(engine, f"{what}, which raised {raised}")
-                raise _Failure(f"{REASON_ENGINE_CALL}: {raised}") from error
-            self._require_no_stop(engine, what)
+            responses = core_driver.engine_call(engine, prompts, rids, outputs, what)
             self._check_responses(rids, prompts, outputs, responses)
             self.logs.poll()
             return responses
@@ -2932,7 +2850,7 @@ class BenchmarkRun:
                 minimum_seconds=self._power_window,
                 decode_outputs=outputs,
             )
-        except _Failure as error:
+        except core_adapter.Failure as error:
             return artifact.unavailable_power("power_engine_call"), {"error": str(error)}
         finally:
             self.logs.forget()
@@ -3208,9 +3126,6 @@ class BenchmarkRun:
 
     # ------------------------------------------------------------------ result
 
-    def _expected_points(self) -> int:
-        return 0 if self._grid is None else len(self._grid.points)
-
     def _protocol_block(self) -> dict | None:
         """The ``protocol`` block for the state now, or ``None`` while the grid has not been planned.
 
@@ -3291,148 +3206,21 @@ class BenchmarkRun:
             }
         return block
 
-    def _launcher_list(self, name: str) -> list:
-        """The launcher's rows of ``checks[]`` or its ``diagnostics[]`` entries (``RunSettings``), as a new list.
-
-        A value that is no list gives none: ``_check_settings`` refused it, and the failure of the run says
-        so. An item that is not JSON data raises ``TypeError`` or ``ValueError`` with the name of the list in
-        front, as the artifact module words it for a block.
-        """
-        given = getattr(self.settings, name)
-        if not isinstance(given, list):
-            return []
-        try:
-            json.dumps(given, allow_nan=False)
-        except (TypeError, ValueError) as error:
-            raise type(error)(f"{name} is not JSON data: {error}") from error
-        return list(given)
-
-    def _checks(self, level: int) -> list:
-        """``checks[]`` of the result: the launcher's rows, then the rows of the driver that are not among them."""
-        if level >= _BARE:
-            return []
-        rows = self._launcher_list("checks")
-        rows.extend(row for row in self._fact_rows if not any(_same_json(row, written) for written in rows))
-        return rows
-
-    def _diagnostic_entries(self, level: int) -> list:
-        """``diagnostics[]`` of the result, each entry once.
-
-        One entry for every retired name the environment record lists, as the contract validator requires
-        (selfbench_contract.py ``validate_result``); then the launcher's entries and the driver's; then the
-        entry that says what was left out of the result.
-        """
-        environment = self.settings.environment
-        retired = environment.get("retired_set") if isinstance(environment, dict) else None
-        entries = [contract.retired_name_diagnostic(name) for name in retired] if isinstance(retired, list) else []
-        if level < _BARE:
-            entries.extend(self._launcher_list("diagnostics"))
-            entries.extend(self._diagnostics)
-        if self._omission is not None:
-            entries.append(self._omission)
-        kept: list = []
-        for entry in entries:
-            if not any(_same_json(entry, earlier) for earlier in kept):
-                kept.append(entry)
-        return kept
-
-    def _payload(
-        self,
-        rank: int = 0,
-        *,
-        level: int | None = None,
-        failure: dict | None = None,
-        completed_at: str | None = None,
-    ) -> dict:
-        """The result of one attention-DP rank for the state now.
-
-        The ranks differ in the rank of ``engine.layout`` and in the step record each row holds; everything
-        else is the same call. The ``engine`` block is there once the headers were accepted, and the
-        ``protocol`` and the ``grid`` block once the grid was planned, so a result that failed earlier has
-        none of them and a run that was told to stop after the build keeps its ``engine`` block and the rows
-        of the facts check. ``level`` is how much of the result is written (``_WHOLE`` to ``_BARE``): the
-        level of the run unless one is given. ``failure`` and ``completed_at`` replace the failure and the
-        end time of the run for a trial build.
-
-        The status follows from what is handed to the artifact module: a failure gives a failed result,
-        whose stop reason is ``signal`` exactly for the reason ``stopped``; a sweep the soft deadline ended
-        gives a partial one with the stop reason ``timeout``; anything else is complete.
-        """
-        level = self._level if level is None else level
-        failure = self._failure if failure is None else failure
-        blocks = level < _WITHOUT_BLOCKS
-        if failure is not None:
-            stop_reason = self._stop_reason_of(failure)
-        elif self._timed_out and len(self._measurements) < self._expected_points():
-            stop_reason = artifact.STOP_REASON_TIMEOUT
-        else:
-            stop_reason = None
-        return artifact.build_rank_artifact(
-            dp_rank=rank,
-            request=self.settings.request,
-            request_sha256=self.settings.request_sha256,
-            run_id=self.settings.run_id,
-            started_at=self.settings.started_at_utc,
-            completed_at=self._completed_at if completed_at is None else completed_at,
-            elapsed_seconds=self._elapsed(),
-            environment=self.settings.environment,
-            checks=self._checks(level),
-            engine=self._engine_now() if blocks else None,
-            protocol=self._protocol_block() if blocks else None,
-            grid=self._grid_block if blocks else None,
-            measurements=self._measurements,
-            diagnostics=self._diagnostic_entries(level),
-            stop_reason=stop_reason,
-            failure=failure,
-        )
-
-    def _elapsed(self) -> float:
-        """``run.elapsed_seconds``: from the start of ``execute`` to its end, on the clock of the deadline.
-
-        It is 0.0 for a run that was never executed. The engine build lies before it, as the model load lies
-        before the elapsed time of Dynamo's vLLM self-benchmark, which starts its clock at its first benchmark
-        step (``_bench_start_timing``). The soft deadline is another matter: it counts from ``started_at``.
-        """
-        if self._execute_started_at is None:
-            return 0.0
-        ended = self._clock() if self._ended_at is None else self._ended_at
-        return ended - self._execute_started_at
-
     def payloads(self) -> list[dict]:
         """The rank results of the run as it stands now: one per attention-DP rank, in rank order.
 
         Raises ``RuntimeError`` while the run has no outcome, and what
-        ``sglbench_artifact.build_rank_artifact`` raises for a state it cannot write, the refusal of the
+        ``selfbench_artifact.build_rank_result`` raises for a state it cannot write, the refusal of the
         contract validator among it.
         """
-        if self.status is None:
-            raise RuntimeError("the run has no outcome yet: execute has not returned and no failure was recorded")
-        if self._completed_at is None:
-            self._completed_at = self._now()
-        return [self._payload(rank) for rank in range(self._dp_size)]
-
-    def _leave_out(self, level: int, error: str) -> None:
-        """Write less of the result from here on: ``level``, with ``error`` in the entry that says what is left out.
-
-        From ``_WITHOUT_ROWS`` on the rows are dropped for good. Without rows a failed point is not the
-        point after the last row, so the failure keeps its words and names its point in the detail, where
-        the artifact module would have put it.
-        """
-        self._level = level
-        self._omission = {"kind": DIAGNOSTIC_BLOCKS_OMITTED, "blocks": list(_OMITTED_AT[level]), "error": error}
-        self._measurements = []
-        failure = self._failure
-        if failure is not None and failure["point"] is not None:
-            place = f"benchmark_id={failure['point']['benchmark_id']}"
-            detail = place if failure["detail"] is None else f"{place}: {failure['detail']}"
-            self._failure = {**failure, "point": None, "detail": detail}
+        return self._core.payloads()
 
     def write(self) -> dict:
         """Write the result files once and return ``{"status": ..., "paths": [...]}``.
 
         A failed run writes the rank files only. A complete or partial run writes the rank files and then the
         merged file. ``paths`` lists the rank files in rank order and then the merged file. Rank 0 is at
-        ``run.output_path`` of the request and rank ``r`` beside it (``sglbench_artifact.rank_output_path``).
+        ``run.output_path`` of the request and rank ``r`` beside it (``selfbench_artifact.rank_output_path``).
 
         If the result cannot be built or written as it stands (``TypeError`` or ``ValueError`` of the
         artifact module, the refusal of the contract validator among them), the run becomes failed with the
@@ -3449,43 +3237,7 @@ class BenchmarkRun:
         A second call returns the result of the first and touches no file. After a call that raised, a
         second call raises ``RuntimeError``: the files of a run are never written twice.
         """
-        if self._written is not None:
-            return {"status": self._written["status"], "paths": list(self._written["paths"])}
-        if self._write_started:
-            raise RuntimeError("write was already called for this run and did not finish")
-        self._write_started = True
-        if self.status is None:
-            self._fail(REASON_INTERNAL, "the result files were written before the run had an outcome", None)
-        while True:
-            try:
-                written = artifact.write_artifacts(self._output_path, self.payloads())
-                break
-            except (TypeError, ValueError) as error:
-                text = f"{type(error).__name__}: {error}"
-                failure = self._failure
-                if failure is None:
-                    # A complete or partial result that cannot be written: the run failed for that. The
-                    # failed result is tried with everything the run holds.
-                    self._fail(REASON_INTERNAL, text, None)
-                elif self._level == _WHOLE and (self._measurements or failure["point"] is not None):
-                    self._leave_out(_WITHOUT_ROWS, text)
-                elif self._level < _WITHOUT_BLOCKS:
-                    self._leave_out(_WITHOUT_BLOCKS, text)
-                elif self._level < _BARE:
-                    self._leave_out(_BARE, text)
-                    self._failure = {
-                        "point": None,
-                        "reason": REASON_INTERNAL,
-                        "detail": f"{text}; the run had failed with: {artifact.failure_text(self._failure)}",
-                        "engine_message": failure["engine_message"],
-                    }
-                else:
-                    raise
-        paths = list(written["rank_files"])
-        if written["merged_output_path"] is not None:
-            paths.append(written["merged_output_path"])
-        self._written = {"status": self.status, "paths": paths}
-        return {"status": self._written["status"], "paths": list(paths)}
+        return self._core.write()
 
 
 def _runs(modes: list[str]) -> list[tuple[str, int]]:

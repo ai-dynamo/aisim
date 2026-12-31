@@ -55,7 +55,8 @@ Steps
 
 ``SglangRules`` puts these behind the names the shared code asks of an engine's rules
 (``selfbench_contract.BackendRules``), and ``RULES`` is one object of it. ``validate_native`` checks the shape
-of the ``engine.native`` block of an SGLang result.
+of the ``engine.native`` block of an SGLang result, and ``restated_limits`` gives the values of
+``engine.limits`` and ``engine.graphs`` that restate its limits record.
 """
 
 from __future__ import annotations
@@ -63,7 +64,6 @@ from __future__ import annotations
 import copy
 import dataclasses
 import math
-import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -83,7 +83,7 @@ except ModuleNotFoundError as error:
     from . import sglbench_artifact, sglbench_compat, sglbench_grid
 
 # The backend's name: ``target.backend`` of a request these rules serve and ``engine.name`` of its result.
-BACKEND = "sglang"
+BACKEND = sglbench_artifact.BACKEND
 # The name and the version of this rule set, which a result records as ``grid.rules``. A change of a rule that
 # moves a grid or the verdict of a row of checks is a new version. A result is read under the rule set it names
 # and under no other (selfbench_contract.py ``_check_grid``): after a new version every reader refuses the
@@ -448,7 +448,7 @@ _POINTS_FILE_TEXT = "--fpm-benchmark-points-file is not supported with --backend
 # would pass with: it holds a point for that phase, and the points of that phase pass the uniform rule of the
 # grid module. Such a plan would otherwise be refused as well. The wording is this module's own. The driver
 # refuses a grid without a point for a phase in other words, once the grid is planned and so after the engine
-# was built (sglbench_driver.py ``BenchmarkRun._run``); a generated grid is refused there alone.
+# was built (selfbench_driver.py ``Run._run``); a generated grid is refused there alone.
 _NO_POINT_TEXT = "{phase}: the file holds no point for a phase that runs: add {phase} points to the file"
 _NO_POINT_OTHER_PHASE_TEXT = ", or plan the {other} phase alone with --fpm-worker-type {other}"
 
@@ -670,7 +670,7 @@ def points_file_refusal(manifest_text: str, phases: Any) -> str | None:
       that phase runs or not.
 
     Whether a point fits the engine is decided in the pod alone, and so is whether the generated grid of a run
-    without a points file has a point for every phase (sglbench_driver.py ``BenchmarkRun._run``).
+    without a points file has a point for every phase (selfbench_driver.py ``Run._run``).
 
     The result is the value of the rule ``FEATURE_POINTS_FILE``::
 
@@ -1150,6 +1150,39 @@ def validate_native(native: Any) -> None:
             raise ValueError(f"limits: {error}") from error
 
 
+# What a result states twice: a key of ``engine.limits`` or of ``engine.graphs``, under the name every backend
+# uses, and the key of the limits record of a rank (``engine.native.limits``) that it restates. The fact rules
+# hold the first against the request (``limit_checks``) and the grid is planned from the second
+# (``grid_inputs``), so a result in which the two differ was held to one limit and measured the grid of another.
+RESTATED_LIMITS = (
+    ("limits", "max_num_batched_tokens", "chunked_prefill_size"),
+    ("limits", "max_num_seqs", "max_running_requests"),
+    ("limits", "max_kv_tokens", "max_total_num_tokens"),
+    ("limits", "kv_block_tokens", "page_size"),
+    ("graphs", "decode_batch_sizes", "decode_graph_sizes"),
+    ("graphs", "prefill_token_sizes", "prefill_graph_sizes"),
+)
+
+
+def restated_limits(native_limits: Any) -> dict[str, dict[str, Any]]:
+    """The keys of ``engine.limits`` and of ``engine.graphs`` that restate the limits record of a rank.
+
+    ``native_limits`` is the record under SGLang's own names (``engine.native.limits``). The driver writes the
+    two blocks of a result from it and the host holds them to it (sglang_backend.py ``validate_evidence``), both
+    by ``RESTATED_LIMITS``. The other keys of the two blocks restate nothing of the record: the context length
+    is read from the engine by itself, and the scope and the resolution are words. Two keys of the record
+    have no other name in a result: ``max_prefill_tokens``, which ``limit_checks`` holds to the token budget
+    of the request, and ``max_req_input_len``, which the host holds to be below the context length.
+    """
+    record = _mapping(native_limits, "native limits")
+    restated: dict[str, dict[str, Any]] = {"limits": {}, "graphs": {}}
+    for block, name, native_name in RESTATED_LIMITS:
+        if native_name not in record:
+            raise ValueError(f"native limits: {native_name} is required")
+        restated[block][name] = record[native_name]
+    return restated
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Engine variables
 # ---------------------------------------------------------------------------------------------------------------
@@ -1555,47 +1588,6 @@ def step_estimate(phase: str, samples: Any) -> dict[str, Any]:
         "sample_indices": numbers["kept_indices"],
         "spread": contract.estimate_spread(kept, value),
     }
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# The address of the dataset
-# ---------------------------------------------------------------------------------------------------------------
-
-
-# The three forms in which ``content.dataset.uri`` could carry a secret (``dataset_address_secret``).
-ADDRESS_AFTER_WHITE_SPACE = "white_space"
-ADDRESS_WITH_QUERY = "query"
-ADDRESS_WITH_USER = "user"
-_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
-
-
-def dataset_address_secret(value: str | None) -> str | None:
-    """The form in which the address of a dataset could carry a secret, or None: one of the three words above.
-
-    The request of a cell holds the address in clear, and every result holds the request it answers. So an
-    address with a scheme is not taken in the two forms that carry a secret: a query string, and user
-    information in the authority, which is the text between "://" and the next "/", "?" or "#". With both,
-    the query string is named. A value without a scheme is a path, and a "?" in it is part of a name. A
-    value that starts with white space is not taken whatever follows: an address behind it would be read as
-    a path, and its secret would stand in the request all the same.
-
-    The collector holds a given address to this when it plans a campaign (sglang_backend.py
-    ``_dataset_address_entry``) and the launcher when it has read its request (sglbench_launcher.py
-    ``_dataset_address_problem``), so a launcher that is started by hand takes no other address than a cell.
-    """
-    if value is None:
-        return None
-    if value != value.lstrip():
-        return ADDRESS_AFTER_WHITE_SPACE
-    scheme = _SCHEME.match(value)
-    if scheme is None:
-        return None
-    rest = value[scheme.end() :]
-    if "?" in rest:
-        return ADDRESS_WITH_QUERY
-    if "@" in re.split(r"[/?#]", rest, maxsplit=1)[0]:
-        return ADDRESS_WITH_USER
-    return None
 
 
 # ---------------------------------------------------------------------------------------------------------------

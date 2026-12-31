@@ -48,7 +48,9 @@ from .test_fpm_sglbench_artifact import (
     _pod,
     _points,
     _rank_artifacts,
+    _run_points,
     _sglang_plan,
+    _write_points_file,
 )
 
 pytestmark = pytest.mark.unit
@@ -1337,12 +1339,18 @@ def _fake_cluster(plan):
             }
             (self.pod / "collector-provenance.json").write_text(json.dumps(provenance))
 
+        def _exec(self, _pod, command, *, timeout):
+            # The receipt of the points file of a plan with one: the collector has the pod write it beside its
+            # results before and after the run, once the staged file has the digest of the plan.
+            receipt, target = command[3], command[5]
+            (self.pod / Path(target).name).write_text(json.dumps(json.loads(receipt), sort_keys=True))
+
         def execute(self, _pods, *, timeout_seconds):
             # The results of a run that resolved what the staged request asks for: they echo the request, and
             # their engine block is that of an engine started with the arguments of its launch
             # (test_fpm_sglbench_artifact.py, ``_rank_artifacts``).
             phase = self.cell.workload_kind
-            payloads = _rank_artifacts(phase, _points(phase), dp=self.cell.topology.dp, request=self.request)
+            payloads = _rank_artifacts(phase, _run_points(self.request), dp=self.cell.topology.dp, request=self.request)
             artifact.write_artifacts(str(self.pod / "benchmark.json"), payloads)
 
         def collect(self, _pods, *, require_benchmark=True):
@@ -1351,16 +1359,18 @@ def _fake_cluster(plan):
     return FakeCluster, created
 
 
-def _one_gpu_campaign(tmp_path: Path, monkeypatch):
+def _one_gpu_campaign(tmp_path: Path, monkeypatch, *, generated: bool = False):
     """Plan the dense collection on one GPU and put the cluster double in the place of the Kubernetes runner.
+    The plan has a points file that lists the points of the FAKE run, which the pods of the double measure.
+    ``generated`` leaves the file out: the pods then measure the grid that the rules generate for each cell.
 
     Returns the plan, the keywords of ``runner.run_collection`` for a campaign under ``tmp_path`` that
     publishes its table there, and the list the double adds a pod to for every cell it is asked to run.
     """
     overrides = {"K8sConfig": {"k8s_image": "example/sglang:test"}}
-    plan = build_collection_plan(
-        **_plan_inputs(tmp_path, options=_options(fpm_max_gpus=1), generator_overrides=overrides)
-    )
+    points_file = {} if generated else {"fpm_benchmark_points_file": _write_points_file(tmp_path)}
+    options = _options(fpm_max_gpus=1, **points_file)
+    plan = build_collection_plan(**_plan_inputs(tmp_path, options=options, generator_overrides=overrides))
     cluster, pods = _fake_cluster(plan)
     monkeypatch.setattr(runner, "KubernetesCellRunner", cluster)
     campaign = {
@@ -1374,7 +1384,7 @@ def _one_gpu_campaign(tmp_path: Path, monkeypatch):
 
 
 def test_an_sglang_campaign_renders_with_the_generator_publishes_and_resumes(tmp_path, monkeypatch):
-    plan, campaign, pods = _one_gpu_campaign(tmp_path, monkeypatch)
+    plan, campaign, pods = _one_gpu_campaign(tmp_path, monkeypatch, generated=True)
     prefill, decode = plan.cells
 
     assert runner.run_collection(plan, resume=False, **campaign) == []
@@ -1416,7 +1426,9 @@ def test_an_sglang_campaign_renders_with_the_generator_publishes_and_resumes(tmp
     table = tmp_path / "systems" / SYSTEM / "sglang" / "0.5.23"
     metadata = json.loads((table / "fpm_forward_perf.metadata.json").read_text())
     assert (metadata["backend"], metadata["backend_version"]) == ("sglang", "0.5.23")
-    assert metadata["row_count"] == len(_points("prefill")) + len(_points("decode"))
+    # Each pod measured the grid that the rules generate for its request, and every point is a row.
+    measured = {pod.cell.cell_id: len(_run_points(pod.request)) for pod in pods}
+    assert metadata["row_count"] == sum(measured.values()) > len(_points("prefill")) + len(_points("decode"))
     assert metadata["schema_version"] == 7
     assert "power_w" not in pq.read_schema(table / "fpm_forward_perf.parquet").names
 
@@ -1434,7 +1446,7 @@ def test_an_sglang_campaign_renders_with_the_generator_publishes_and_resumes(tmp
     resumed = json.loads(checkpoint_path.read_text())
     assert resumed["cells"][decode.cell_id]["status"] == "passed"
     assert resumed["cells"][decode.cell_id]["artifact_recovery"]["original_status"] == "interrupted"
-    assert resumed["cells"][prefill.cell_id]["measured_point_count"] == len(_points("prefill"))
+    assert resumed["cells"][prefill.cell_id]["measured_point_count"] == measured[prefill.cell_id]
     assert resumed["database"]["status"] == "passed"
     assert len(pods) == 2
 

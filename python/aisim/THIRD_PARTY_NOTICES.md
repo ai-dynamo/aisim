@@ -3497,17 +3497,24 @@ preserved beside the adapted content.
 
 ## Dynamo vLLM self-benchmark rules in the SGLang self-benchmark producer core
 
-Repository-root files `python/aisim/collector/fpm_forward/runtime/sglbench_grid.py` and
-`python/aisim/collector/fpm_forward/runtime/sglbench_artifact.py`, with the tests
+Repository-root files `python/aisim/collector/fpm_forward/runtime/sglbench_grid.py`,
+`python/aisim/collector/fpm_forward/runtime/sglbench_artifact.py`,
+`python/aisim/collector/fpm_forward/runtime/selfbench_grid.py` and
+`python/aisim/collector/fpm_forward/runtime/selfbench_artifact.py`, with the tests
 `python/aisim/tests/unit/collector/test_fpm_sglbench_{grid,artifact,producer}.py`,
-re-implement rules of NVIDIA Dynamo's vLLM self-benchmark for an SGLang engine. They are
+re-implement rules of NVIDIA Dynamo's vLLM self-benchmark. The first two hold the grid
+and the row rules of an SGLang engine. The last two are shared by every backend of
+AISim's self-benchmark and hold the axis cuts, the doubling ladder, the points manifest,
+the digest of a grid, the names of the result files and the build of a result. They are
 modified re-implementations: no upstream function or block of source is copied; the flag,
 key and reason names and two short error-message phrases are upstream's.
-`python/aisim/collector/fpm_forward/runtime/sglbench_content.py`, with the test
-`python/aisim/tests/unit/collector/test_fpm_sglbench_content.py`, takes no code. Its
-docstring names Dynamo's content-seed variable and its default, and the caller passes the
-value in. It restates two rules of the same source at the same revision for prompts made
-of dataset text: which conversations of a ShareGPT-style dataset are kept and how the text
+`python/aisim/collector/fpm_forward/runtime/sglbench_content.py` and
+`python/aisim/collector/fpm_forward/runtime/selfbench_content.py`, with the test
+`python/aisim/tests/unit/collector/test_fpm_sglbench_content.py`, take no code. The
+docstring of the first names Dynamo's content-seed variable and its default, and the
+caller passes the value in. The second, which every backend shares, restates two rules of
+the same source at the same revision for prompts made of dataset text: which
+conversations of a ShareGPT-style dataset are kept and how the text
 of one is formed (`_kvwarm_load_texts`, restated in `conversation_texts`, with the pool
 name `conversation_sha256_even`), and the chain of whole conversations in a seeded order
 that a prompt is cut from (`_kvwarm_chain_token_ids`). No upstream function or block of
@@ -3555,22 +3562,26 @@ source is copied.
 `python/aisim/tests/unit/collector/test_fpm_selfbench_entries.py`, repeats the 37 names in
 a table of what an entry of each name is for an SGLang cell.
 
-`python/aisim/collector/fpm_forward/runtime/sglbench_driver.py` and
-`python/aisim/collector/fpm_forward/runtime/sglbench_launcher.py`, with the tests
+`python/aisim/collector/fpm_forward/runtime/sglbench_driver.py`,
+`python/aisim/collector/fpm_forward/runtime/sglbench_launcher.py` and
+`python/aisim/collector/fpm_forward/runtime/selfbench_driver.py`, which every backend
+shares, with the tests
 `python/aisim/tests/unit/collector/test_fpm_sglbench_{driver,launcher}.py`, re-implement
 further parts of the same source at the same revision. From `instrumented_scheduler.py`:
 the run lifecycle and the point procedures of the driver (`_bench_step_warmup`,
 `_bench_realseed_stage_point`, `_bench_realseed_pending_step`,
 `_bench_stop_at_timeout_boundary`, `_bench_fpm_validation_failure`,
 `_bench_start_timing`) with three failure reason strings, and the form of the run id of
-the launcher. No upstream function or block of source is copied. Changes: the driver
+a launch. The shared driver holds the outcome of a run, the test of its time budget and
+the run id; SGLang's driver holds the point procedures. No upstream function or block of
+source is copied. Changes: the driver
 stages every point through engine requests and takes batch times from a recorder log,
 where upstream steps its own scheduler; it also looks at the soft deadline before the
 first point; the launcher takes one request file where upstream takes benchmark flags and
 `DYN_*` variables, reads none of those variables, and refuses what this producer does not
 implement.
 
-For a run whose prompts are dataset text `sglbench_content.py` also restates, from
+For a run whose prompts are dataset text `selfbench_content.py` also restates, from
 `instrumented_scheduler.py` at the same revision, the resolution of the dataset
 (`_kvwarm_resolve_dataset`, restated in `resolve_dataset`): the three values that upstream
 reads from `DYN_BENCH_KV_WARMUP_DATASET`, `DYN_BENCH_KV_WARMUP_CACHE_DIR` and
@@ -3581,7 +3592,7 @@ dataset URL and its pinned SHA-256. The launcher holds the download with `urllib
 third constant with upstream's value, the download timeout. The driver and the launcher
 use the names of the four verdicts of upstream's content probe (`_kvwarm_probe_content`):
 `dataset_unavailable`, `dataset_empty`, `tokenizer_unavailable` and `content_too_shallow`.
-The record of the dataset that `sglbench_content.py` builds (`load_dataset`) and the
+The record of the dataset that `selfbench_content.py` builds (`load_dataset`) and the
 driver writes into `protocol.content.dataset` of a result has the four keys upstream
 writes into its `kvwarm` block (`_kvwarm_load_texts`): `path`, `sha256`, `collection_pool`
 and `conversations`;
@@ -3629,9 +3640,9 @@ Original paths and what follows them:
 - `components/src/dynamo/common/forward_pass_metrics.py`: the field names of a
   forward-pass record.
 
-Closest to the upstream code are `limit_uniform`, `limit_graph_axis`, `_doubling`,
-`SampleCaps.__post_init__` and the digest expression in `sglbench_grid.py`, and the two
-error-message phrases.
+Closest to the upstream code are `limit_uniform`, `limit_graph_axis`, `doubling` and the
+digest expression (`grid_digest`) in `selfbench_grid.py`, `SampleCaps.__post_init__` in
+`sglbench_grid.py`, and the two error-message phrases.
 Changes: the cached-token axis is page aligned, decode contexts start at four tokens per
 request, a generated point that does not fit raises instead of being skipped, manifest
 totals that do not divide by the batch size are refused, a decode record keeps its six
@@ -3783,8 +3794,8 @@ strings and compares them with a local checkout of each release when one is give
 `sglang_backend.py` and `sglbench_launcher.py` name `handle_deprecated_dp_attention`,
 `derive_attn_tp_size` and `derive_parallel_widths` in comments and docstrings only.
 SGLang is not a dependency of AISim:
-only the staged runtime files (`runtime/selfbench_contract.py`, `runtime/sglbench_*.py`
-and `fpm_exec.sh`) run inside an SGLang container, where SGLang is already installed.
+only the staged runtime files (`runtime/selfbench_*.py`, `runtime/sglbench_*.py` and
+`fpm_exec.sh`) run inside an SGLang container, where SGLang is already installed.
 `sglang_backend.py`, `selfbench_host.py`, `native_artifact.py` and the tests run on the
 collector host and import no SGLang.
 
