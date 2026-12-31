@@ -136,21 +136,28 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
         use_execution_columns = metadata["schema_version"] >= 7
         power_schema = metadata["schema_version"] == 8
         policy_columns = ("measurement_policy",) if power_schema else ()
-        # The timing table is one file, even under a Hive-style parent directory.
-        parquet = pq.ParquetFile(path)
-        table = parquet.read()
+        # Hash and read the same file handle, without Hive partition discovery.
+        with path.open("rb") as stream:
+            parquet = pq.ParquetFile(stream)
+            stream.seek(0)
+            if metadata.get("parquet_sha256") != hashlib.file_digest(stream, "sha256").hexdigest():
+                extent["unavailable"] = "the published FPM timing table does not match its sidecar digest"
+                return extent
+            stream.seek(0)
+            table = parquet.read()
+            parquet_schema = parquet.schema
         if power_schema:
             index = table.schema.get_field_index("power_w")
             if index < 0 or not pa.types.is_float64(table.schema.field(index).type):
                 extent["unavailable"] = "the published FPM timing table has an invalid power_w column"
                 return extent
         # Native replay uses the Parquet string type, even when Arrow restores a dictionary.
-        text_columns = {column.path for column in parquet.schema if column.logical_type.type == "STRING"}
+        text_columns = {column.path for column in parquet_schema if column.logical_type.type == "STRING"}
         if use_execution_columns:
             nullable_text += EXECUTION_COLUMNS
         # Preserve identity strings that the native reader retypes from legacy Parquet annotations.
         identity_text = (*nullable_text, *backend_columns, *policy_columns)
-        for column in parquet.schema:
+        for column in parquet_schema:
             name = column.path
             if name in identity_text and column.converted_type in ("ENUM", "JSON"):
                 index = table.schema.get_field_index(name)

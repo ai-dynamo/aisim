@@ -225,6 +225,28 @@ def test_onboard_validation_reads_timing_table_under_partition_like_path(validat
     assert validation["context_extent"]["decode"]["max_request_context_tokens"] == 1024
 
 
+@pytest.mark.parametrize("matching_digest", [True, False], ids=["matching_digest", "stale_digest"])
+def test_onboard_validation_checks_timing_table_digest(validation_case, matching_digest):
+    args, _request, plan, _trace, output = validation_case
+    if not matching_digest:
+        sidecar_path = plan / "systems/data/h200_sxm/vllm/0.25.1/fpm_forward_perf.metadata.json"
+        sidecar = json.loads(sidecar_path.read_text())
+        sidecar["parquet_sha256"] = "0" * 64
+        sidecar_path.write_text(json.dumps(sidecar))
+
+    status = cli.main(args)
+    validation = json.loads((output / "validation.json").read_text())
+    extent = validation["context_extent"]
+    if matching_digest:
+        assert status == 0
+        assert extent["decode"]["max_request_context_tokens"] == 1024
+    else:
+        assert status != 0
+        assert validation["prediction_exit_code"] != 0
+        assert extent["unavailable"] == "the published FPM timing table does not match its sidecar digest"
+        assert extent["decode"]["max_request_context_tokens"] is None
+
+
 def test_onboard_validation_rejects_non_native_coordinate_type(validation_case):
     import pyarrow as pa
     import pyarrow.parquet as pq

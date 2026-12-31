@@ -72,6 +72,23 @@ def _request(*, with_profile: bool = True, context_length: int = 1048576) -> Sup
     )
 
 
+def _write_timing_pair(path, table, *, schema_version=7):
+    import pyarrow.parquet as pq
+
+    from aisim_core.data.fpm_library import sha256_file
+
+    pq.write_table(table, path)
+    path.with_suffix(".metadata.json").write_text(
+        json.dumps(
+            {
+                "schema_name": "aic_fpm_forward_perf",
+                "schema_version": schema_version,
+                "parquet_sha256": sha256_file(path),
+            }
+        )
+    )
+
+
 def _extent_rows(tmp_path, request, *, schema_version=7):
     """Return a writer for timing rows that match the selected deployment."""
     import pyarrow as pa
@@ -102,10 +119,7 @@ def _extent_rows(tmp_path, request, *, schema_version=7):
         path = tmp_path / f"systems/data/{system}/vllm/0.24.0/fpm_forward_perf.parquet"
         rows = pq.read_table(path).to_pylist() if path.exists() else []
         path.parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.Table.from_pylist([*rows, row]), path)
-        path.with_suffix(".metadata.json").write_text(
-            json.dumps({"schema_name": "aic_fpm_forward_perf", "schema_version": schema_version})
-        )
+        _write_timing_pair(path, pa.Table.from_pylist([*rows, row]), schema_version=schema_version)
 
     return write
 
@@ -242,7 +256,7 @@ def test_validate_fpm_context_extent_uses_legacy_identity_for_schema_6(
     path = tmp_path / "systems/data/gb200/vllm/0.24.0/fpm_forward_perf.parquet"
     legacy = ("model_config_sha256", "execution_profile", "engram_residency", "input_modality", "dcp", "kv_seed_regime")
     if not with_execution_columns:
-        pq.write_table(pq.read_table(path).drop(list(legacy)), path)
+        _write_timing_pair(path, pq.read_table(path).drop(list(legacy)), schema_version=schema_version)
 
     assert _context_extent(request, tmp_path)["decode"]["max_request_context_tokens"] == 524288
 
@@ -315,7 +329,7 @@ def test_validate_fpm_marks_unusable_timing_tables_unavailable(tmp_path, problem
         else:
             index = table.schema.get_field_index("workload_kind")
             table = table.set_column(index, "workload_kind", pa.array(["context_length"]))
-        pq.write_table(table, path)
+        _write_timing_pair(path, table)
 
     extent = _context_extent(request, tmp_path)
 
@@ -352,7 +366,7 @@ def test_validate_fpm_rejects_invalid_profile_identity_columns(tmp_path, name, v
         table = table.drop([name])
     else:
         table = table.set_column(table.schema.get_field_index(name), name, pa.array([value], type=arrow_type))
-    pq.write_table(table, path)
+    _write_timing_pair(path, table)
 
     extent = _context_extent(request, tmp_path)
 
@@ -390,7 +404,7 @@ def test_validate_fpm_accepts_native_json_annotated_profile_strings(tmp_path, co
     path = tmp_path / "systems/data/gb200/vllm/0.24.0/fpm_forward_perf.parquet"
     table = pq.ParquetFile(path).read()
     table = table.set_column(table.schema.get_field_index(column), column, table[column].cast(pa.json_()))
-    pq.write_table(table, path)
+    _write_timing_pair(path, table)
 
     assert _context_extent(request, tmp_path)["decode"]["max_request_context_tokens"] == 262144
 
