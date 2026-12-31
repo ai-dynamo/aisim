@@ -16,7 +16,7 @@ const FRACTION_TOLERANCE: f64 = 1e-9;
 /// The compute slice ϕ of one worker: the fraction of a GPU's SMs allocated
 /// to it, held exactly as parts per thousand in `1..=1000`.
 ///
-/// The paper's compute test is `Σ ϕ_m ≤ 1` per GPU (Eq. 7, fraction form).
+/// The compute test is `Σ ϕ_m ≤ 1` per GPU (fraction form).
 /// Shares such as 0.1 have no exact binary representation, so ten of them do
 /// not sum to exactly 1.0 as floats. Holding the share as an integer makes
 /// the test exact: sum [`Share::per_mille`] values against
@@ -82,7 +82,7 @@ impl Share {
     }
 
     /// The SM count this share corresponds to on a GPU with `total_sms` SMs,
-    /// `⌈ϕ Φ⌉` (paper Table 4), computed in integers.
+    /// `⌈ϕ Φ⌉`, computed in integers.
     ///
     /// This is for reporting only. The per-GPU compute test is the fraction
     /// form, a sum of per-mille shares, not a sum of these ceilings.
@@ -214,7 +214,7 @@ mod tests {
         assert!(serde_json::from_str::<Share>("\"0.2\"").is_err());
     }
 
-    /// Hand calculation on the paper's reference platform (188 SMs, §3.3):
+    /// Hand calculation on a GPU with 188 SMs:
     /// 0.37 × 188 = 69.56 → 70; 0.25 × 188 = 47 exactly; 0.12 × 188 = 22.56
     /// → 23; 0.001 × 188 = 0.188 → 1.
     #[test]

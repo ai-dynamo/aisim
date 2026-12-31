@@ -21,6 +21,30 @@ pub enum ColocationError {
     InvalidCurves(String),
 }
 
+pub type ReliabilityResult<T> = Result<T, ReliabilityError>;
+
+/// A rejected input of the reliability model of a queueing worker, or a
+/// numerical failure of its SLA survival chain.
+///
+/// Like [`ColocationError`], these are errors of the request, not admission
+/// outcomes: a target that is evaluated and missed is reported as a failed
+/// check.
+#[derive(Clone, Debug, Error, PartialEq)]
+pub enum ReliabilityError {
+    /// An arrival-process or reliability-target input that fails
+    /// validation. The message names the field.
+    #[error("invalid co-location input: {0}")]
+    InvalidInput(String),
+
+    /// Survival-chain arguments outside the supported domain.
+    #[error("invalid queueing input: {0}")]
+    InvalidQueue(String),
+
+    /// A numerical procedure that did not produce a trustworthy value.
+    #[error("co-location numerical failure: {0}")]
+    Numerical(String),
+}
+
 /// Why a measured share cannot answer a timing lookup.
 ///
 /// This is a property of one share, not of the curve file: one file may serve
