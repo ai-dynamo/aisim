@@ -929,6 +929,7 @@ def render_backend_templates(
             resolved_facts=resolved_facts,
             param_values=param_values,
             launch=fpm_launch,
+            backend_version=_parse_template_version(version),
         )
     elif deployment_target == "dynamo-python":
         # Dynamo deployment using Dynamo's Python config modifiers
