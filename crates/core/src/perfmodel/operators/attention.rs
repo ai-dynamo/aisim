@@ -143,7 +143,7 @@ fn attn_prefill_hs_ratio(backend: &str, head_size: u32) -> f64 {
 /// reference point; otherwise the nearest collected head_size in log space
 /// (1-D normalised-log argmin == `|log2 h − log2 target|` argmin; ties keep
 /// the first candidate). Mirrors Python `_ref_head_size`.
-fn ref_head_size(available: &[u32], target: u32) -> Option<u32> {
+pub(crate) fn ref_head_size(available: &[u32], target: u32) -> Option<u32> {
     let avail: Vec<u32> = available.iter().copied().filter(|&h| h != 0).collect();
     if avail.is_empty() {
         return None;
@@ -980,19 +980,25 @@ fn ctx_headsize_ref_grid(
     // against the lane-blind table-view FFI, so a collected `kernel_source`
     // outside the resolver's static vocabulary is otherwise unreachable here
     // even though `AttentionTable::context_lanes` has it.
-    let fallback_lanes = db.attention.context_lanes().unwrap_or_default();
-    let candidates = lane_order.iter().cloned().chain(
-        fallback_lanes
-            .into_iter()
-            .map(|(lane, _slices, _rows)| lane)
-            .filter(|lane| !lane_order.contains(lane)),
-    );
+    // Named `lane_order` first — strictly honoring its caller/resolver order
+    // (Python already places explicit overrides ahead of other backends and
+    // orders non-override lanes true-prefill before one-token). Only the
+    // unranked `fallback_lanes` scan outside `lane_order` prefers true-prefill
+    // slices over decode-labelled one-token candidates.
+    let fallback_lanes: Vec<String> = db
+        .attention
+        .context_lanes()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(lane, _slices, _rows)| lane)
+        .filter(|lane| !lane_order.contains(lane))
+        .collect();
     let mut chosen: Option<(String, u32)> = None;
-    for lane in candidates {
+    for lane in lane_order {
         let head_sizes =
             match db
                 .attention
-                .context_head_sizes(&lane, fmha_quant, kv_quant, n_kv_lookup)
+                .context_head_sizes(lane, fmha_quant, kv_quant, n_kv_lookup)
             {
                 Ok(sizes) => sizes,
                 Err(err) if err.is_missing_perf_data() => continue,
@@ -1002,16 +1008,57 @@ fn ctx_headsize_ref_grid(
             continue;
         };
         if db.attention.context_has_slice(
-            &lane,
+            lane,
             fmha_quant,
             kv_quant,
             n_kv_lookup,
             ref_hs,
             window_size,
         )? {
-            chosen = Some((lane, ref_hs));
+            chosen = Some((lane.clone(), ref_hs));
             break;
         }
+    }
+    if chosen.is_none() {
+        let mut one_token_fallback: Option<(String, u32)> = None;
+        for lane in fallback_lanes {
+            let head_sizes =
+                match db
+                    .attention
+                    .context_head_sizes(&lane, fmha_quant, kv_quant, n_kv_lookup)
+                {
+                    Ok(sizes) => sizes,
+                    Err(err) if err.is_missing_perf_data() => continue,
+                    Err(err) => return Err(err),
+                };
+            let Some(ref_hs) = ref_head_size(&head_sizes, target_hs) else {
+                continue;
+            };
+            if db.attention.context_has_slice(
+                &lane,
+                fmha_quant,
+                kv_quant,
+                n_kv_lookup,
+                ref_hs,
+                window_size,
+            )? {
+                if db.attention.context_slice_has_true_prefill(
+                    &lane,
+                    fmha_quant,
+                    kv_quant,
+                    n_kv_lookup,
+                    ref_hs,
+                    window_size,
+                )? {
+                    chosen = Some((lane, ref_hs));
+                    break;
+                }
+                if one_token_fallback.is_none() {
+                    one_token_fallback = Some((lane, ref_hs));
+                }
+            }
+        }
+        chosen = chosen.or(one_token_fallback);
     }
     let Some((ref_lane, ref_hs)) = chosen else {
         return Ok(None);
@@ -2514,6 +2561,143 @@ mod tests {
         assert_eq!(result.latency_ms, table.latency_ms + extras * 1.1);
         assert_eq!(result.energy_wms, table.energy_wms);
         assert_eq!(result.source, Source::Mixed);
+    }
+
+    #[test]
+    fn ctx_headsize_ref_grid_prefers_true_prefill_over_one_token_candidate() {
+        use crate::perf_database::energy_test_fixtures::{
+            Col, write_energy_systems_root, write_parquet,
+        };
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let data = write_energy_systems_root(tmp.path());
+        write_parquet(
+            &data.join("context_attention_perf.parquet"),
+            &[
+                Col::Str("kernel_source", vec!["lane_one_token", "lane_prefill"]),
+                Col::Str("attn_dtype", vec!["bfloat16"; 2]),
+                Col::Str("kv_cache_dtype", vec!["bfloat16"; 2]),
+                Col::I64("num_heads", vec![64, 64]),
+                Col::I64("num_key_value_heads", vec![8, 8]),
+                Col::I64("head_dim", vec![128, 128]),
+                Col::I64("batch_size", vec![1, 1]),
+                Col::I64("isl", vec![1, 4096]),
+                Col::I64("window_size", vec![0, 0]),
+                Col::F64("latency", vec![0.05, 200.0]),
+            ],
+        );
+        let db = PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0").expect("db must load");
+
+        // Unranked fallback scan (empty lane_order) prefers true prefill over
+        // decode-labelled one-token candidates.
+        let (grid, ref_hs, _boundary) = ctx_headsize_ref_grid(
+            &db,
+            &[],
+            FmhaQuantMode::Bfloat16,
+            KvCacheQuantMode::Bfloat16,
+            8,
+            96,
+            0,
+        )
+        .expect("no error")
+        .expect("must select a ref grid");
+        assert_eq!(ref_hs, 128);
+        assert_eq!(grid.reference_provenance, Some("xshape"));
+        assert!(
+            db.util_grids
+                .get_or_try_build(
+                    "ctx_attn_xhs:lane_prefill:bfloat16:bfloat16:8:128:0:xshape",
+                    || Ok(None)
+                )
+                .unwrap()
+                .is_some(),
+            "expected lane_prefill grid to be built"
+        );
+        assert!(
+            db.util_grids
+                .get_or_try_build(
+                    "ctx_attn_xhs:lane_one_token:bfloat16:bfloat16:8:128:0:xshape",
+                    || Ok(None)
+                )
+                .unwrap()
+                .is_none(),
+            "expected lane_one_token grid to be skipped when true prefill exists"
+        );
+
+        // An explicit caller lane_order (e.g. pinned override) is strictly preserved
+        // even when its first eligible reference slice is one-token only.
+        // Use a fresh PerfDatabase so the negative probe above does not shadow the key.
+        let db_pinned =
+            PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0").expect("db must load");
+        let (pinned_grid, pinned_hs, _) = ctx_headsize_ref_grid(
+            &db_pinned,
+            &["lane_one_token".to_string(), "lane_prefill".to_string()],
+            FmhaQuantMode::Bfloat16,
+            KvCacheQuantMode::Bfloat16,
+            8,
+            96,
+            0,
+        )
+        .expect("no error")
+        .expect("must honor explicit lane_order");
+        assert_eq!(pinned_hs, 128);
+        assert_eq!(pinned_grid.reference_provenance, Some("xshape"));
+        assert!(
+            db_pinned
+                .util_grids
+                .get_or_try_build(
+                    "ctx_attn_xhs:lane_one_token:bfloat16:bfloat16:8:128:0:xshape",
+                    || Ok(None)
+                )
+                .unwrap()
+                .is_some(),
+            "expected explicit lane_one_token pin to be preserved"
+        );
+
+        // When only the one-token lane exists, the unranked fallback scan
+        // (empty lane_order) keeps it as the deliberate fallback.
+        let tmp_one_token = tempfile::tempdir().expect("tmpdir");
+        let data_one_token = write_energy_systems_root(tmp_one_token.path());
+        write_parquet(
+            &data_one_token.join("context_attention_perf.parquet"),
+            &[
+                Col::Str("kernel_source", vec!["lane_one_token"]),
+                Col::Str("attn_dtype", vec!["bfloat16"]),
+                Col::Str("kv_cache_dtype", vec!["bfloat16"]),
+                Col::I64("num_heads", vec![64]),
+                Col::I64("num_key_value_heads", vec![8]),
+                Col::I64("head_dim", vec![128]),
+                Col::I64("batch_size", vec![1]),
+                Col::I64("isl", vec![1]),
+                Col::I64("window_size", vec![0]),
+                Col::F64("latency", vec![0.05]),
+            ],
+        );
+        let db_one_token_only = PerfDatabase::load(tmp_one_token.path(), "testsys", "vllm", "1.0")
+            .expect("db must load");
+        let (fallback_grid, fallback_hs, _) = ctx_headsize_ref_grid(
+            &db_one_token_only,
+            &[],
+            FmhaQuantMode::Bfloat16,
+            KvCacheQuantMode::Bfloat16,
+            8,
+            96,
+            0,
+        )
+        .expect("no error")
+        .expect("must fall back to one-token lane");
+        assert_eq!(fallback_hs, 128);
+        assert_eq!(fallback_grid.reference_provenance, Some("xshape"));
+        assert!(
+            db_one_token_only
+                .util_grids
+                .get_or_try_build(
+                    "ctx_attn_xhs:lane_one_token:bfloat16:bfloat16:8:128:0:xshape",
+                    || Ok(None)
+                )
+                .unwrap()
+                .is_some(),
+            "expected unranked fallback scan to select lane_one_token when it is the only lane"
+        );
     }
 
     // ------------------------------------------------------------------

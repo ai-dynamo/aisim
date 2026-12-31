@@ -1074,3 +1074,674 @@ def test_explicit_flashinfer_override_resolves_the_shipped_b200_generation_label
     db = get_database("b200_sxm", "vllm", version, allow_unlisted_version=True)
     walk = resolved_lane_order_for_op(db, "_generation_attention_data", "flashinfer")
     assert walk[0] == expected_head, walk
+
+
+# ---------------------------------------------------------------------------
+# Geometry- and phase-aware prefill donor selection (ai-dynamo/aisim#714)
+# ---------------------------------------------------------------------------
+
+
+def _write_vllm_geometry_systems_root(
+    tmp_path,
+    *,
+    donor_rows: dict[str, list],
+    primary_rows: dict[str, list],
+    include_primary: bool = True,
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import yaml
+
+    root = tmp_path / "systems"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "b200_sxm.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "data_dir": "data/b200_sxm",
+                "gpu": {
+                    "sm_version": 100,
+                    "mem_bw": 8_000_000_000_000.0,
+                    "mem_bw_empirical_scaling_factor": 0.8,
+                    "mem_empirical_constant_latency": 0.000003,
+                    "bfloat16_tc_flops": 2_250_000_000_000_000.0,
+                    "fp8_tc_flops": 4_500_000_000_000_000.0,
+                },
+                "node": {
+                    "num_gpus_per_node": 8,
+                    "inter_node_bw": 50_000_000_000.0,
+                    "intra_node_bw": 900_000_000_000.0,
+                    "p2p_latency": 0.00001,
+                },
+                "misc": {"nccl_version": "2.26.2"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "attention_lane_defaults.yaml").write_text(
+        yaml.safe_dump({"vllm": {"0.30.0": {100: "default"}}}),
+        encoding="utf-8",
+    )
+    donor_dir = root / "data/b200_sxm/attention/vllm/0.30.0"
+    donor_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table(donor_rows), donor_dir / "context_attention_perf.parquet")
+    if include_primary:
+        primary_dir = root / "data/b200_sxm/attention/vllm/0.31.0"
+        primary_dir.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table(primary_rows), primary_dir / "context_attention_perf.parquet")
+    return root
+
+
+def _llama_d128_geometry() -> dict[str, object]:
+    return {
+        "fmha_quant": "bfloat16",
+        "kv_quant": "bfloat16",
+        "n_kv_lookup": 8,
+        "head_size": 128,
+        "window_size": 0,
+    }
+
+
+def _ctx_rows(entries: list[tuple[str, int, int, float]]) -> dict[str, list]:
+    return {
+        "kernel_source": [e[0] for e in entries],
+        "attn_dtype": ["bfloat16"] * len(entries),
+        "kv_cache_dtype": ["bfloat16"] * len(entries),
+        "num_heads": [64] * len(entries),
+        "num_key_value_heads": [8] * len(entries),
+        "head_dim": [e[1] for e in entries],
+        "batch_size": [1] * len(entries),
+        "isl": [e[2] for e in entries],
+        "window_size": [0] * len(entries),
+        "latency": [e[3] for e in entries],
+    }
+
+
+@pytest.mark.parametrize("override", [None, "flashinfer"], ids=["unset", "flashinfer"])
+def test_real_loader_prefill_prefers_shared_true_prefill_over_primary_one_token_lane(tmp_path, override):
+    """#714: shared true-prefill donor must beat a primary decode-labelled
+    one-token lane for exact Llama D128 prefill, under both unset override and
+    explicit ``override='flashinfer'``."""
+    from aisim_core.sdk.engine import _evaluate_single_op
+    from aisim_core.sdk.operations.attention import ContextAttention, resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    systems_root = _write_vllm_geometry_systems_root(
+        tmp_path,
+        donor_rows=_ctx_rows([("vllm_flashinfer_trtllmprefill", 128, 4096, 234.760717)]),
+        primary_rows=_ctx_rows([("vllm_flashinfer_trtllmdecode", 128, 1, 0.054101)]),
+    )
+    db = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.31.0",
+        systems_root=str(systems_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+    order = resolved_lane_order_for_op(
+        db,
+        "_context_attention_data",
+        override,
+        geometry=_llama_d128_geometry(),
+    )
+    assert order.index("vllm_flashinfer_trtllmprefill") < order.index("vllm_flashinfer_trtllmdecode"), order
+
+    op = ContextAttention("ctx", 1.0, 64, 8, KVCacheQuantMode.bfloat16, FMHAQuantMode.bfloat16, 0, 128)
+    op._lane_order = order
+    selected = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["vllm_flashinfer_trtllmprefill"]
+    prefill_only = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["vllm_flashinfer_trtllmdecode"]
+    one_token_only = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    assert selected == pytest.approx(prefill_only)
+    assert selected > 234.0
+    assert selected != pytest.approx(one_token_only)
+
+
+@pytest.mark.parametrize(
+    "qwen_lane",
+    ["vllm_flashinfer_qwen", "vllm_flashinfer_trtllmdecode"],
+    ids=["distinct_lane", "same_label_as_donor"],
+)
+def test_real_loader_unrelated_qwen_d256_rows_do_not_change_llama_d128_prefill(tmp_path, qwen_lane):
+    """#714: adding Qwen D256 full-prefill rows to vllm/0.31.0 must leave Llama
+    D128's resolved lane order and latency unchanged — even when Qwen shares the
+    same lane label as an older one-token D128 donor."""
+    from aisim_core.sdk.engine import _evaluate_single_op
+    from aisim_core.sdk.operations.attention import ContextAttention, resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    donor_rows = _ctx_rows(
+        [
+            ("vllm_flashinfer_trtllmprefill", 128, 4096, 234.760717),
+            ("vllm_flashinfer_trtllmdecode", 128, 1, 0.054101),
+        ]
+    )
+    base_root = _write_vllm_geometry_systems_root(
+        tmp_path / "base",
+        donor_rows=donor_rows,
+        primary_rows={},
+        include_primary=False,
+    )
+    with_qwen_root = _write_vllm_geometry_systems_root(
+        tmp_path / "with_qwen",
+        donor_rows=donor_rows,
+        primary_rows=_ctx_rows([(qwen_lane, 256, 4096, 12.0)]),
+    )
+
+    db_base = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.30.0",
+        systems_root=str(base_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+    db_with_qwen = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.31.0",
+        systems_root=str(with_qwen_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+
+    base_order = resolved_lane_order_for_op(db_base, "_context_attention_data", geometry=_llama_d128_geometry())
+    qwen_order = resolved_lane_order_for_op(db_with_qwen, "_context_attention_data", geometry=_llama_d128_geometry())
+    assert qwen_order[:2] == base_order[:2] == ["vllm_flashinfer_trtllmprefill", "vllm_flashinfer_trtllmdecode"]
+
+    op = ContextAttention("ctx", 1.0, 64, 8, KVCacheQuantMode.bfloat16, FMHAQuantMode.bfloat16, 0, 128)
+    op._lane_order = base_order
+    base_latency = float(_evaluate_single_op(db_base, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["vllm_flashinfer_trtllmprefill"]
+    prefill_only = float(_evaluate_single_op(db_base, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = qwen_order
+    qwen_latency = float(_evaluate_single_op(db_with_qwen, op, is_context=True, batch_size=1, s=4096))
+    assert base_latency == pytest.approx(prefill_only)
+    assert base_latency > 234.0
+    assert qwen_latency == pytest.approx(base_latency)
+
+
+def test_real_loader_one_token_fallback_prefers_primary_and_current_never_reads_next(tmp_path):
+    """#714: when no true-prefill slice exists for D128, fall back cleanly to
+    one-token rows (primary before shared); and version 0.30.0 never reads
+    rows that live only in 0.31.0."""
+    from aisim_core.sdk.operations.attention import resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    systems_root = _write_vllm_geometry_systems_root(
+        tmp_path,
+        donor_rows=_ctx_rows([("vllm_flashinfer_trtllmprefill", 128, 1, 0.08)]),
+        primary_rows=_ctx_rows([("vllm_flashinfer_trtllmdecode", 128, 1, 0.05)]),
+    )
+    db_next = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.31.0",
+        systems_root=str(systems_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+    order_next = resolved_lane_order_for_op(db_next, "_context_attention_data", geometry=_llama_d128_geometry())
+    assert order_next.index("vllm_flashinfer_trtllmdecode") < order_next.index("vllm_flashinfer_trtllmprefill")
+
+    db_current = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.30.0",
+        systems_root=str(systems_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+    order_current = resolved_lane_order_for_op(db_current, "_context_attention_data", geometry=_llama_d128_geometry())
+    assert "vllm_flashinfer_trtllmprefill" in order_current
+    assert "vllm_flashinfer_trtllmdecode" not in order_current
+
+
+def _write_vllm_gen_geometry_systems_root(tmp_path, *, donor_rows: dict[str, list], primary_rows: dict[str, list]):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import yaml
+
+    root = tmp_path / "systems"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "b200_sxm.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "data_dir": "data/b200_sxm",
+                "gpu": {
+                    "sm_version": 100,
+                    "mem_bw": 8_000_000_000_000.0,
+                    "mem_bw_empirical_scaling_factor": 0.8,
+                    "mem_empirical_constant_latency": 0.000003,
+                    "bfloat16_tc_flops": 2_250_000_000_000_000.0,
+                    "fp8_tc_flops": 4_500_000_000_000_000.0,
+                },
+                "node": {
+                    "num_gpus_per_node": 8,
+                    "inter_node_bw": 50_000_000_000.0,
+                    "intra_node_bw": 900_000_000_000.0,
+                    "p2p_latency": 0.00001,
+                },
+                "misc": {"nccl_version": "2.26.2"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "attention_lane_defaults.yaml").write_text(
+        yaml.safe_dump({"vllm": {"0.30.0": {100: "default"}}}),
+        encoding="utf-8",
+    )
+    donor_dir = root / "data/b200_sxm/attention/vllm/0.30.0"
+    donor_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table(donor_rows), donor_dir / "generation_attention_perf.parquet")
+    primary_dir = root / "data/b200_sxm/attention/vllm/0.31.0"
+    primary_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table(primary_rows), primary_dir / "generation_attention_perf.parquet")
+    return root
+
+
+def _ctx_rows_with_window(entries: list[tuple[str, int, int, int, float]]) -> dict[str, list]:
+    return {
+        "kernel_source": [e[0] for e in entries],
+        "attn_dtype": ["bfloat16"] * len(entries),
+        "kv_cache_dtype": ["bfloat16"] * len(entries),
+        "num_heads": [64] * len(entries),
+        "num_key_value_heads": [8] * len(entries),
+        "head_dim": [e[1] for e in entries],
+        "batch_size": [1] * len(entries),
+        "isl": [e[2] for e in entries],
+        "window_size": [e[3] for e in entries],
+        "latency": [e[4] for e in entries],
+    }
+
+
+def test_real_loader_xshape_ignores_unrelated_head_size_rows(tmp_path):
+    """CodeRabbit #1404: for H96/W0 XSHAPE, lane ranking must score strictly on
+    the borrowed ref_head_size slice (H128/W0); unrelated H256/W0 rows in lane A
+    must not promote lane A above denser lane B."""
+    from aisim_core.sdk.common import DatabaseMode
+    from aisim_core.sdk.engine import _evaluate_single_op
+    from aisim_core.sdk.operations.attention import ContextAttention, resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    donor_rows = _ctx_rows_with_window(
+        [
+            ("lane_a", 128, 4096, 0, 120.0),
+            ("lane_b", 128, 2048, 0, 80.0),
+            ("lane_b", 128, 4096, 0, 240.0),
+        ]
+    )
+    with_h256_rows = _ctx_rows_with_window(
+        [
+            ("lane_a", 128, 4096, 0, 120.0),
+            ("lane_a", 256, 1024, 0, 10.0),
+            ("lane_a", 256, 2048, 0, 20.0),
+            ("lane_a", 256, 4096, 0, 40.0),
+            ("lane_b", 128, 2048, 0, 80.0),
+            ("lane_b", 128, 4096, 0, 240.0),
+        ]
+    )
+    geom = {
+        "fmha_quant": "bfloat16",
+        "kv_quant": "bfloat16",
+        "n_kv_lookup": 8,
+        "head_size": 96,
+        "window_size": 0,
+    }
+    base_root = _write_vllm_geometry_systems_root(
+        tmp_path / "base", donor_rows=donor_rows, primary_rows={}, include_primary=False
+    )
+    h256_root = _write_vllm_geometry_systems_root(
+        tmp_path / "h256", donor_rows=with_h256_rows, primary_rows={}, include_primary=False
+    )
+    db_base = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.30.0",
+        systems_root=str(base_root),
+        strict_provenance=False,
+        database_mode="EMPIRICAL",
+    )
+    db_base.set_default_database_mode(DatabaseMode.EMPIRICAL)
+    db_h256 = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.30.0",
+        systems_root=str(h256_root),
+        strict_provenance=False,
+        database_mode="EMPIRICAL",
+    )
+    db_h256.set_default_database_mode(DatabaseMode.EMPIRICAL)
+    base_order = resolved_lane_order_for_op(db_base, "_context_attention_data", geometry=geom)
+    h256_order = resolved_lane_order_for_op(db_h256, "_context_attention_data", geometry=geom)
+    assert base_order[:2] == ["lane_b", "lane_a"]
+    assert h256_order[:2] == ["lane_b", "lane_a"]
+
+    op = ContextAttention("ctx", 1.0, 64, 8, KVCacheQuantMode.bfloat16, FMHAQuantMode.bfloat16, 0, 96)
+    op._lane_order = base_order
+    base_lat = float(_evaluate_single_op(db_base, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = h256_order
+    h256_lat = float(_evaluate_single_op(db_h256, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["lane_a"]
+    lane_a_lat = float(_evaluate_single_op(db_h256, op, is_context=True, batch_size=1, s=4096))
+    assert h256_lat == pytest.approx(base_lat)
+    assert h256_lat != pytest.approx(lane_a_lat)
+
+
+def test_real_loader_window_xshape_precedes_window_zero_exact(tmp_path):
+    """CodeRabbit #1404: for H96/W4096, Rust borrows requested-window XSHAPE
+    (H128/W4096) before falling back to window zero. Adding an unused H96/W0
+    row to lane A must not promote lane A above denser lane B."""
+    from aisim_core.sdk.common import DatabaseMode
+    from aisim_core.sdk.engine import _evaluate_single_op
+    from aisim_core.sdk.operations.attention import ContextAttention, resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    base_rows = _ctx_rows_with_window(
+        [
+            ("lane_a", 128, 4096, 4096, 120.0),
+            ("lane_b", 128, 2048, 4096, 80.0),
+            ("lane_b", 128, 4096, 4096, 240.0),
+        ]
+    )
+    with_w0_rows = _ctx_rows_with_window(
+        [
+            ("lane_a", 96, 4096, 0, 15.0),
+            ("lane_a", 128, 4096, 4096, 120.0),
+            ("lane_b", 128, 2048, 4096, 80.0),
+            ("lane_b", 128, 4096, 4096, 240.0),
+        ]
+    )
+    geom = {
+        "fmha_quant": "bfloat16",
+        "kv_quant": "bfloat16",
+        "n_kv_lookup": 8,
+        "head_size": 96,
+        "window_size": 4096,
+    }
+    base_root = _write_vllm_geometry_systems_root(
+        tmp_path / "base", donor_rows=base_rows, primary_rows={}, include_primary=False
+    )
+    w0_root = _write_vllm_geometry_systems_root(
+        tmp_path / "w0", donor_rows=with_w0_rows, primary_rows={}, include_primary=False
+    )
+    db_base = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.30.0",
+        systems_root=str(base_root),
+        strict_provenance=False,
+        database_mode="EMPIRICAL",
+    )
+    db_base.set_default_database_mode(DatabaseMode.EMPIRICAL)
+    db_w0 = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.30.0",
+        systems_root=str(w0_root),
+        strict_provenance=False,
+        database_mode="EMPIRICAL",
+    )
+    db_w0.set_default_database_mode(DatabaseMode.EMPIRICAL)
+    base_order = resolved_lane_order_for_op(db_base, "_context_attention_data", geometry=geom)
+    w0_order = resolved_lane_order_for_op(db_w0, "_context_attention_data", geometry=geom)
+    assert base_order[:2] == ["lane_b", "lane_a"]
+    assert w0_order[:2] == ["lane_b", "lane_a"]
+
+    op = ContextAttention("ctx", 1.0, 64, 8, KVCacheQuantMode.bfloat16, FMHAQuantMode.bfloat16, 4096, 96)
+    op._lane_order = base_order
+    base_lat = float(_evaluate_single_op(db_base, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = w0_order
+    w0_lat = float(_evaluate_single_op(db_w0, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["lane_a"]
+    lane_a_lat = float(_evaluate_single_op(db_w0, op, is_context=True, batch_size=1, s=4096))
+    assert w0_lat == pytest.approx(base_lat)
+    assert w0_lat != pytest.approx(lane_a_lat)
+
+
+def test_real_loader_generation_dcp_geometry_resolves_kernel_slice(tmp_path):
+    """CodeRabbit #1404: GenerationAttention lane resolution must apply the
+    kernel's DCP geometry (n_kernel = n * dcp_size, window_local = ceil(w/dcp))
+    so dcp_size=2 selects the (n_kv_lookup=8, window=64) primary lane while
+    dcp_size=1 preserves (n_kv_lookup=0, window=128)."""
+    from aisim_core.sdk.engine import _evaluate_single_op, _resolve_attention_lane_orders
+    from aisim_core.sdk.operations.attention import GenerationAttention
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    def _gen_rows(entries):
+        return {
+            "kernel_source": [e[0] for e in entries],
+            "kv_cache_dtype": ["bfloat16"] * len(entries),
+            "num_heads": [e[1] for e in entries],
+            "num_key_value_heads": [e[2] for e in entries],
+            "head_dim": [128] * len(entries),
+            "batch_size": [1] * len(entries),
+            "isl": [e[3] for e in entries],
+            "step": [0] * len(entries),
+            "window_size": [e[4] for e in entries],
+            "latency": [e[5] for e in entries],
+        }
+
+    # Both lanes exist for both geometries with reversed provenance:
+    # - original (n=8, n_kv=8 -> n_kv_lookup=0, window=128): lane_orig is primary
+    # - DCP=2    (n=16, n_kv=8 -> n_kv_lookup=8, window=64): lane_dcp is primary
+    donor_rows = _gen_rows(
+        [
+            ("lane_dcp", 8, 8, 1024, 128, 9.0),
+            ("lane_orig", 16, 8, 512, 64, 19.0),
+        ]
+    )
+    primary_rows = _gen_rows(
+        [
+            ("lane_orig", 8, 8, 1024, 128, 1.0),
+            ("lane_dcp", 16, 8, 512, 64, 2.0),
+        ]
+    )
+    systems_root = _write_vllm_gen_geometry_systems_root(tmp_path, donor_rows=donor_rows, primary_rows=primary_rows)
+    db = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.31.0",
+        systems_root=str(systems_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+
+    op_dcp1 = GenerationAttention("gen1", 1.0, 8, 8, KVCacheQuantMode.bfloat16, 128, 128, dcp_size=1)
+    op_dcp2 = GenerationAttention("gen2", 1.0, 8, 8, KVCacheQuantMode.bfloat16, 128, 128, dcp_size=2)
+    _resolve_attention_lane_orders([op_dcp1, op_dcp2], db, None)
+
+    assert op_dcp1._lane_order[0] == "lane_orig", op_dcp1._lane_order
+    assert op_dcp2._lane_order[0] == "lane_dcp", op_dcp2._lane_order
+
+    lat_dcp1 = float(_evaluate_single_op(db, op_dcp1, is_context=False, batch_size=1, s=1024))
+    lat_dcp2 = float(_evaluate_single_op(db, op_dcp2, is_context=False, batch_size=1, s=1024))
+    assert lat_dcp1 == pytest.approx(1.0)
+    assert lat_dcp2 == pytest.approx(2.0)
+
+
+def test_real_loader_primary_xshape_uses_shared_ref_head_size(tmp_path):
+    """CodeRabbit #1404 R2: when lane_a has primary H64 + donor H128 and lane_b
+    has primary H128, querying H96 must score primary on the merged ref_head_size
+    (H128), so lane_b beats lane_a on both context and generation paths."""
+    from aisim_core.sdk.common import DatabaseMode
+    from aisim_core.sdk.engine import _evaluate_single_op
+    from aisim_core.sdk.operations.attention import ContextAttention, GenerationAttention, resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    # Context path
+    ctx_donor = _ctx_rows_with_window(
+        [
+            ("lane_a", 128, 4096, 0, 120.0),
+        ]
+    )
+    ctx_primary = _ctx_rows_with_window(
+        [
+            ("lane_a", 64, 4096, 0, 10.0),
+            ("lane_b", 128, 4096, 0, 240.0),
+        ]
+    )
+    ctx_root = _write_vllm_geometry_systems_root(tmp_path / "ctx", donor_rows=ctx_donor, primary_rows=ctx_primary)
+    db_ctx = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.31.0",
+        systems_root=str(ctx_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+    db_ctx.set_default_database_mode(DatabaseMode.EMPIRICAL)
+    ctx_geom = {
+        "fmha_quant": "bfloat16",
+        "kv_quant": "bfloat16",
+        "n_kv_lookup": 8,
+        "head_size": 96,
+        "window_size": 0,
+    }
+    ctx_order = resolved_lane_order_for_op(db_ctx, "_context_attention_data", geometry=ctx_geom)
+    assert ctx_order[:2] == ["lane_b", "lane_a"], ctx_order
+    ctx_op = ContextAttention("ctx", 1.0, 64, 8, KVCacheQuantMode.bfloat16, FMHAQuantMode.bfloat16, 0, 96)
+    ctx_op._lane_order = ctx_order
+    sel_ctx = float(_evaluate_single_op(db_ctx, ctx_op, is_context=True, batch_size=1, s=4096))
+    ctx_op._lane_order = ["lane_b"]
+    b_ctx = float(_evaluate_single_op(db_ctx, ctx_op, is_context=True, batch_size=1, s=4096))
+    assert sel_ctx == pytest.approx(b_ctx)
+
+    # Generation path
+    def _gen_rows(entries):
+        return {
+            "kernel_source": [e[0] for e in entries],
+            "kv_cache_dtype": ["bfloat16"] * len(entries),
+            "num_heads": [64] * len(entries),
+            "num_key_value_heads": [8] * len(entries),
+            "head_dim": [e[1] for e in entries],
+            "batch_size": [1] * len(entries),
+            "isl": [1024] * len(entries),
+            "step": [0] * len(entries),
+            "window_size": [0] * len(entries),
+            "latency": [e[2] for e in entries],
+        }
+
+    gen_root = _write_vllm_gen_geometry_systems_root(
+        tmp_path / "gen",
+        donor_rows=_gen_rows([("lane_a", 128, 3.0)]),
+        primary_rows=_gen_rows([("lane_a", 64, 0.5), ("lane_b", 128, 6.0)]),
+    )
+    db_gen = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.31.0",
+        systems_root=str(gen_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+    db_gen.set_default_database_mode(DatabaseMode.EMPIRICAL)
+    gen_geom = {
+        "kv_quant": "bfloat16",
+        "n_kv_lookup": 8,
+        "head_size": 96,
+        "window_size": 0,
+    }
+    gen_order = resolved_lane_order_for_op(db_gen, "_generation_attention_data", geometry=gen_geom)
+    assert gen_order[:2] == ["lane_b", "lane_a"], gen_order
+    gen_op = GenerationAttention("gen", 1.0, 64, 8, KVCacheQuantMode.bfloat16, 0, 96)
+    gen_op._lane_order = gen_order
+    sel_gen = float(_evaluate_single_op(db_gen, gen_op, is_context=False, batch_size=1, s=1024))
+    gen_op._lane_order = ["lane_b"]
+    b_gen = float(_evaluate_single_op(db_gen, gen_op, is_context=False, batch_size=1, s=1024))
+    assert sel_gen == pytest.approx(b_gen)
+
+
+def test_real_loader_xshape_disabled_uses_window_zero_exact(tmp_path):
+    """CodeRabbit #1404 R2: when transfer_policy disables XSHAPE, H96/W4096 must
+    skip requested-window XSHAPE (H128/W4096) and rank by window-zero own-shape
+    coverage (H96/W0) so unused H128/W4096 rows cannot promote lane_a over lane_b."""
+    from aisim_core.sdk.common import DatabaseMode
+    from aisim_core.sdk.engine import _evaluate_single_op
+    from aisim_core.sdk.operations.attention import ContextAttention, resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    rows = _ctx_rows_with_window(
+        [
+            ("lane_a", 96, 4096, 0, 100.0),
+            ("lane_a", 128, 4096, 4096, 12.0),
+            ("lane_b", 96, 2048, 0, 60.0),
+            ("lane_b", 96, 4096, 0, 200.0),
+        ]
+    )
+    root = _write_vllm_geometry_systems_root(tmp_path, donor_rows=rows, primary_rows={}, include_primary=False)
+    db = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.30.0",
+        systems_root=str(root),
+        strict_provenance=False,
+        database_mode="EMPIRICAL",
+    )
+    db.set_default_database_mode(DatabaseMode.EMPIRICAL)
+    db.set_transfer_policy(frozenset())
+
+    geom = {
+        "fmha_quant": "bfloat16",
+        "kv_quant": "bfloat16",
+        "n_kv_lookup": 8,
+        "head_size": 96,
+        "window_size": 4096,
+    }
+    order = resolved_lane_order_for_op(db, "_context_attention_data", geometry=geom)
+    assert order[:2] == ["lane_b", "lane_a"], order
+
+    op = ContextAttention("ctx", 1.0, 64, 8, KVCacheQuantMode.bfloat16, FMHAQuantMode.bfloat16, 4096, 96)
+    op._lane_order = order
+    selected = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["lane_b"]
+    b_only = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    assert selected == pytest.approx(b_only)
+
+
+def test_real_loader_pinned_override_one_token_not_skipped_for_other_backend(tmp_path):
+    """CodeRabbit #1404 R2: an explicit override with an eligible H128 one-token
+    slice must stay pinned during H96 XSHAPE selection instead of being skipped
+    in favor of another backend's true-prefill H128 slice."""
+    from aisim_core.sdk.common import DatabaseMode
+    from aisim_core.sdk.engine import _evaluate_single_op
+    from aisim_core.sdk.operations.attention import ContextAttention, resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    rows = _ctx_rows_with_window(
+        [
+            ("vllm_flashinfer_trtllmdecode", 128, 1, 0, 0.05),
+            ("vllm_triton_attn", 128, 4096, 0, 234.0),
+        ]
+    )
+    root = _write_vllm_geometry_systems_root(tmp_path, donor_rows=rows, primary_rows={}, include_primary=False)
+    db = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.30.0",
+        systems_root=str(root),
+        strict_provenance=False,
+        database_mode="EMPIRICAL",
+    )
+    db.set_default_database_mode(DatabaseMode.EMPIRICAL)
+
+    geom = {
+        "fmha_quant": "bfloat16",
+        "kv_quant": "bfloat16",
+        "n_kv_lookup": 8,
+        "head_size": 96,
+        "window_size": 0,
+    }
+    order = resolved_lane_order_for_op(db, "_context_attention_data", "flashinfer", geometry=geom)
+    assert order.index("vllm_flashinfer_trtllmdecode") < order.index("vllm_triton_attn"), order
+
+    op = ContextAttention("ctx", 1.0, 64, 8, KVCacheQuantMode.bfloat16, FMHAQuantMode.bfloat16, 0, 96)
+    op._lane_order = order
+    selected = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["vllm_flashinfer_trtllmdecode"]
+    override_only = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["vllm_triton_attn"]
+    other_only = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    assert selected == pytest.approx(override_only)
+    assert selected != pytest.approx(other_only)
