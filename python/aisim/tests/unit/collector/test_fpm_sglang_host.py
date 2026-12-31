@@ -255,7 +255,14 @@ def test_readiness_and_holdout_validation_are_given_the_backend_and_expert_flag_
 
     monkeypatch.setattr(native_artifact, "validate_native_collection", validate)
     cell = SimpleNamespace(cell_id="cell-1", to_dict=lambda: {"cell_id": "cell-1"})
-    plan = SimpleNamespace(backend=backend, sha256="0" * 64, cells=[cell], capability=SimpleNamespace(is_moe=True))
+    plan = SimpleNamespace(
+        backend=backend,
+        backend_version=None,
+        sha256="0" * 64,
+        cells=[cell],
+        capability=SimpleNamespace(is_moe=True),
+        options=SimpleNamespace(),
+    )
 
     _cell_report(plan, cell, tmp_path, {"attempt_id": "attempt-1"})
     with pytest.raises(_ValidatorWasCalled):

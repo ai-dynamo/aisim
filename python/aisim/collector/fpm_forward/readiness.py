@@ -156,6 +156,21 @@ def cell_report(
     return result
 
 
+def _read_backends() -> list[str]:
+    """The backends whose campaigns this check reads, by what each says itself. A backend of the registry can
+    leave the check to another reader."""
+    from .selfbench_registry import BACKENDS
+
+    names = []
+    for name, backend in sorted(BACKENDS.items()):
+        try:
+            backend.check_campaign_reader(READER_READINESS)
+        except ValueError:
+            continue
+        names.append(name)
+    return names
+
+
 def assess_campaign(source_campaign_dir: str | Path, source_checkpoint_path: str | Path) -> dict[str, Any]:
     """The readiness report of a collected campaign: one report per cell of its saved plan, and ``ready``
     when every cell is.
@@ -166,7 +181,7 @@ def assess_campaign(source_campaign_dir: str | Path, source_checkpoint_path: str
     from .execution_evidence import file_evidence
     from .repeatability import load_repeatability_source
     from .runner import CHECKPOINT_SCHEMA
-    from .selfbench_registry import BACKENDS, plan_backend, saved_plan_backend
+    from .selfbench_registry import plan_backend, saved_plan_backend
 
     root = Path(source_campaign_dir).expanduser().resolve()
     checkpoint_path = Path(source_checkpoint_path).expanduser().resolve()
@@ -178,7 +193,7 @@ def assess_campaign(source_campaign_dir: str | Path, source_checkpoint_path: str
         # repeatability comparison.
         raise ValueError(
             f"the readiness check of python -m collector.fpm_forward reads no campaign of --backend {named}: it "
-            f"reads a campaign of --backend {', '.join(sorted(BACKENDS))}; a campaign of --backend vllm is "
+            f"reads a campaign of --backend {', '.join(_read_backends())}; a campaign of --backend vllm is "
             "checked with aisim onboard collect-fpm --check-readiness, which holds the campaign to its "
             "onboarding request and to the runtime memory"
         )

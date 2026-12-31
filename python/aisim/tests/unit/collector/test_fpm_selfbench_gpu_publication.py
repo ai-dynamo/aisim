@@ -260,9 +260,11 @@ def _collect(
     model: str | None = None,
     argv_model: str | None = None,
     context: dict[str, Any] | None = None,
+    flags: tuple[str, ...] = (),
     edit=None,
 ) -> Path:
-    """Write the folder of a collected cell and return it. ``edit`` changes each rank result before it is written."""
+    """Write the folder of a collected cell and return it. ``flags`` are further arguments of the engine, and
+    ``edit`` changes each rank result before it is written."""
     phase, ranks = cell.workload_kind, cell.topology.dp
     points = {"prefill": PREFILL, "decode": DECODE}[phase] if points is None else points
     on_gpu = clock == "gpu"
@@ -278,7 +280,7 @@ def _collect(
     }
     (pod / COLLECTOR_PROVENANCE_FILENAME).write_text(json.dumps(provenance))
 
-    argv = ["--model", argv_model or plan.model_path, "--kv-cache-dtype", cell.kv_cache_dtype]
+    argv = ["--model", argv_model or plan.model_path, "--kv-cache-dtype", cell.kv_cache_dtype, *flags]
     document = request_document(str(pod / "benchmark.json"), phases=(phase,), dp=ranks)
     document["run"] |= {"cell_id": cell.cell_id, "plan_sha256": plan.sha256, "attempt_id": FAKE_ATTEMPT_ID}
     layout = {axis: getattr(cell.topology, axis) for axis in ("tp", "pp", "dp", "cp", "moe_tp", "moe_ep")}

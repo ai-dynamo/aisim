@@ -280,9 +280,11 @@ def _holdout_evidence(plan: Any, campaign: Path, frozen: dict[str, Any]) -> list
     """Reuse full canonical native records, not the bounded repeatability subset."""
     from collector.fpm_forward.native_artifact import (
         plan_is_moe,
+        plan_points_source,
         select_native_measurements,
         validate_native_collection,
     )
+    from collector.fpm_forward.repeatability import point_regime
 
     evidence = []
     cells = {cell["cell_id"]: cell for cell in frozen["cells"]}
@@ -295,7 +297,12 @@ def _holdout_evidence(plan: Any, campaign: Path, frozen: dict[str, Any]) -> list
             expected_attempt_id=source["source_attempt_id"],
             expected_backend=plan.backend,
             expected_moe=plan_is_moe(plan),
+            expected_points=plan_points_source(plan),
+            expected_power=bool(getattr(plan.options, "measure_power", False)),
         )
+        # The expected graph of a point is what the frozen repeat plan says of it: a backend of the self-benchmark
+        # registry gives it with the measurement evidence, and a rank artifact of vLLM holds it in the point.
+        measurement = source.get("source_measurement")
         evidence.append(
             {
                 "cell_id": cell.cell_id,
@@ -311,13 +318,12 @@ def _holdout_evidence(plan: Any, campaign: Path, frozen: dict[str, Any]) -> list
                         "workload_kind": item.point["point_type"],
                         **{
                             name: item.point.get(name)
-                            for name in (
-                                "batch_size",
-                                "total_prefill_tokens",
-                                "total_kv_read_tokens",
-                                "expected_cudagraph_mode",
-                                "expected_capture_size",
-                            )
+                            for name in ("batch_size", "total_prefill_tokens", "total_kv_read_tokens")
+                        },
+                        **{
+                            name: value
+                            for name, value in point_regime(item.point, measurement).items()
+                            if name in {"expected_cudagraph_mode", "expected_capture_size"}
                         },
                     }
                     for item in select_native_measurements(collection, cell_id=cell.cell_id)

@@ -191,6 +191,19 @@ def _pinned_hub_snapshot_commit(expected: object, observed: object, revisions: s
     return commit
 
 
+def _is_unpinned_hub_snapshot(expected: str, observed: object, revisions: set[Any]) -> bool:
+    """Whether ``observed`` is a Hub cache snapshot of ``expected`` that the source pins no commit for.
+
+    A plan without an FPM profile holds no revision. Its offline engine records the snapshot directory of the
+    launched Hub ID: the model that was asked for, at a commit that nothing can be held against.
+    """
+    return (
+        not revisions
+        and isinstance(observed, str)
+        and _pinned_hub_snapshot_commit(expected, observed, {PurePosixPath(observed).name}) is not None
+    )
+
+
 def _matches_pinned_hub_snapshot(
     expected: str, model: dict[str, Any], revisions: set[Any], native_model: dict[str, Any] | None = None
 ) -> bool:
@@ -329,7 +342,9 @@ def _validate_native_attention_groups(groups, worker):
         raise ValueError("execution attention backends differ from the validated initialized worker")
 
 
-def _inspect_config(payload, cell, plan, flags, missing, failures, native_worker=None):
+def _inspect_config(
+    payload, cell, plan, flags, missing, failures, native_worker=None, *, allow_unpinned_snapshot=False
+):
     native_model = native_worker["resolved_config"]["model_config"] if native_worker is not None else None
     config = payload.get("resolved_config")
     if not isinstance(config, dict):
@@ -427,8 +442,10 @@ def _inspect_config(payload, cell, plan, flags, missing, failures, native_worker
             if (flag == "--max-model-len" and value == -1) or (flag == "--moe-backend" and value == "auto"):
                 continue
             if valid[section][name] != value:
-                if flag == "--model" and _matches_pinned_hub_snapshot(
-                    value, config["model_config"], revisions, native_model
+                if flag == "--model" and (
+                    _matches_pinned_hub_snapshot(value, config["model_config"], revisions, native_model)
+                    # The missing pin is reported below.
+                    or (allow_unpinned_snapshot and _is_unpinned_hub_snapshot(value, valid[section][name], revisions))
                 ):
                     continue
                 failures.append(f"runtime {section}.{name} differs from generated {flag}")
@@ -569,13 +586,28 @@ def file_evidence(path: Path, raw: bytes | None = None) -> dict[str, Any]:
 
 
 def inspect_execution_evidence(
-    cell: FPMCell, raw_root: Path, collection: NativeCollection, *, plan: FPMCollectionPlan, evidence_version: int = 2
+    cell: FPMCell,
+    raw_root: Path,
+    collection: NativeCollection,
+    *,
+    plan: FPMCollectionPlan,
+    evidence_version: int = 2,
+    engine_argv: Sequence[str] | None = None,
+    native_graphs: Sequence[dict[str, Any]] | None = None,
+    measurements: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Require actual worker observations; native point expectations stay labelled.
 
     The caller first validates native point/rank/timing integrity. Missing
     execution observations leave qualification incomplete without invalidating
     historical timing artifacts or manufacturing a requested backend identity.
+
+    The last three arguments are what the result files of the cell say, for a backend of the self-benchmark
+    registry, whose files are not the rank artifacts of Dynamo's vLLM worker: ``engine_argv`` the arguments the
+    engine was started with (``_effective_launch``), ``native_graphs`` the graph configuration of each rank
+    (``dp_rank``, ``config`` and ``source``, the ``file_evidence`` of its file), and ``measurements`` what the
+    ``measurement_evidence`` of the backend returned. One that is None is read from the launch script and from
+    the rank artifacts.
     """
     if type(evidence_version) is not int or evidence_version not in {1, 2}:
         raise ValueError("unsupported execution evidence version")
@@ -583,7 +615,7 @@ def inspect_execution_evidence(
     failures = []
     flags = None
     try:
-        flags = _effective_launch(plan, raw_root.parent)
+        flags = _effective_launch(plan, raw_root.parent, argv=engine_argv)
     except _MissingExecutionEvidence as error:
         missing.append(str(error))
     except (ValueError, TypeError) as error:
@@ -694,7 +726,16 @@ def inspect_execution_evidence(
                 missing.append(f"runtime model snapshot evidence: {error}")
             except (OSError, ValueError, KeyError, TypeError) as error:
                 failures.append(f"runtime model snapshot evidence: {error}")
-        _inspect_config(payload, cell, plan, flags, missing, failures, native_worker)
+        _inspect_config(
+            payload,
+            cell,
+            plan,
+            flags,
+            missing,
+            failures,
+            native_worker,
+            allow_unpinned_snapshot=engine_argv is not None,
+        )
         config = payload.get("resolved_config")
         scheduler = config.get("scheduler_config") if isinstance(config, dict) else None
         scheduling["observed_workers"].append(
@@ -730,13 +771,14 @@ def inspect_execution_evidence(
         and all(type(item["async_scheduling"]) is bool for item in scheduling["observed_workers"])
         else "unestablished"
     )
-    native_graphs = []
-    for path, payload in _rank_artifacts(raw_root):
-        native_graphs.append(
+    if native_graphs is None:
+        native_graphs = [
             {"dp_rank": payload["dp"]["rank"], "config": payload.get("cudagraph"), "source": file_evidence(path)}
-        )
-        if not isinstance(payload.get("cudagraph"), dict):
-            missing.append(f"native graph configuration unreported for {path.name}")
+            for path, payload in _rank_artifacts(raw_root)
+        ]
+    for graph in native_graphs:
+        if not isinstance(graph["config"], dict):
+            missing.append(f"native graph configuration unreported for {Path(graph['source']['path']).name}")
     regimes = Counter(measurement.kv_seed_regime or "unreported" for measurement in collection.points)
     if "unreported" in regimes:
         missing.append("per-point KV initialization regime is unreported")
@@ -764,13 +806,14 @@ def inspect_execution_evidence(
         failures.extend(f"CPU affinity: {message}" for message in cpu["failures"])
     dispatch = "unreported"
     if evidence_version == 2:
-        from .measurement_evidence import extract_measurement_evidence
+        if measurements is None:
+            from .measurement_evidence import extract_measurement_evidence
 
-        measurements = extract_measurement_evidence(raw_root, collection)
+            measurements = extract_measurement_evidence(raw_root, collection)
         missing.extend(f"measurement evidence: {reason}" for reason in measurements["reasons"])
         for point in measurements["points"].values():
             missing.extend(f"measurement evidence: {reason}" for reason in point["reasons"])
-        if measurements["warmup_evidence"]:
+        if measurements.get("warmup_evidence"):
             dispatch = (
                 "observed" if "observed_per_call_graph_dispatch" not in measurements["unobserved"] else "incomplete"
             )
@@ -779,7 +822,7 @@ def inspect_execution_evidence(
         "missing_evidence": sorted(set(missing)),
         "failures": sorted(set(failures)),
         "observed_workers": workers,
-        "native_graph_config": native_graphs,
+        "native_graph_config": list(native_graphs),
         "kv_seed_regime_counts": dict(regimes),
         "cpu_affinity": cpu,
         **({"scheduling": scheduling} if evidence_version == 2 else {}),

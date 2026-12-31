@@ -564,7 +564,9 @@ def test_the_readiness_check_reads_the_campaign_of_the_producer_that_is_run_thro
 ):
     with pytest.raises(ValueError, match="^the readiness check .* reads no campaign of --backend vllm: "):
         readiness.assess_campaign(campaigns[1], campaigns[1] / "fpm_forward.json")
-    assert plans.stub.planned == []
+    # The refusal names the backends whose campaigns the check reads, and each says so itself.
+    assert plans.stub.planned == [f"check_campaign_reader {READER_READINESS}"]
+    plans.stub.planned.clear()
 
     monkeypatch.setattr(repeatability, "FPMCollectionOptions", _ContractOptions)
     with pytest.raises(_Asked, match="^execution_evidence_basis$"):
