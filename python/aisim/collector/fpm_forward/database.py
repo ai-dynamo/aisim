@@ -1301,6 +1301,19 @@ def write_formal_database(
                 "identity; database left unchanged"
             )
             return parquet_path, metadata_path, tuple(skipped_cells)
+        # The sidecar declares one capture limit for every prefill row. The plan hash covers the capture
+        # settings, so prefill rows of another plan cannot be assumed to share it.
+        if prefill_graph_limit is not None:
+            published, incoming = (
+                {row["source_plan_sha256"] for row in group if row["workload_kind"] == "prefill"}
+                for group in (merged, rows)
+            )
+            if not incoming <= published:
+                raise ValueError(
+                    "cannot merge prefill rows from another collection plan into an FPM profile that declares "
+                    f"prefill_cuda_graph_max_tokens={prefill_graph_limit}. Publish to a clean destination: "
+                    f"{parquet_path}"
+                )
         if powered:
             for row in [*merged, *rows]:
                 row.setdefault("power_w", None)

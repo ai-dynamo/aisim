@@ -3106,6 +3106,35 @@ def test_formal_database_republish_keeps_declared_prefill_graph_limit(tmp_path):
     assert json.loads(metadata.read_text())["prefill_cuda_graph_max_tokens"] == 512
 
 
+def test_formal_database_declared_prefill_graph_limit_refuses_another_prefill_plan(tmp_path):
+    plan, cell, cell_dir = _synthetic_plan_and_cell(tmp_path)
+    rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    systems_root = tmp_path / "systems"
+    parquet, metadata, _skipped = write_formal_database(plan, rows, systems_root=systems_root)
+    committed = json.loads(metadata.read_text())
+    committed["prefill_cuda_graph_max_tokens"] = 512
+    metadata.write_text(json.dumps(committed))
+    published = parquet.read_bytes(), metadata.read_bytes()
+
+    # A 640-token capture limit gives the plan another hash; its 600-token row ran in a graph.
+    other = {
+        **rows[0],
+        "cell_id": "fpm-test-640",
+        "source_plan_sha256": "plan-sha-640",
+        "total_prefill_tokens": 600,
+    }
+    with pytest.raises(ValueError, match="prefill rows from another collection plan"):
+        write_formal_database(plan, [other], systems_root=systems_root)
+    assert (parquet.read_bytes(), metadata.read_bytes()) == published
+
+    # The limit does not apply to decode rows, which may come from their own plan.
+    decode = {**other, "workload_kind": "decode", "total_prefill_tokens": 0}
+    write_formal_database(plan, [decode], systems_root=systems_root)
+    merged = json.loads(metadata.read_text())
+    assert merged["row_count"] == len(rows) + 1
+    assert merged["prefill_cuda_graph_max_tokens"] == 512
+
+
 def test_formal_database_first_publisher_wins_on_rerun_overlap(tmp_path):
     """A cell republished under a different run identity is skipped whole
     (first publisher wins, sealed rows never mixed or overwritten) while the

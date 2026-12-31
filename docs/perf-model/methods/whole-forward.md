@@ -400,6 +400,8 @@ applies only to `method: direct`. Both direct interpolation orders use only
 measurements on the query's side of the limit. Exact rows still resolve, and a
 query with missing same-regime support returns unsupported coverage. For mixed
 steps, the limit applies to the `P + B` token coordinate. SOL ignores the field.
+All prefill rows in the table must share the limit, so the collector refuses to
+add prefill rows from another collection plan to a table that declares one.
 Profiles that omit the field keep their existing lookup behavior.
 
 Readiness is phase-specific: prefill needs real prefill rows, decode needs real
