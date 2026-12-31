@@ -311,6 +311,30 @@ def _differing_keys(found: Any, expected: Mapping[str, Any]) -> list[str]:
     return differing + sorted(str(key) for key in found if key not in expected)
 
 
+def _restated_limit_differences(engine: Mapping[str, Any]) -> list[str]:
+    """The limits that the ``engine`` block of a result states with two values, each as a text with both names.
+
+    A key of ``engine.limits`` or ``engine.graphs`` and the key of ``engine.native.limits`` that it restates
+    (runtime/sglbench_rules.py ``RESTATED_LIMITS``) are compared as JSON text. The text of a number holds
+    both values and the text of a list of graph sizes the names alone. A block without a limits record
+    states nothing twice and gives no text: no grid inputs follow from it, which is refused by itself.
+    """
+    record = engine["native"]["limits"]
+    if not isinstance(record, Mapping):
+        return []
+    restated = sglbench_rules.restated_limits(record)
+    differences = []
+    for block, name, native_name in sglbench_rules.RESTATED_LIMITS:
+        found, expected = engine[block][name], restated[block][name]
+        if json.dumps(found, sort_keys=True) != json.dumps(expected, sort_keys=True):
+            neutral, native = f"engine.{block}.{name}", f"engine.native.limits.{native_name}"
+            if isinstance(found, list) or isinstance(expected, list):
+                differences.append(f"{neutral} is not {native}")
+            else:
+                differences.append(f"{neutral} is {found!r} and {native} is {expected!r}")
+    return differences
+
+
 def _coordinates(points: Any) -> Counter:
     """How often each coordinate (batch size, new tokens, cached tokens) is among ``points``.
 
@@ -1950,12 +1974,18 @@ class SglangBackend:
           those of the frozen file for the phase of the cell. A matching digest alone does not say which
           points ran, and the order of the rows is that of the run, so the coordinates are counted and not
           compared in order.
+        - The limits record of every rank result (``engine.native.limits``) holds the values that
+          ``engine.limits`` and ``engine.graphs`` restate of it (runtime/sglbench_rules.py
+          ``RESTATED_LIMITS``). The pod writes both from one record. The fact rules hold the request against
+          ``engine.limits`` and the grid is planned from the record, so without this a result could keep the
+          cap of running requests of its request in the one and plan a grid with larger batches from the other.
+          ``max_req_input_len`` of the record has no other name in a result and is held to nothing here.
         - ``grid.inputs`` of every rank result is what the pod plans from (runtime/sglbench_rules.py
           ``grid_inputs``): the phases, the source, the caps and the points file of the request of the cell,
-          and the limits the rank reported (``engine.native.limits``, which the fact rules hold against the
-          request), in the form the grid function returns them. The host then holds the rows to the grid of
-          those inputs (selfbench_host.py ``hold_grid``). Without this a result could record other inputs
-          than its request, a smaller cap among them, and its fewer rows would be the whole grid of those.
+          and the limits record of the rank, in the form the grid function returns them. The host then holds
+          the rows to the grid of those inputs (selfbench_host.py ``hold_grid``). Without this a result could
+          record other inputs than its request, a smaller cap among them, and its fewer rows would be the
+          whole grid of those.
 
         ``plan`` is not read: every caller of the host hands over the values above, with or without a plan.
         """
@@ -2019,6 +2049,9 @@ class SglangBackend:
                     )
 
         for rank, result in enumerate(results):
+            differences = _restated_limit_differences(result["engine"])
+            if differences:
+                raise ValueError(refusal("limits_restated", rank=rank, differences="; ".join(differences)))
             try:
                 manifest = points["manifest"]
                 if manifest is not None:

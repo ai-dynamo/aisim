@@ -452,8 +452,18 @@ def _another_build(index: int, payloads: list[dict]) -> None:
 
 def _other_gpus_and_another_kv_pool(index: int, payloads: list[dict]) -> None:
     for payload in payloads:
-        payload["engine"]["host"]["gpu_model"] = "another FAKE GPU"
-        payload["engine"]["limits"]["max_kv_tokens"] = payload["engine"]["limits"]["max_kv_tokens"] - 1
+        engine = payload["engine"]
+        engine["host"]["gpu_model"] = "another FAKE GPU"
+        # A pool that is one token smaller, in the limits record of the rank and in what restates it: the
+        # block of the limits and the inputs of the grid, which plans the same points from the smaller pool.
+        record = engine["native"]["limits"]
+        record["max_total_num_tokens"] -= 1
+        engine["limits"] |= rules.restated_limits(record)["limits"]
+        block = rules.grid(payload["grid"]["inputs"] | {"limits": record})
+        assert [point["benchmark_id"] for point in block.pop("points")] == [
+            row["point"]["benchmark_id"] for row in payload["results"]
+        ]
+        payload["grid"] = block
 
 
 @pytest.mark.parametrize(

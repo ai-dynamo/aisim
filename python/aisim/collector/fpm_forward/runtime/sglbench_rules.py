@@ -55,7 +55,8 @@ Steps
 
 ``SglangRules`` puts these behind the names the shared code asks of an engine's rules
 (``selfbench_contract.BackendRules``), and ``RULES`` is one object of it. ``validate_native`` checks the shape
-of the ``engine.native`` block of an SGLang result.
+of the ``engine.native`` block of an SGLang result, and ``restated_limits`` gives the values of
+``engine.limits`` and ``engine.graphs`` that restate its limits record.
 """
 
 from __future__ import annotations
@@ -1147,6 +1148,38 @@ def validate_native(native: Any) -> None:
             sglbench_grid.Limits.from_mapping(block["limits"])
         except (TypeError, ValueError) as error:
             raise ValueError(f"limits: {error}") from error
+
+
+# What a result states twice: a key of ``engine.limits`` or of ``engine.graphs``, under the name every backend
+# uses, and the key of the limits record of a rank (``engine.native.limits``) that it restates. The fact rules
+# hold the first against the request (``limit_checks``) and the grid is planned from the second
+# (``grid_inputs``), so a result in which the two differ was held to one limit and measured the grid of another.
+RESTATED_LIMITS = (
+    ("limits", "max_num_batched_tokens", "chunked_prefill_size"),
+    ("limits", "max_num_seqs", "max_running_requests"),
+    ("limits", "max_kv_tokens", "max_total_num_tokens"),
+    ("limits", "kv_block_tokens", "page_size"),
+    ("graphs", "decode_batch_sizes", "decode_graph_sizes"),
+    ("graphs", "prefill_token_sizes", "prefill_graph_sizes"),
+)
+
+
+def restated_limits(native_limits: Any) -> dict[str, dict[str, Any]]:
+    """The keys of ``engine.limits`` and of ``engine.graphs`` that restate the limits record of a rank.
+
+    ``native_limits`` is the record under SGLang's own names (``engine.native.limits``). The driver writes the
+    two blocks of a result from it and the host holds them to it (sglang_backend.py ``validate_evidence``), both
+    by ``RESTATED_LIMITS``. The other keys of the two blocks restate nothing of the record: the context length
+    is read from the engine by itself, and the scope and the resolution are words. Two keys of the record
+    have no other name in a result: ``max_req_input_len`` and ``max_prefill_tokens``.
+    """
+    record = _mapping(native_limits, "native limits")
+    restated: dict[str, dict[str, Any]] = {"limits": {}, "graphs": {}}
+    for block, name, native_name in RESTATED_LIMITS:
+        if native_name not in record:
+            raise ValueError(f"native limits: {native_name} is required")
+        restated[block][name] = record[native_name]
+    return restated
 
 
 # ---------------------------------------------------------------------------------------------------------------

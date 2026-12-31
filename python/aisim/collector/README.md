@@ -610,7 +610,11 @@ or the file of `--fpm-benchmark-points-file`. Two rules keep them so.
   cell publishes no row. The backend's check also refuses a rank file whose
   `grid.inputs` are not those that its request and the limits it records
   give: a file that records a smaller cap than its request is not read as
-  a complete run of the smaller grid.
+  a complete run of the smaller grid. Those limits are the record under
+  SGLang's names (`engine.native.limits`), and the check refuses a rank
+  file whose `engine.limits` or `engine.graphs` state another value for a
+  limit of that record, so the limits held to the request are the limits
+  the grid is planned from.
 
 A cell whose engine runs one request at a time (`--fpm-max-num-seqs 1`)
 holds points of one request only, and the launcher's self-test then sends

@@ -1178,6 +1178,9 @@ _REFUSALS = {
         "the measured points differ from the {phase} points of the frozen manifest (batch_size, "
         "total_prefill_tokens, total_kv_read_tokens): missing {missing}, unexpected {unexpected}"
     ),
+    "limits_restated": (
+        "rank result {rank}: the engine block of the result states a limit of the rank with two values: {differences}"
+    ),
     # The points of a result against the grid rules of the backend: its text is one of those below.
     "grid": "the result files of cell {cell_id} in {folder} do not hold the points of their grid: {error}",
     "grid_request": (

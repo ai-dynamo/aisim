@@ -1161,6 +1161,58 @@ def test_a_grid_block_of_other_inputs_than_those_of_the_request_is_refused_with_
         assert refusals(tmp_path / key) == {_evidence(cell, pod, "grid_request", rank=0, keys=key)}
 
 
+def test_a_result_whose_limits_record_is_not_what_its_engine_block_restates_is_refused(tmp_path):
+    plan = _dense_plan(tmp_path, generated=True, fpm_max_num_seqs=2)
+    cell = _cell(plan, "decode")
+    request = _request(plan, cell)
+    assert request["engine"]["limits"]["max_num_seqs"] == 2
+    planned = _run_points(request)
+    assert max(point["batch_size"] for point in planned) == 2
+    _collect(tmp_path / "cell", plan, cell)
+    assert len(_validate(plan, cell, tmp_path / "cell").points) == len(planned)
+    (result,) = _rank_artifacts("decode", planned, request=request)
+    record = result["engine"]["native"]["limits"]
+    assert rules.restated_limits(record)["limits"]["max_num_seqs"] == result["engine"]["limits"]["max_num_seqs"] == 2
+
+    def refusals(folder: Path) -> set[str]:
+        return {
+            _refused(lambda: _validate(plan, cell, folder)),
+            _refused(lambda: database.aggregate_cell(plan, cell, folder, expected_attempt_id=FAKE_ATTEMPT_ID)),
+        }
+
+    def recording(changed: dict):
+        def edit(payloads: list[dict]) -> None:
+            for payload in payloads:
+                payload["engine"]["native"]["limits"] = copy.deepcopy(changed)
+
+        return edit
+
+    # The request and ``engine.limits`` keep the cap of two running requests, which the fact rules pass, and
+    # the limits record alone admits 64. The grid of the record is planned by the rules from the request, so
+    # its block and its rows are those of its inputs, and most of its rows lie above the cap of the request.
+    wider = record | {"max_running_requests": 64}
+    block = rules.grid(rules.grid_inputs(request, wider))
+    points = block.pop("points")
+    assert len([point for point in points if point["batch_size"] > 2]) > len(planned)
+    pod = _collect(tmp_path / "wider", plan, cell, points=points, grid=block, edit=recording(wider))
+    stated = "engine.limits.max_num_seqs is 2 and engine.native.limits.max_running_requests is 64"
+    assert refusals(tmp_path / "wider") == {_evidence(cell, pod, "limits_restated", rank=0, differences=stated)}
+
+    # Every other key the block restates is held the same way, before the grid is planned from the record.
+    others = {
+        "chunked_prefill_size": (4096, "engine.limits.max_num_batched_tokens is 8192 and {native} is 4096"),
+        "max_total_num_tokens": (99999, "engine.limits.max_kv_tokens is 100000 and {native} is 99999"),
+        "page_size": (2, "engine.limits.kv_block_tokens is 1 and {native} is 2"),
+        "decode_graph_sizes": ([1, 2], "engine.graphs.decode_batch_sizes is not {native}"),
+        "prefill_graph_sizes": ([4], "engine.graphs.prefill_token_sizes is not {native}"),
+    }
+    assert {native for _block, _name, native in rules.RESTATED_LIMITS} == {"max_running_requests", *others}
+    for native, (value, stated) in others.items():
+        pod = _collect(tmp_path / native, plan, cell, edit=recording(record | {native: value}))
+        stated = stated.format(native=f"engine.native.limits.{native}")
+        assert refusals(tmp_path / native) == {_evidence(cell, pod, "limits_restated", rank=0, differences=stated)}
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # The points of the plan
 # ---------------------------------------------------------------------------------------------------------------
