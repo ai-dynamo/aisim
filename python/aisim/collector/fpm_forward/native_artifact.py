@@ -3959,7 +3959,7 @@ def plan_is_moe(plan: object) -> bool | None:
 
 @dataclass(frozen=True)
 class SglangPointsSource:
-    """The source identity and frozen coordinates an SGLang plan requires."""
+    """The source identity and frozen coordinates that a plan of the self-benchmark registry requires."""
 
     source: str
     sha256: str | None = None
@@ -3967,25 +3967,25 @@ class SglangPointsSource:
 
 
 def plan_points_source(plan: object) -> SglangPointsSource | None:
-    """Where the points of an SGLang cell of ``plan`` come from, for ``expected_points`` of the validator.
+    """Where the points of a cell of ``plan`` come from, for ``expected_points`` of the validator.
 
     Includes the manifest and the digest of the file the runner stages (runner.py ``_stage_points_file``)
     for a plan with a frozen points file, and names ``generated`` for a plan without one. This
-    holds for every cell of an SGLang plan and for a smoke of it: a plan with a points file runs no smoke
-    (runner.py ``_cell_points``), and the list a plan generates for itself belongs to a vLLM architecture.
+    holds for every cell of a plan of the self-benchmark registry (selfbench_registry.py) and for a smoke of
+    it: a plan with a points file runs no smoke (runner.py ``_cell_points``), and the list a plan generates
+    for itself belongs to an architecture that Dynamo's vLLM worker alone collects.
 
-    None for a plan of a backend outside the self-benchmark registry (selfbench_registry.py), whose rank files
-    are not held against it, and for a plan that does not say: the options of a plan are optional for the
-    callers that hand over a stand-in.
+    None for a plan outside the registry, whose rank files are not held against it, and for a plan that does
+    not say: the options of a plan are optional for the callers that hand over a stand-in.
 
     A saved plan keeps the points and the frozen digest (runtime_memory.py ``saved_plan_identity``). For a
     stand-in without a digest, it is made here as the freezer makes it (config.py ``_freeze_benchmark_points``):
     of the canonical text of the points, which is the text the runner stages.
     """
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
     options = getattr(plan, "options", None)
-    if selfbench_backend(getattr(plan, "backend", None)) is None or not hasattr(options, "benchmark_points_json"):
+    if plan_backend(plan) is None or not hasattr(options, "benchmark_points_json"):
         return None
     points_json = options.benchmark_points_json
     if points_json is None:
@@ -4016,7 +4016,8 @@ def validate_native_collection(
     """Validate a complete native rank set and return synchronized measurements.
 
     ``expected_backend`` is the backend of the plan the cell belongs to. A cell carries none, so a caller without
-    a plan validates a vLLM collection.
+    a plan validates a vLLM collection. The cell says which producer of vLLM collected it
+    (``FPMCell.point_source``).
 
     The collection of a backend of the self-benchmark registry (selfbench_registry.py) is not validated here:
     its result files are those of the self-benchmark contract, and ``selfbench_host.validate_collection``
@@ -4038,9 +4039,9 @@ def validate_native_collection(
     evidence check decides what the request of a cell of such a plan must hold. A caller without a plan
     passes nothing, and the comparison is then not made.
     """
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import cell_backend
 
-    selfbench = selfbench_backend(expected_backend)
+    selfbench = cell_backend(expected_backend, cell)
     if selfbench is not None:
         from . import selfbench_host
 

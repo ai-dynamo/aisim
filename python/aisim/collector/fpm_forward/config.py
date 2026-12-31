@@ -31,6 +31,14 @@ VLLM_AUTO_FIT_MAX_MODEL_LEN = -1
 FPM_SLURM_CPUS_PER_TASK = 16
 FPM_SLURM_CPU_BIND = "cores"
 
+# Who produces the points of a cell. The name is part of every cell id and of the plan hash, so two producers of
+# one configuration never share a cell. Every plan this module makes holds the first one, a plan of SGLang and
+# of TRT-LLM included: there it names no producer, and nothing reads it (selfbench_registry.py
+# ``producer_backend``).
+POINT_SOURCE_DYNAMO = "dynamo_native_self_benchmark"
+POINT_SOURCE_AISIM_VLLM = "aisim_vllm_self_benchmark"
+POINT_SOURCES = (POINT_SOURCE_DYNAMO, POINT_SOURCE_AISIM_VLLM)
+
 
 def resolve_slurm_cpu_policy(
     cpus_per_task: int | None,
@@ -829,10 +837,19 @@ class FPMCollectionOptions:
             return self
         return replace(self, enforce_eager=True)
 
+    @property
+    def point_source(self) -> str:
+        """The point source of the cells of a plan with these options, one of ``POINT_SOURCES``."""
+        return POINT_SOURCE_DYNAMO
+
     def resolve_prefill_content(
         self, *, backend: str, is_moe: bool, generator_overrides: dict[str, Any]
     ) -> FPMCollectionOptions:
-        if backend != "vllm" or not is_moe:
+        from .selfbench_registry import producer_backend
+
+        # The default is a variable of Dynamo's vLLM worker. A cell that runs from a request has the content of
+        # its prompts in the request.
+        if backend != "vllm" or not is_moe or producer_backend(backend, self.point_source) is not None:
             return self
         k8s = generator_overrides.get("K8sConfig", {})
         extra_env = k8s.get("extra_env") or []
@@ -1158,9 +1175,10 @@ class FPMCollectionOptions:
         # On unless it is switched off, except for a backend of the self-benchmark registry whose plans measure
         # power only when asked (selfbench_api.py, ``Backend.power_by_default``). The backend decides which of
         # its plans may ask when the plan is made (``check_plan_inputs``, ``check_plan``).
-        from .selfbench_registry import selfbench_backend
+        from .selfbench_registry import producer_backend
 
-        selfbench = selfbench_backend(getattr(args, "backend", None))
+        # No argument names a producer, so the options hold the point source of every plan (``point_source``).
+        selfbench = producer_backend(getattr(args, "backend", None), POINT_SOURCE_DYNAMO)
         if selfbench is not None and not selfbench.power_by_default:
             measure_power = measure_power is True
         else:
@@ -1265,7 +1283,7 @@ class FPMCollectionOptions:
             "max_decode_batch_size": self.max_decode_batch_size,
             "warmup_repeats": 0,
             "measurement_repeats": FPM_MEASUREMENT_REPEATS,
-            "point_source": "dynamo_native_self_benchmark",
+            "point_source": self.point_source,
             "prefill_sampling": self.prefill_sampling.to_dict(),
         }
         # Preserve the existing frozen-plan representation when the new shared

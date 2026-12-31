@@ -1994,11 +1994,11 @@ def _configured_sampling_metadata(
     bundle=_UNRESOLVED_BUNDLE,
     request_values: dict[str, Any] | None = None,
 ) -> dict[str, int | str | None]:
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
     # A cell of a backend of the self-benchmark registry records what its request holds. Every other plan, and a
     # plan that names no backend, records the settings of Dynamo's vLLM worker below.
-    selfbench = selfbench_backend(getattr(plan, "backend", None))
+    selfbench = plan_backend(plan)
     if selfbench is not None:
         return _selfbench_sampling_metadata(selfbench, plan, cell, smoke=smoke, request_values=request_values)
     points = _cell_points(plan, cell, smoke=smoke)
@@ -2170,9 +2170,9 @@ def _render_cell(
     worker_environment: dict[str, str] | None = None,
     system_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
-    if selfbench_backend(getattr(plan, "backend", None)) is not None:
+    if plan_backend(plan) is not None:
         # This function renders the worker of Dynamo's vLLM. The folder of a cell of a backend of the
         # self-benchmark registry is written from the request of the cell (selfbench_host.py ``render_cell``),
         # which the cell loop calls for such a plan.
@@ -2321,9 +2321,9 @@ def _runtime_collection_summary(
     backend of the self-benchmark registry. A caller that names no backend and hands over no such plan
     validates a vLLM collection.
     """
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
-    registry = plan is not None and selfbench_backend(getattr(plan, "backend", None)) is not None
+    registry = plan is not None and plan_backend(plan) is not None
     if backend is _BACKEND_OF_THE_PLAN:
         backend = plan.backend if registry else "vllm"
     if registry:
@@ -3066,12 +3066,12 @@ def _run_collection_impl(
     runtime_exec = Path(__file__).resolve().parent / "runtime" / "fpm_exec.sh"
     runtime_preflight = Path(__file__).resolve().parent / "runtime" / "preflight.py"
     from . import selfbench_host
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
     # A cell of a backend of the self-benchmark registry runs under the same gate, which then starts the preflight
     # of the backend and no etcd. preflight.py checks a Dynamo vLLM image and is not staged for it. The files of the
     # backend are named by the launch of each cell (selfbench_host.py ``staged_files``).
-    selfbench = selfbench_backend(getattr(plan, "backend", None))
+    selfbench = plan_backend(plan)
     adapter = _ADAPTER_DIRS.get(getattr(getattr(plan, "capability", None), "architecture", None))
     target_cells = _target_cells(plan, smoke=smoke, cell_limit=cell_limit)
 
@@ -3228,7 +3228,7 @@ def _run_collection_impl(
                     raise
             metadata = {
                 "total_gpus": cell.topology.total_gpus,
-                "point_source": "dynamo_native_self_benchmark",
+                "point_source": cell.point_source,
                 "global_warmup_iterations": plan.options.warmup_iterations,
                 **_configured_sampling_metadata(
                     plan, cell, smoke=smoke, bundle=instrumentation, request_values=request_values
@@ -3365,7 +3365,7 @@ def _run_collection_impl(
             "started_at": started_at,
             "attempt_id": attempt_id,
             "total_gpus": cell.topology.total_gpus,
-            "point_source": "dynamo_native_self_benchmark",
+            "point_source": cell.point_source,
             "global_warmup_iterations": plan.options.warmup_iterations,
         }
         checkpoint["cells"][cell.cell_id] = base_record

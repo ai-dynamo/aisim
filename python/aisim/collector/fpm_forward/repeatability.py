@@ -30,6 +30,7 @@ from aisim.fpm_contract import FPM_MANIFEST_FILENAME
 from . import planner
 from .capabilities import ModelCapabilityProfile, ResolvedDTypeProfile
 from .config import (
+    POINT_SOURCE_DYNAMO,
     FPMCollectionOptions,
     archive_generator_overrides,
     bind_generator_environment,
@@ -136,9 +137,9 @@ def load_repeatability_source(
     path = Path(source_campaign_dir).expanduser().resolve() / "collection-plan.json"
     saved = json.loads(path.read_text()) if saved_plan is None else saved_plan
     validate_saved_plan(saved)
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import saved_plan_backend
 
-    selfbench = selfbench_backend(saved["backend"])
+    selfbench = saved_plan_backend(saved)
     if selfbench is not None:
         selfbench.check_campaign_reader(reader)
     elif saved["backend"] != "vllm":
@@ -289,10 +290,10 @@ def _validated_collection(plan: FPMCollectionPlan, cell, raw_root: Path, attempt
     and a collection that carries power under a plan that measures none is refused here. A repeat compares
     latency only, and its source and its launches are still cells of the plan.
     """
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
     held: dict[str, Any] = {}
-    if selfbench_backend(plan.backend) is not None:
+    if plan_backend(plan) is not None:
         held = {
             "expected_backend": plan.backend,
             "expected_moe": plan_is_moe(plan),
@@ -327,9 +328,9 @@ def _execution_evidence(
 ) -> dict[str, Any]:
     """How a validated cell was executed. A backend of the self-benchmark registry says where that evidence
     comes from (``Backend.execution_evidence``); for any other plan it is the observations of vLLM's workers."""
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
-    selfbench = selfbench_backend(plan.backend)
+    selfbench = plan_backend(plan)
     if selfbench is not None:
         return selfbench.execution_evidence(plan, cell, raw_root, collection, evidence_version=evidence_version)
     return inspect_execution_evidence(cell, raw_root, collection, plan=plan, evidence_version=evidence_version)
@@ -340,9 +341,9 @@ def _measurement_evidence(
 ) -> dict[str, Any]:
     """How the points of a validated cell were measured, from the backend of a plan of the self-benchmark
     registry (``Backend.measurement_evidence``) and from vLLM's rank artifacts for any other plan."""
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
-    selfbench = selfbench_backend(plan.backend)
+    selfbench = plan_backend(plan)
     if selfbench is not None:
         return selfbench.measurement_evidence(cell, raw_root, collection, evidence_version=evidence_version)
     return extract_measurement_evidence(raw_root, collection, evidence_version=evidence_version)
@@ -350,10 +351,13 @@ def _measurement_evidence(
 
 def _measurement_comparison(backend: str | None):
     """The comparison of the measurement evidence of two launches: that of the backend a frozen plan names
-    (``Backend.compare_measurements``), and vLLM's for a frozen plan that names none."""
-    from .selfbench_registry import selfbench_backend
+    (``Backend.compare_measurements``), and vLLM's for a frozen plan that names none.
 
-    selfbench = selfbench_backend(backend)
+    A frozen plan names a backend only for a campaign that runs through the registry
+    (``freeze_repeatability_plan``), so the name is enough here, whoever else produces points under it."""
+    from .selfbench_registry import BACKENDS
+
+    selfbench = BACKENDS.get(backend)
     return compare_measurements if selfbench is None else selfbench.compare_measurements
 
 
@@ -364,9 +368,9 @@ def _preview_cell(plan: FPMCollectionPlan, cell, preview_dir: Path, generator_ov
     ``render_cell``), with the entries of the operator read as the cell loop reads them. The request of the
     preview is that of no attempt.
     """
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
-    selfbench = selfbench_backend(plan.backend)
+    selfbench = plan_backend(plan)
     if selfbench is None:
         _render_cell(plan, cell, preview_dir, generator_overrides, resolve_environment=False)
         return
@@ -507,9 +511,9 @@ def freeze_repeatability_plan(
     checkpoint = json.loads(checkpoint_path.read_text())
     if checkpoint.get("schema") != CHECKPOINT_SCHEMA or checkpoint.get("plan_sha256") != source_plan.sha256:
         raise ValueError("repeatability source checkpoint does not match its campaign")
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
-    registry = selfbench_backend(source_plan.backend) is not None
+    registry = plan_backend(source_plan) is not None
     if registry and _smoke_campaign(root, checkpoint):
         # The request of a smoke caps the grid and the limits of the engine of every cell. A launch of a
         # repeat is no smoke, so its request and its engine would be others than those of the source.
@@ -596,7 +600,7 @@ def freeze_repeatability_plan(
     payload = {
         **({"observation_evidence_version": 2} if observation_evidence_version == 2 else {}),
         # The backend whose members read and compare the evidence of the samples. A frozen plan without the
-        # name is one of vLLM.
+        # name is one of Dynamo's vLLM worker.
         **({"backend": source_plan.backend} if registry else {}),
         "schema_name": "aisimulate_fpm_repeatability_plan",
         "schema_version": 2,
@@ -650,7 +654,7 @@ def _subset_plan(
         "options": options.to_dict(),
         "capability": plan.capability.to_dict(),
         "dtype_profile": plan.dtype_profile.to_dict(),
-        "point_generation": "dynamo_native_self_benchmark",
+        "point_generation": POINT_SOURCE_DYNAMO,
         "topology_memory_admission": [_hash_stable_admission(item) for item in plan.topology_memory_admission],
         "topologies": [item.to_dict() for item in plan.topologies],
         "policies": [item.to_dict() for item in plan.backend_policies],
@@ -1578,9 +1582,9 @@ def _hold_operator_entries(plan: FPMCollectionPlan, generator_overrides: dict[st
 
     Raises ``ValueError`` with the refusal of the backend.
     """
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
-    selfbench = selfbench_backend(plan.backend)
+    selfbench = plan_backend(plan)
     if selfbench is None:
         return
     import sys

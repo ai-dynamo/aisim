@@ -33,6 +33,8 @@ from .capabilities import (
 from .config import (
     FPM_MAX_PREFILL_ISL,
     PARALLEL_AXES,
+    POINT_SOURCE_DYNAMO,
+    POINT_SOURCES,
     VLLM_AUTO_FIT_MAX_MODEL_LEN,
     FPMCollectionOptions,
     semantic_generator_overrides,
@@ -547,6 +549,13 @@ class FPMCell:
     execution_identity: tuple[str, ...] = LEGACY_EXECUTION_IDENTITY
     input_text_sha256: str = ""
     glm_producer_digests: GlmProducerDigests | None = None
+    # Who produces the points of the cell, one of config.py ``POINT_SOURCES``. The lookups of a cell read it
+    # (selfbench_registry.py ``cell_backend``).
+    point_source: str = POINT_SOURCE_DYNAMO
+
+    def __post_init__(self) -> None:
+        if self.point_source not in POINT_SOURCES:
+            raise ValueError(f"FPM cell point_source must be one of {', '.join(POINT_SOURCES)}")
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -555,7 +564,7 @@ class FPMCell:
             "execution_identity": dict(zip(EXECUTION_COLUMNS, self.execution_identity, strict=True)),
             "input_text_sha256": self.input_text_sha256,
             "workload_kind": self.workload_kind,
-            "point_source": "dynamo_native_self_benchmark",
+            "point_source": self.point_source,
             "topology": self.topology.to_dict(),
             "parallel_strategy": self.parallel_strategy,
             "weight_quantization": self.weight_quantization,
@@ -656,7 +665,7 @@ class FPMCollectionPlan(CollectionEvidence):
         return json.loads(spec) if spec is not None else None
 
     def to_dict(self) -> dict[str, object]:
-        from .selfbench_registry import selfbench_backend
+        from .selfbench_registry import plan_backend
 
         prefill_sampling = self.options.prefill_sampling.to_dict()
         explicit_points = (
@@ -664,7 +673,7 @@ class FPMCollectionPlan(CollectionEvidence):
         )
         # A backend of the self-benchmark registry gives the words about its points (selfbench_api.py,
         # ``PointGeneration``). The words of Dynamo's vLLM scheduler stand for every other plan.
-        selfbench = selfbench_backend(self.backend)
+        selfbench = plan_backend(self)
         payload = {
             "schema_name": "aic_fpm_collection_plan",
             "schema_version": 11,
@@ -771,6 +780,7 @@ def _cell_id(
     policy: BackendPolicy,
     execution: tuple[str, ...] = LEGACY_EXECUTION_IDENTITY,
     input_text_sha256: str = "",
+    point_source: str = POINT_SOURCE_DYNAMO,
 ) -> str:
     payload = {
         "backend": backend,
@@ -783,7 +793,7 @@ def _cell_id(
         **backend_identity_columns(policy),
         **dict(zip(EXECUTION_COLUMNS, execution, strict=True)),
         "input_text_sha256": input_text_sha256,
-        "point_source": "dynamo_native_self_benchmark",
+        "point_source": point_source,
     }
     return f"fpm-{_canonical_hash(payload)[:16]}"
 
@@ -1177,7 +1187,7 @@ def build_collection_plan(
     system_spec: dict[str, Any] | None = None,
     smoke: bool = False,
 ) -> FPMCollectionPlan:
-    from .selfbench_registry import selfbench_backend, selfbench_backend_names
+    from .selfbench_registry import producer_backend, selfbench_backend_names
 
     if runtime_launch is not None and runtime_launch.get("schema_version") == "aisimulate-runtime-probe-launch/v1":
         if runtime_probe_context is not None:
@@ -1187,8 +1197,9 @@ def build_collection_plan(
         runtime_probe_context = runtime_launch
         runtime_launch = runtime_probe_context["launch"]
     # A backend of the self-benchmark registry is planned through its own two checks (selfbench_api.py,
-    # ``Backend``); a vLLM plan enters neither.
-    selfbench = selfbench_backend(backend)
+    # ``Backend``); a plan of Dynamo's vLLM worker enters neither. No cell exists yet, so the options say who
+    # produces the points.
+    selfbench = producer_backend(backend, options.point_source)
     if backend not in selfbench_backend_names():
         raise ValueError(
             f"FPM collection supports only these backends: {', '.join(selfbench_backend_names())}; got {backend!r}"
@@ -1529,7 +1540,9 @@ def build_collection_plan(
                 policy=policy,
                 execution=execution,
                 input_text_sha256=input_text_sha256,
+                point_source=options.point_source,
             ),
+            point_source=options.point_source,
             execution_identity=execution,
             input_text_sha256=input_text_sha256,
             workload_kind=phase,
@@ -1579,7 +1592,9 @@ def build_collection_plan(
         "options": options.to_dict(),
         "capability": capability.to_dict(),
         "dtype_profile": capability.dtype.to_dict(),
-        "point_generation": "dynamo_native_self_benchmark",
+        # One word in the hash of every plan, whoever produces its points, so one rule verifies every saved plan
+        # (runtime_memory.py ``saved_plan_sha256``). The producer is in the hash through the options and the cells.
+        "point_generation": POINT_SOURCE_DYNAMO,
         "topology_memory_admission": [_hash_stable_admission(decision) for decision in topology_memory_admission],
         "topologies": [topology.to_dict() for topology in topologies],
         "policies": [policy.to_dict() for policy in policies],

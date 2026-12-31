@@ -26,8 +26,8 @@ def _parser() -> argparse.ArgumentParser:
         prog="python -m collector.fpm_forward",
         description="Plan or run a Generator-resolved Dynamo-native FPM campaign.",
     )
-    # The backends of the self-benchmark registry stand between vLLM and the TRT-LLM pilot.
-    parser.add_argument("--backend", choices=("vllm", *BACKENDS, "trtllm"), default="vllm")
+    # The backends of the self-benchmark registry stand between vLLM and the TRT-LLM pilot, each name once.
+    parser.add_argument("--backend", choices=tuple(dict.fromkeys(("vllm", *BACKENDS, "trtllm"))), default="vllm")
     parser.add_argument("--model-path", default=None)
     parser.add_argument("--model-architecture", default=None)
     parser.add_argument("--model-cases", default=None, help="Optional model cases YAML path.")

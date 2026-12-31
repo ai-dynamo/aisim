@@ -60,7 +60,7 @@ from .selfbench_api import (
     Launch,
     OperatorEntry,
 )
-from .selfbench_registry import selfbench_backend
+from .selfbench_registry import plan_backend
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +125,8 @@ def _as_the_collectors_own(plan: FPMCollectionPlan) -> FPMCollectionPlan:
     The collector writes the argument list, the environment and the points of a cell for Dynamo's vLLM worker
     (runner.py ``_cell_generator_overrides`` and ``_cell_points``), and takes another branch for a plan of a
     registry backend. The host reads what the request of a cell holds from those settings, so it hands the
-    functions the plan under the backend they are written for. Nothing else of the plan is changed.
+    functions the plan under the backend they are written for. Nothing else of the plan is changed: a vLLM plan
+    of a registry backend keeps its point source, for which none of these functions asks.
     """
     return dataclasses.replace(plan, backend="vllm")
 
@@ -329,7 +330,7 @@ def request_values(
     from . import runner
     from .config import SELFBENCH_PLAN_FIELDS, graph_policy_word
 
-    backend = selfbench_backend(plan.backend)
+    backend = plan_backend(plan)
     if backend is None:
         raise ValueError(
             f"the request of a cell is built for a backend of the self-benchmark registry, not {plan.backend!r}"
@@ -943,7 +944,7 @@ def render_cell(
     from . import runner
     from .config import FPM_KV_WARMUP_DEFAULTS, archive_generator_overrides, resolve_archived_generator_overrides
 
-    backend = selfbench_backend(plan.backend)
+    backend = plan_backend(plan)
     if backend is None:
         raise ValueError(
             f"a cell is rendered from its request for a backend of the self-benchmark registry, not {plan.backend!r}"

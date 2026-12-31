@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
 
+from .config import POINT_SOURCE_DYNAMO
 from .model_capability import ResolvedModelConfig, kimi_k31_native_attention_backend
 from .native_artifact import COLLECTOR_PROVENANCE_FILENAME, validate_native_collection
 from .planner import (
@@ -138,6 +139,8 @@ def cell_from_dict(payload: dict[str, Any]) -> FPMCell:
             execution_identity=execution,
             glm_producer_digests=digests,
             input_text_sha256=input_text_sha256,
+            # Every saved cell names it, and the cell refuses a name it does not know.
+            point_source=payload["point_source"],
         )
     except (KeyError, TypeError) as error:
         raise ValueError(f"invalid saved FPM cell: {error}") from error
@@ -182,7 +185,7 @@ def saved_plan_sha256(payload: dict[str, Any]) -> str:
                 "cells",
             )
         }
-        canonical["point_generation"] = "dynamo_native_self_benchmark"
+        canonical["point_generation"] = POINT_SOURCE_DYNAMO
         canonical["policies"] = payload["backend_policies"]
         canonical["topologies"] = [
             {name: item[name] for name in ("tp", "pp", "dp", "moe_tp", "moe_ep", "cp")}

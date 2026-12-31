@@ -572,9 +572,9 @@ def aggregate_cell(
             "measurement_repeats": 1,
             "measurement_policy": _power_policy(plan.backend) if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY,
         }
-        from .selfbench_registry import selfbench_backend
+        from .selfbench_registry import plan_backend
 
-        selfbench = selfbench_backend(plan.backend)
+        selfbench = plan_backend(plan)
         if selfbench is not None:
             # A backend of the self-benchmark registry says how its rows publish a point. The latency of a row
             # is the largest wall time of its ranks, so a backend that publishes another time is refused, and
