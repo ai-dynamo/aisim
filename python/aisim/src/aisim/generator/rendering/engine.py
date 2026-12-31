@@ -343,6 +343,8 @@ def render_backend_templates(
     _context_sink: Optional[Callable[[dict[str, Any]], None]] = None,
     _engine_context_sink: Optional[Callable[[dict[str, dict[str, Any]]], None]] = None,
     resolved_facts: Any = None,
+    *,
+    fpm_launch: Any = None,
 ) -> dict[str, str]:
     """
     Render templates for a specific backend with version-specific template selection.
@@ -363,10 +365,19 @@ def render_backend_templates(
             same model defaults; ``run_pipeline`` passes its already-resolved facts
             to avoid double resolution. A generic model (``model is None``) is a
             strict no-op, leaving the no-fact baseline byte-identical.
+        fpm_launch: Launch description of a self-benchmark backend
+            (``aisim.fpm_contract.FpmLaunchSpec``). Accepted for
+            ``deployment_target='fpm'`` only, where it is handed to the FPM
+            target unread; no rule, mapping or template sees it.
 
     Returns:
         Dictionary mapping template names to rendered content
     """
+    if fpm_launch is not None and deployment_target != "fpm":
+        raise ValueError(
+            f"A launch description is accepted for deployment_target 'fpm' only, not for {deployment_target!r}"
+        )
+
     if templates_dir is None:
         templates_dir = str(_TEMPLATE_ROOT / backend)
 
@@ -904,6 +915,9 @@ def render_backend_templates(
         # complete engine launch script. The builder consumes the same fully
         # resolved vLLM context as the normal typed K8s builder, so rule/mapping/
         # versioned-template output remains the source of the base argv.
+        # With a launch description the builder takes the backend's resolved
+        # context for the infrastructure only; the declared command replaces
+        # the argv that rules, mappings and templates produced.
         from aisim.generator.builders.fpm_builder import build_fpm_artifacts
 
         fpm_context = _assemble_k8s_context(context, has_engine_templates)
@@ -914,6 +928,7 @@ def render_backend_templates(
             backend,
             resolved_facts=resolved_facts,
             param_values=param_values,
+            launch=fpm_launch,
         )
     elif deployment_target == "dynamo-python":
         # Dynamo deployment using Dynamo's Python config modifiers

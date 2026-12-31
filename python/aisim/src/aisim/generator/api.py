@@ -18,6 +18,8 @@ from typing import Any, Optional
 import yaml
 from prettytable import PrettyTable
 
+from aisim.fpm_contract import FpmLaunchSpec
+
 from .artifacts import ArtifactWriter
 from .rendering import _cast_literal, render_backend_parameters, render_backend_templates
 from .utils import (
@@ -264,6 +266,8 @@ def generate_backend_artifacts(
     backend_version: Optional[str] = None,
     deployment_target: Optional[str] = None,
     use_dynamo_generator: bool = False,
+    *,
+    fpm_launch: Optional[FpmLaunchSpec] = None,
 ) -> dict[str, str]:
     """
     Generate complete backend artifacts including run scripts, configs, and k8s YAML.
@@ -282,6 +286,8 @@ def generate_backend_artifacts(
         use_dynamo_generator: If True, use Dynamo's Python config modifiers
             (equivalent to deployment_target='dynamo-python'). Cannot be combined
             with an explicit deployment_target.
+        fpm_launch: Launch description of a self-benchmark backend
+            (``aisim.fpm_contract.FpmLaunchSpec``), for deployment_target='fpm' only.
 
     Returns:
         Dictionary mapping artifact names to their content
@@ -303,6 +309,7 @@ def generate_backend_artifacts(
         templates_dir,
         backend_version,
         deployment_target=deployment_target,
+        fpm_launch=fpm_launch,
     )
 
     if output_dir:
@@ -844,6 +851,7 @@ def generate_from_request(
         output_dir=out,
         backend_version=backend_version,
         deployment_target=req.emit.deployment_target,
+        fpm_launch=req.emit.fpm_launch,
     )
 
 

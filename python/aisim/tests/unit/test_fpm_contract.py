@@ -10,11 +10,15 @@ that those replicas are contract-tested against.
 
 from __future__ import annotations
 
+import enum
+
 import pytest
 
 from aisim.fpm_contract import (
     FPM_RESOLVED_CONFIG_GLOB,
     FPM_RESOLVED_CONFIG_TEMPLATE,
+    FpmLaunchSpec,
+    FpmLayout,
     fpm_benchmark_result_name,
     fpm_expected_result_paths,
     fpm_resolved_config_name,
@@ -312,3 +316,121 @@ def test_fpm_workload_node_count_rejects_non_strict_lws_size(size):
 def test_fpm_workload_node_count_rejects_unknown_kind():
     with pytest.raises(ValueError, match="unsupported generated FPM workload kind: Deployment"):
         fpm_workload_node_count({"kind": "Deployment"})
+
+
+# --- The launch description -------------------------------------------------------------------------------------
+
+
+class _Word(str, enum.Enum):
+    SGLANG = "sglang"
+    PREFILL = "prefill"
+    NONE = "none"
+    PATH = "/results/benchmark.json"
+
+
+class _Number(int, enum.Enum):
+    TWO = 2
+
+
+def _layout(**sizes):
+    return FpmLayout(**{"tp": 1, "pp": 1, "dp": 1, "cp": 1, "moe_tp": 1, "moe_ep": 1, "nodes": 1, **sizes})
+
+
+def _launch_fields(**fields):
+    return {
+        "backend": "sglang",
+        "phase": "prefill",
+        "output_path": "/results/benchmark.json",
+        "wait_timeout_seconds": 16980,
+        "layout": _layout(tp=4),
+        "engine_command": ["python3", "/tmp/fpm-bench/launcher.py", "--tp-size", "4"],
+        "exits_when_done": True,
+        "discovery": "none",
+        "result_schema_versions": [2],
+        **fields,
+    }
+
+
+def test_launch_description_is_an_immutable_value():
+    launch = FpmLaunchSpec(**_launch_fields(result_schema_versions={3, 2}))
+
+    # A list or a set is taken as a tuple and the versions in ascending order, so the description cannot change
+    # after the check and two descriptions of the same launch are equal.
+    assert launch.engine_command == ("python3", "/tmp/fpm-bench/launcher.py", "--tp-size", "4")
+    assert launch.result_schema_versions == (2, 3)
+    assert launch == FpmLaunchSpec(
+        **_launch_fields(engine_command=launch.engine_command, result_schema_versions=frozenset({2, 3}))
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "match"),
+    [
+        # vLLM keeps the argv path; the Generator target names the reason. The whole text holds the allow-list.
+        pytest.param({"backend": "vllm"}, "launch backend must be one of: sglang; got 'vllm'", id="backend-vllm"),
+        pytest.param({"phase": "warmup"}, "launch phase must be one of: agg, prefill, decode", id="phase"),
+        # An enum member that is also a str passes a membership test and is written by its member name.
+        pytest.param({"backend": _Word.SGLANG}, "launch backend must be one of", id="backend-str-subclass"),
+        pytest.param({"phase": _Word.PREFILL}, "launch phase must be one of", id="phase-str-subclass"),
+        pytest.param({"discovery": _Word.NONE}, "launch discovery must be one of", id="discovery-str-subclass"),
+        pytest.param({"output_path": _Word.PATH}, "launch output_path must be a string", id="output-str-subclass"),
+        pytest.param({"output_path": 5}, "launch output_path must be a string", id="output-path-type"),
+        pytest.param({"output_path": "/results/out.json"}, "benchmark output basename", id="output-path-name"),
+        # The shared check accepts these three; with a trailing slash the shell and the Python naming of the
+        # rank files disagree.
+        pytest.param({"output_path": "/results/benchmark.json/"}, "normalized path on one line", id="output-slash"),
+        pytest.param({"output_path": "/results/benchmark\n.json"}, "normalized path on one line", id="output-nl"),
+        pytest.param({"output_path": "/results/a\0b/benchmark.json"}, "normalized path on one line", id="output-nul"),
+        # The rules of a positive integer are tested once, on the layout sizes.
+        pytest.param({"wait_timeout_seconds": 0}, "wait_timeout_seconds must be a positive integer", id="wait-zero"),
+        pytest.param({"layout": {"tp": 4}}, "launch layout must be an FpmLayout", id="layout-mapping"),
+        pytest.param({"engine_command": []}, "non-empty list or tuple of strings", id="command-empty"),
+        # A string is a sequence of its characters: taken as a command it would be one token per character.
+        pytest.param({"engine_command": "python3 launcher.py"}, "non-empty list or tuple of strings", id="command-str"),
+        pytest.param({"engine_command": ["python3", 4]}, "tokens must be strings without line breaks", id="token-int"),
+        pytest.param(
+            {"engine_command": ["python3", "a\rb"]}, "tokens must be strings without line breaks", id="token-cr"
+        ),
+        pytest.param(
+            {"engine_command": ["python3", "a\0b"]}, "tokens must be strings without line breaks", id="token-nul"
+        ),
+        pytest.param(
+            {"engine_command": ["python3", _Word.SGLANG]},
+            "tokens must be strings without line breaks",
+            id="token-str-subclass",
+        ),
+        pytest.param({"engine_command": ["", "--flag"]}, "must start with the program to run", id="program-empty"),
+        pytest.param({"exits_when_done": 1}, "launch exits_when_done must be a bool", id="exits-int"),
+        pytest.param({"discovery": "nats"}, "launch discovery must be one of: etcd, none", id="discovery"),
+        pytest.param({"result_schema_versions": []}, "non-empty collection of integers", id="versions-empty"),
+        pytest.param({"result_schema_versions": "2"}, "non-empty collection of integers", id="versions-str"),
+        pytest.param({"result_schema_versions": [2, "3"]}, "entries must be a positive integer", id="version-str"),
+        pytest.param({"result_schema_versions": [2, 2]}, "must not repeat a version", id="version-repeated"),
+    ],
+)
+def test_launch_description_rejects(fields, match):
+    with pytest.raises(ValueError, match=match):
+        FpmLaunchSpec(**_launch_fields(**fields))
+
+
+def test_launch_layout_counts_the_gpus_of_the_cell():
+    # tp, pp, dp and cp multiply to the GPUs; the MoE widths split those GPUs and add none.
+    assert _layout(tp=4, moe_ep=4).total_gpus == 4
+    assert _layout(dp=2, moe_ep=2).total_gpus == 2
+    assert _layout(tp=2, pp=2, dp=2, cp=2, nodes=2).total_gpus == 16
+    # Several nodes are a layout the description can state when the cell has a discovery service: followers
+    # take the leader's discovery service as its liveness, so no service means one node.
+    assert FpmLaunchSpec(**_launch_fields(layout=_layout(tp=16, nodes=2), discovery="etcd")).layout.nodes == 2
+    with pytest.raises(ValueError, match="discovery 'none' is for one node only"):
+        FpmLaunchSpec(**_launch_fields(layout=_layout(tp=16, nodes=2)))
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [(name, 0) for name in ("tp", "pp", "dp", "cp", "moe_tp", "moe_ep", "nodes")]
+    # An enum member that is also an int is written by its member name.
+    + [("tp", value) for value in (-1, True, 2.0, "2", None, _Number.TWO)],
+)
+def test_launch_layout_rejects_sizes_that_are_not_positive_integers(name, value):
+    with pytest.raises(ValueError, match=rf"layout\.{name} must be a positive integer"):
+        _layout(**{name: value})
