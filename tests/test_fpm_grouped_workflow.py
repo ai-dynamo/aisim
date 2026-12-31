@@ -17,6 +17,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+import test_fpm_profile_workflow as workflow
 import yaml
 from pydantic import ValidationError
 
@@ -29,13 +30,17 @@ from aisim.support.schema import SupportRequest
 from aisim.sweeper.config import Workload
 from aisim.sweeper.kv_load import resolve_kv_load
 from aisim.sweeper.model_hw import parallel_configs_for
-from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning
 from aisim_core.sdk.utils import _get_model_config_path
 
 pytestmark = pytest.mark.unit
 
-# AISim still writes the old estimator fields into the configs it saves, so reading one back warns.
-reads_saved_config = pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning")
+
+def _write_config(path: Path, raw: dict) -> None:
+    """Write a config file as it is written today: the estimator under ``engine.ais_perf_model``.
+
+    The tests build a config as the validated models store it, with every estimator field in its old place.
+    """
+    path.write_text(yaml.safe_dump({**raw, "engine": workflow._as_written(raw["engine"])}))
 
 
 @pytest.fixture
@@ -1151,7 +1156,7 @@ def test_mixed_profile_predict_preserves_selected_linear_prefix_cache(grouped_ca
     raw["engine"]["workers"]["aggregated"]["kv_cache"]["prefix_caching"] = True
     CorePredictionConfig.model_validate(raw)
     path = tmp_path / "linear.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "linear-prediction"
     assert (
         cli.main(
@@ -1193,11 +1198,10 @@ def test_mixed_profile_recommendation_preserves_pinned_linear_prefix_cache(group
     assert {candidate.shape.tp for candidate in branches[0].parallel_configs} == {2}
     monkeypatch.setattr("aisim.recommend.run_recommendation", _run_recommendation)
     path = tmp_path / "linear-recommend.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "linear-recommendation"
     assert cli.main(["recommend", "-c", str(path), "--output-dir", str(output)]) == 0
-    with pytest.warns(AisPerfModelDeprecationWarning):
-        exported = CorePredictionConfig.from_yaml(output / "recommendations/0001.yaml")
+    exported = CorePredictionConfig.from_yaml(output / "recommendations/0001.yaml")
     assert exported.engine.workers.aggregated.parallelism.tensor == 2
     assert exported.engine.workers.aggregated.kv_cache.prefix_caching is True
 
@@ -1376,7 +1380,7 @@ def test_public_recommendation_rejects_reachable_grouped_before_estimating(group
     monkeypatch.setattr("aisim.recommend.run_recommendation", _run_recommendation)
     monkeypatch.setattr(RustForwardPassPerfModel, "best_available", no_estimator)
     path = tmp_path / "unsupported-recommend.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     with pytest.raises(SystemExit) as error:
         cli.main(
             [
@@ -1409,7 +1413,7 @@ def test_public_predict_uses_group_bytes_with_tp_and_dep(grouped_case, tmp_path,
     assert lowered["kv_cache_groups"] == diagnostics["cache_groups"]
     assert diagnostics["total_kv_size_tokens"] is None
     path = tmp_path / "predict.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "prediction"
     assert (
         cli.main(
@@ -1457,7 +1461,7 @@ def test_public_predict_runs_with_a_state_group(grouped_case, tmp_path, dep):
     # startup count with two batches of 128 tokens in flight.
     assert diagnostics["request_peak_cache_bytes"] == 3488
     path = tmp_path / "predict.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "prediction"
     arguments = [
         "predict",
@@ -1556,7 +1560,7 @@ def test_public_predict_does_not_clamp_logical_context_to_window(grouped_case, t
     raw["traffic"]["load"]["concurrency"] = 1
     raw["traffic"]["stop"]["requests"] = 1
     path = tmp_path / "uncovered.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "uncovered"
     assert cli.main(["predict", "-c", str(path), "--output-dir", str(output)]) != 0
     coverage = json.loads((output / "fpm-coverage.json").read_text())
@@ -1564,7 +1568,6 @@ def test_public_predict_does_not_clamp_logical_context_to_window(grouped_case, t
     assert any(gap["coordinates"]["total_kv_read_tokens"] == 1152 for gap in gaps)
 
 
-@reads_saved_config
 @pytest.mark.parametrize("relative_load", [False, True])
 @pytest.mark.parametrize("observed_memory", [False, True])
 def test_grouped_recommendation_exports_a_runnable_prediction(
@@ -1599,7 +1602,7 @@ def test_grouped_recommendation_exports_a_runnable_prediction(
         raw["traffic"]["load"] = {"type": "kv_capacity_fraction", "fraction": 1.0}
     CoreRecommendationConfig.model_validate(raw)
     path = tmp_path / "recommend.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "recommendation"
     assert cli.main(["recommend", "-c", str(path), "--output-dir", str(output)]) == 0
     exported_path = output / "recommendations/0001.yaml"
@@ -2648,7 +2651,7 @@ def test_grouped_pd_prediction_replays_one_p_one_d(grouped_case, tmp_path, versi
     assert [group["name"] for group in groups] == ["full", "window", "conv", "state"]
     assert materialize_aic_num_gpu_blocks(decode)["kv_cache_groups"] == groups
     path = tmp_path / "predict.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "prediction"
     assert cli.main(["predict", "-c", str(path), "--output-dir", str(output)]) == 0
     assert json.loads((output / "prediction.json").read_text())["completed_requests"] == 2
@@ -2672,7 +2675,7 @@ def test_grouped_pd_prediction_with_prefix_caching_on_both_ranks(grouped_case, t
     for args in (deployment.prefill_engine_args, deployment.decode_engine_args):
         assert (args["enable_prefix_caching"], args["prefix_match_unit"], args["vllm_version"]) == (True, 64, version)
     path = tmp_path / "predict.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "prediction"
     assert cli.main(["predict", "-c", str(path), "--output-dir", str(output), "--capture-per-request"]) == 0
     report = json.loads((output / "prediction.json").read_text())
@@ -2847,7 +2850,7 @@ def test_grouped_pd_prediction_with_prefix_caching_on_the_prefill_rank_only(grou
     assert (decode["enable_prefix_caching"], "prefix_match_unit" in decode) == (False, False)
     assert prefill["vllm_version"] == decode["vllm_version"] == version
     path = tmp_path / "predict.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "prediction"
     assert cli.main(["predict", "-c", str(path), "--output-dir", str(output), "--capture-per-request"]) == 0
     report = json.loads((output / "prediction.json").read_text())
@@ -3044,7 +3047,6 @@ def _plan_and_validate_weka(profile, tmp_path, monkeypatch, *, dep=False, versio
     return plan, output
 
 
-@reads_saved_config
 @pytest.mark.parametrize("dep", [False, True])
 def test_onboard_validation_replays_windowed_weka_with_full_context(grouped_case, tmp_path, monkeypatch, dep):
     profile, _root = grouped_case
@@ -3832,7 +3834,7 @@ def test_grouped_pd_runtime_provenance_reaches_predict_and_search(
     raw["engine"]["context_length"] = 1024
     raw["traffic"]["source"]["input_tokens"] = 128
     path = tmp_path / "predict.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "prediction"
     args = ["predict", "-c", str(path), "--output-dir", str(output)]
 
@@ -5588,7 +5590,6 @@ def test_grouped_sweeper_pd_candidate_ranks_take_the_vllm_version(grouped_case, 
             build_backend_deployment(archived, backend_version="0.31.0")
 
 
-@reads_saved_config
 @pytest.mark.parametrize("version", ["0.31.0", "0.33.0"])
 @pytest.mark.parametrize("prefill_cache,decode_cache", [(False, False), (True, True), (True, False)])
 def test_grouped_pd_recommendation_replays_every_candidate(
@@ -5615,7 +5616,7 @@ def test_grouped_pd_recommendation_replays_every_candidate(
     raw["optimization"] = {"constraints": {"max_candidate_gpus": 4}}
     raw["optimizer"] = {"algorithm": "random", "max_trials": 2, "parallelism": 1}
     path = tmp_path / "recommend.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "recommendation"
     assert cli.main(["recommend", "-c", str(path), "--output-dir", str(output)]) == 0
     result = SweepResult.from_json((output / "recommendation.json").read_text())
@@ -5650,7 +5651,6 @@ def test_grouped_pd_recommendation_replays_every_candidate(
         ]
 
 
-@reads_saved_config
 @pytest.mark.parametrize(
     "cheap_first, pinned_tp, expected", [(False, None, 2), (True, None, 2), (False, 1, 2), (False, 2, 4)]
 )
@@ -5691,7 +5691,7 @@ def test_grouped_min_gpus_recommendation_tries_the_smallest_measured_domain_firs
     raw["traffic"]["load"] = {"type": "concurrency", "concurrency": 1}
     raw["optimizer"] = {"algorithm": "random", "max_trials": 1, "parallelism": 1, "seed": 5}
     path = tmp_path / "min-gpus.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     assert cli.main(["recommend", "-c", str(path), "--output-dir", str(tmp_path / "out")]) == 0
     (candidate,) = json.loads((tmp_path / "out/recommendation.json").read_text())["candidates"]
     assert (candidate["status"], candidate["used_gpus"]) == ("feasible", expected)
@@ -5826,7 +5826,7 @@ def test_grouped_prefix_caching_replays_with_reuse(grouped_case, tmp_path, versi
         args["vllm_version"],
     ) == (True, 64, version)
     path = tmp_path / "predict.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "prediction"
     assert (
         cli.main(
@@ -5934,7 +5934,6 @@ def test_glm_grid_refuses_off_grid_units_and_budgets(grouped_case, hash_block, b
         SearchSpace.model_validate(search)
 
 
-@reads_saved_config
 def test_grouped_plan_keeps_prefix_caching_on_with_evidence_and_validation_cold(grouped_case, tmp_path, monkeypatch):
     profile, _root = grouped_case
     profile = _with_prefix_evidence(profile)
@@ -6114,7 +6113,6 @@ def test_grouped_sweeper_candidate_rank_takes_the_probe_hash_block(grouped_case,
         assert not {"prefix_match_unit", "vllm_version", "max_model_len"} & args.keys()
 
 
-@reads_saved_config
 def test_grouped_prefix_caching_recommendation_replays_every_candidate(grouped_case, tmp_path, monkeypatch):
     from aisim.recommend import _run_recommendation
     from aisim.sweeper import SweepResult
@@ -6129,7 +6127,7 @@ def test_grouped_prefix_caching_recommendation_replays_every_candidate(grouped_c
     raw["optimization"] = {"constraints": {"max_candidate_gpus": 2}}
     raw["optimizer"] = {"algorithm": "random", "max_trials": 2, "parallelism": 1}
     path = tmp_path / "recommend.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "recommendation"
     assert cli.main(["recommend", "-c", str(path), "--output-dir", str(output)]) == 0
     result = SweepResult.from_json((output / "recommendation.json").read_text())
@@ -6371,12 +6369,13 @@ def _onboarding_plan(
     *,
     worker_type=None,
     max_num_tokens=128,
+    old_estimator_fields=False,
     earlier_commands=False,
 ):
-    """Run `aisim onboard plan` for one grouped profile and return its stderr and its files, with tmp_path removed.
+    """Run `aisim onboard plan` and return stderr and files with tmp_path removed.
 
-    With ``earlier_commands`` the plan carries the commands of a planner before `--fpm-system-spec`, for a test that
-    edits it into the plan that an earlier planner saved. The plan check itself then runs unpatched.
+    The flags restore historical estimator YAML and commands without hardware
+    binding. Plan verification itself runs unpatched.
     """
     request = SupportRequest.model_validate(
         {
@@ -6407,6 +6406,8 @@ def _onboarding_plan(
     plan = tmp_path / "collection"
     capsys.readouterr()
     with pytest.MonkeyPatch.context() as patch:
+        if old_estimator_fields:
+            _estimator_like_an_earlier_planner(patch)
         if earlier_commands:
             _commands_like_an_earlier_planner(patch)
         assert cli.main(["onboard", "plan", "--config", str(path), "--output-dir", str(plan)]) == 0
@@ -6439,7 +6440,6 @@ def _not_modeled(version):
     )
 
 
-@reads_saved_config
 def test_grouped_plan_of_a_version_without_rules_records_and_prints_that_prefix_caching_is_not_modeled(
     grouped_case, tmp_path, capsys
 ):
@@ -6457,7 +6457,6 @@ def test_grouped_plan_of_a_version_without_rules_records_and_prints_that_prefix_
     assert all(b"not modeled" not in content for name, content in files.items() if name != "support-plan.json")
 
 
-@reads_saved_config
 @pytest.mark.parametrize(
     "version,probe_prefix_caching",
     [("0.33.0", False), ("0.33.0", True), ("0.31.0", True), ("0.32.0", True)],
@@ -6476,7 +6475,6 @@ def test_grouped_plan_prints_no_prefix_caching_note_without_probe_prefix_caching
     assert worker["kv_cache"]["prefix_caching"] is probe_prefix_caching
 
 
-@reads_saved_config
 @pytest.mark.parametrize("label", ["0.31.0", "0.32.0", "custom-vllm"])
 def test_grouped_plan_decides_prefix_caching_by_the_observed_vllm_version(grouped_case, tmp_path, capsys, label):
     # `onboard probe-runtime` keeps an explicit dataset label and records the vLLM version that it observed as
@@ -6499,7 +6497,6 @@ def _label_differs(version, label):
     )
 
 
-@reads_saved_config
 def test_grouped_plan_of_evidence_without_rules_under_another_label_names_the_version_of_the_evidence(
     grouped_case, tmp_path, capsys
 ):
@@ -6510,7 +6507,6 @@ def test_grouped_plan_of_evidence_without_rules_under_another_label_names_the_ve
     assert stderr.strip() == _plan_reason(files) == _not_modeled("0.30.0")
 
 
-@reads_saved_config
 @pytest.mark.parametrize("label", ["custom-vllm", "0.33.0", "0.30.0"])
 def test_grouped_plan_with_modeled_evidence_under_another_label_is_cold(
     grouped_case, tmp_path, capsys, monkeypatch, label
@@ -6548,7 +6544,6 @@ def test_grouped_plan_with_modeled_evidence_under_another_label_is_cold(
     assert worker["kv_cache"]["prefix_caching"] is False
 
 
-@reads_saved_config
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
 def test_grouped_plan_with_the_evidence_version_of_its_label_keeps_prefix_caching_on(
     grouped_case, tmp_path, capsys, version
@@ -6568,6 +6563,20 @@ def _refuse_prefix_caching(*_args, **_kwargs):
     raise ValueError("an earlier planner")
 
 
+def _estimator_like_an_earlier_planner(monkeypatch):
+    """Make the planner state the estimator where every planner before ``engine.ais_perf_model`` did.
+
+    Those planners wrote the systems paths and the profile on the engine and the other settings on the worker's
+    timing. A plan with an earlier cache bound, or with pilots that an earlier planner kept cold, has those files.
+    """
+    from aisim.support import plan as plan_module
+
+    configs = plan_module._configs
+    monkeypatch.setattr(
+        plan_module, "_configs", lambda *args, **kwargs: configs(*args, **{**kwargs, "old_estimator_fields": True})
+    )
+
+
 def _plan_cold_like_an_earlier_planner(monkeypatch):
     """Make `create_plan` of this module write the plan that AISim wrote before replay modeled grouped prefix caching.
 
@@ -6584,6 +6593,7 @@ def _plan_cold_like_an_earlier_planner(monkeypatch):
     def cold(*args, **kwargs):
         with monkeypatch.context() as patch:
             patch.setattr(plan_module, "grouped_prefix_caching_requirements", _refuse_prefix_caching)
+            _estimator_like_an_earlier_planner(patch)
             # Full and window groups at context 1024 and chunk 128 used 16 + 11 pages.
             _peak_like_an_earlier_planner(patch, peak=27 * 64)
             result = original(*args, **kwargs)
@@ -6601,7 +6611,6 @@ def _prefix_caching_of(plan):
     ]
 
 
-@reads_saved_config
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
 def test_grouped_plan_saved_cold_by_an_earlier_planner_still_verifies(
     grouped_case, tmp_path, monkeypatch, capsys, version
@@ -6673,7 +6682,6 @@ def test_grouped_plan_saved_cold_by_an_earlier_planner_still_verifies(
     check_plan(request, plan)
 
 
-@reads_saved_config
 @pytest.mark.parametrize(
     "version,change,refused",
     [
@@ -6722,7 +6730,6 @@ def test_grouped_plan_saved_cold_refuses_any_other_change(
         plan_module.check_plan(request, plan)
 
 
-@reads_saved_config
 def test_a_grouped_vllm_0330_plan_saved_cold_still_verifies(grouped_case, tmp_path, capsys, monkeypatch):
     # Before replay had grouped rules for vLLM 0.33.0, the planner wrote this profile's plan cold, the same bytes as
     # the earlier planner writes.
@@ -6732,7 +6739,7 @@ def test_a_grouped_vllm_0330_plan_saved_cold_still_verifies(grouped_case, tmp_pa
     profile = _with_prefix_evidence(_with_state_group(profile), version="0.33.0")
     monkeypatch.setattr(plan_module, "grouped_prefix_caching_requirements", _refuse_prefix_caching)
     _peak_like_an_earlier_planner(monkeypatch)
-    _onboarding_plan(profile, tmp_path, capsys, "0.33.0")
+    _onboarding_plan(profile, tmp_path, capsys, "0.33.0", old_estimator_fields=True)
     monkeypatch.undo()
     plan = tmp_path / "collection"
     _drop_cold_reason(plan)
@@ -6811,7 +6818,6 @@ def _set_saved_peak(plan, value):
     path.write_text(json.dumps(saved, indent=2, sort_keys=True) + "\n")
 
 
-@reads_saved_config
 @pytest.mark.parametrize(
     "case,version",
     [
@@ -6853,7 +6859,7 @@ def test_grouped_plan_saved_with_the_earlier_peak_bound_still_verifies(
         # Recreate the command names and branding independently of the validator's historical renderings.
         commands = plan_module._commands
         monkeypatch.setattr(plan_module, "_commands", lambda *args, **kwargs: commands(*args, legacy_cli=True))
-    _onboarding_plan(profile, tmp_path, capsys, version)
+    _onboarding_plan(profile, tmp_path, capsys, version, old_estimator_fields=True)
     monkeypatch.undo()
     plan = tmp_path / "collection"
     manifest = plan / "support-plan.json"
@@ -6896,7 +6902,6 @@ def test_grouped_plan_saved_with_the_earlier_peak_bound_still_verifies(
         plan_module.check_plan(request, plan)
 
 
-@reads_saved_config
 def test_convolution_plan_rejects_earlier_peak_with_a_warm_pilot(grouped_case, tmp_path, capsys, monkeypatch):
     from aisim.support import plan as plan_module
 
@@ -6905,8 +6910,7 @@ def test_convolution_plan_rejects_earlier_peak_with_a_warm_pilot(grouped_case, t
     for deployment in profile["deployments"]:
         groups = deployment["resources"]["cache_groups"]
         groups[:] = [groups[0], dict(_CONVOLUTION_GROUP)]
-    # Both plans carry the commands of the earlier planner, so that only the pilot and its peak decide the check.
-    _onboarding_plan(profile, tmp_path, capsys, "0.31.0", earlier_commands=True)
+    _onboarding_plan(profile, tmp_path, capsys, "0.31.0", old_estimator_fields=True, earlier_commands=True)
     plan = tmp_path / "collection"
     request = SupportRequest.from_yaml(plan / "request.yaml")
     assert _prefix_caching_of(plan) == [True, True]
@@ -6919,14 +6923,13 @@ def test_convolution_plan_rejects_earlier_peak_with_a_warm_pilot(grouped_case, t
         patch.setattr(plan_module, "grouped_prefix_caching_requirements", _refuse_prefix_caching)
         parent = tmp_path / "historical"
         parent.mkdir()
-        _onboarding_plan(profile, parent, capsys, "0.31.0", earlier_commands=True)
+        _onboarding_plan(profile, parent, capsys, "0.31.0", old_estimator_fields=True, earlier_commands=True)
     old = parent / "collection"
     assert _prefix_caching_of(old) == [False, False]
     _set_saved_peak(old, 1280)
     plan_module.check_plan(SupportRequest.from_yaml(old / "request.yaml"), old)
 
 
-@reads_saved_config
 @pytest.mark.parametrize(
     "variant,earlier,startup",
     [
@@ -6961,14 +6964,21 @@ def test_the_earlier_peak_of_a_saved_plan_counts_each_group_by_its_own_rule(
             if variant == "state_blocks_2" and group["kind"] == "state":
                 group["blocks_per_request"] = 2
     context_length = 600 if variant == "context_600" else 1024
-    _onboarding_plan(profile, tmp_path, capsys, "0.33.0", context_length=context_length, earlier_commands=True)
+    _onboarding_plan(
+        profile,
+        tmp_path,
+        capsys,
+        "0.33.0",
+        context_length=context_length,
+        old_estimator_fields=True,
+        earlier_commands=True,
+    )
     plan = tmp_path / "collection"
     assert json.loads((plan / "support-plan.json").read_text())["resources"]["request_peak_cache_bytes"] == startup
     _set_saved_peak(plan, earlier)
     plan_module.check_plan(SupportRequest.from_yaml(plan / "request.yaml"), plan)
 
 
-@reads_saved_config
 def test_a_declared_window_plan_saved_with_the_earlier_peak_still_verifies(grouped_case, tmp_path, capsys):
     from aisim.support import plan as plan_module
 
@@ -6980,7 +6990,7 @@ def test_a_declared_window_plan_saved_with_the_earlier_peak_still_verifies(group
     # one chunk: window min(64, cdiv(511 + 128 + 15, 16)) = 41 pages = 656, convolution min(256, cdiv(3 + 128 + 3, 4))
     # = 34 pages = 272, so 1,952.
     profile, _root = grouped_case
-    _onboarding_plan(profile, tmp_path, capsys, "0.25.1", earlier_commands=True)
+    _onboarding_plan(profile, tmp_path, capsys, "0.25.1", old_estimator_fields=True, earlier_commands=True)
     plan = tmp_path / "collection"
     assert json.loads((plan / "support-plan.json").read_text())["resources"]["request_peak_cache_bytes"] == 2_336
     _set_saved_peak(plan, 1_952)
@@ -6992,7 +7002,6 @@ def test_a_declared_window_plan_saved_with_the_earlier_peak_still_verifies(group
         plan_module.check_plan(request, plan)
 
 
-@reads_saved_config
 @pytest.mark.parametrize("case", ["below", "fault"])
 def test_grouped_plan_check_keeps_every_refusal_but_that_of_the_earlier_peak(
     grouped_case, tmp_path, capsys, monkeypatch, case
@@ -7008,7 +7017,7 @@ def test_grouped_plan_check_keeps_every_refusal_but_that_of_the_earlier_peak(
     for deployment in profile["deployments"]:
         deployment["resources"]["runtime_memory"]["kv_cache_bytes"] = pages * 64
     _peak_like_an_earlier_planner(monkeypatch, peak=pages * 64)
-    _onboarding_plan(profile, tmp_path, capsys, "0.33.0")
+    _onboarding_plan(profile, tmp_path, capsys, "0.33.0", old_estimator_fields=True)
     monkeypatch.undo()
     plan = tmp_path / "collection"
     request = SupportRequest.from_yaml(plan / "request.yaml")
@@ -7030,19 +7039,21 @@ def test_grouped_plan_check_keeps_every_refusal_but_that_of_the_earlier_peak(
         plan_module.check_plan(request, plan)
 
 
-@reads_saved_config
 @pytest.mark.parametrize("version", ["0.30.0", "0.25.1"])
 def test_a_version_without_rules_plans_the_files_of_the_earlier_planner_and_records_why(
     grouped_case, tmp_path, capsys, monkeypatch, version
 ):
     # A version without grouped rules plans cold, as the earlier planner did for every grouped profile. The two plans
     # differ only in the reason that the planner records, and the plan of the earlier planner still verifies. Both
+    # are plans of planners before engine.ais_perf_model, which stated the estimator under engine and timing.
     # carry the commands of the earlier planner, which did not name the hardware definition.
     from aisim.support import plan as plan_module
 
     profile, _root = grouped_case
     profile = _with_prefix_evidence(_with_state_group(profile), version=version)
-    stderr, files = _onboarding_plan(profile, tmp_path, capsys, version, earlier_commands=True)
+    stderr, files = _onboarding_plan(
+        profile, tmp_path, capsys, version, old_estimator_fields=True, earlier_commands=True
+    )
     assert stderr.strip() == _plan_reason(files) == _not_modeled(version)
     (tmp_path / "collection").rename(tmp_path / "planner")
     calls = []
@@ -7054,7 +7065,7 @@ def test_a_version_without_rules_plans_the_files_of_the_earlier_planner_and_reco
         return "an earlier planner"
 
     monkeypatch.setattr(plan_module, "_grouped_cold_reason", earlier_planner)
-    _onboarding_plan(profile, tmp_path, capsys, version, earlier_commands=True)
+    _onboarding_plan(profile, tmp_path, capsys, version, old_estimator_fields=True, earlier_commands=True)
     monkeypatch.undo()
     assert calls
     plan = tmp_path / "collection"
@@ -7080,7 +7091,6 @@ def _plan_reason(files):
     return json.loads(files["support-plan.json"])["fpm"].get("prefix_caching_reason")
 
 
-@reads_saved_config
 @pytest.mark.parametrize(
     "case,text",
     [
@@ -7118,7 +7128,6 @@ def test_grouped_cold_plan_records_and_prints_its_reason(grouped_case, tmp_path,
     assert worker["kv_cache"]["prefix_caching"] is False
 
 
-@reads_saved_config
 @pytest.mark.parametrize("version,runtime_version", [("0.33.0", None), ("0.30.0", None), ("0.31.0", "0.33.0")])
 def test_grouped_plan_of_a_probe_without_prefix_caching_records_the_reason_and_prints_nothing(
     grouped_case, tmp_path, capsys, version, runtime_version
@@ -7134,7 +7143,6 @@ def test_grouped_plan_of_a_probe_without_prefix_caching_records_the_reason_and_p
     assert _plan_reason(files) == _COLD + "grouped FPM cache requires kv_cache.prefix_caching=false for cold replay"
 
 
-@reads_saved_config
 def test_grouped_warm_plan_records_no_reason(grouped_case, tmp_path, capsys):
     profile, _root = grouped_case
     profile = _with_prefix_evidence(_with_state_group(profile), version="0.31.0")
@@ -7150,7 +7158,6 @@ def _drop_cold_reason(plan):
     path.write_text(json.dumps(saved, indent=2, sort_keys=True) + "\n")
 
 
-@reads_saved_config
 def test_grouped_plan_saved_before_the_reason_field_still_verifies(grouped_case, tmp_path, capsys, monkeypatch):
     from aisim.support import collection_readiness, finalization, fpm
     from aisim.support.plan import check_plan
@@ -7159,7 +7166,7 @@ def test_grouped_plan_saved_before_the_reason_field_still_verifies(grouped_case,
     profile = _with_prefix_evidence(_with_state_group(profile), version="0.31.0")
     for deployment in profile["deployments"]:
         deployment["resources"]["runtime_memory"]["mamba_cache_mode"] = "none"
-    _onboarding_plan(profile, tmp_path, capsys, "0.31.0", earlier_commands=True)
+    _onboarding_plan(profile, tmp_path, capsys, "0.31.0", old_estimator_fields=True, earlier_commands=True)
     plan, config = tmp_path / "collection", tmp_path / "request.yaml"
     _drop_cold_reason(plan)
     before = (plan / "support-plan.json").read_bytes()
@@ -7212,7 +7219,6 @@ def _unmarked_cold_plan(grouped_case, tmp_path, capsys):
     return plan, SupportRequest.from_yaml(plan / "request.yaml")
 
 
-@reads_saved_config
 @pytest.mark.parametrize(
     "text",
     [
@@ -7259,7 +7265,6 @@ def test_grouped_cold_plan_verifies_with_the_reason_text_that_it_was_saved_with(
     assert saved["fpm"]["prefix_caching_reason"] == _COLD + _REFUSAL_TEXT["unmarked_group"]
 
 
-@reads_saved_config
 @pytest.mark.parametrize("value", [None, 0, 1.5, True, False, ["text"], {"text": "text"}])
 def test_grouped_cold_plan_with_a_recorded_reason_that_is_not_a_string_is_refused(
     grouped_case, tmp_path, capsys, value
@@ -7272,7 +7277,6 @@ def test_grouped_cold_plan_with_a_recorded_reason_that_is_not_a_string_is_refuse
         check_plan(request, plan)
 
 
-@reads_saved_config
 @pytest.mark.parametrize("fpm", [["text"], "text", None])
 def test_grouped_cold_plan_whose_fpm_block_is_not_an_object_is_refused(grouped_case, tmp_path, capsys, fpm):
     from aisim.support.plan import check_plan
@@ -7289,7 +7293,6 @@ def test_grouped_cold_plan_whose_fpm_block_is_not_an_object_is_refused(grouped_c
         check_plan(request, plan)
 
 
-@reads_saved_config
 @pytest.mark.parametrize("worker_type", [None, "decode"])
 def test_grouped_plan_saved_cold_with_its_reason_verifies_when_a_later_release_plans_it_warm(
     grouped_case, tmp_path, capsys, monkeypatch, worker_type
@@ -7346,7 +7349,6 @@ def test_grouped_plan_saved_cold_with_its_reason_verifies_when_a_later_release_p
     assert "prefix_caching_reason" not in json.loads((plan / "support-plan.json").read_text())["fpm"]
 
 
-@reads_saved_config
 @pytest.mark.parametrize("reason", [None, "Another text."])
 def test_a_plan_of_a_warm_profile_whose_pilots_were_saved_cold_verifies_with_or_without_a_reason(
     grouped_case, tmp_path, capsys, reason
@@ -7358,7 +7360,7 @@ def test_a_plan_of_a_warm_profile_whose_pilots_were_saved_cold_verifies_with_or_
 
     profile, _root = grouped_case
     profile = _with_prefix_evidence(_with_state_group(profile), version="0.31.0")
-    _onboarding_plan(profile, tmp_path, capsys, "0.31.0", earlier_commands=True)
+    _onboarding_plan(profile, tmp_path, capsys, "0.31.0", old_estimator_fields=True, earlier_commands=True)
     plan = tmp_path / "collection"
     request = SupportRequest.from_yaml(plan / "request.yaml")
     path = plan / "support-plan.json"
@@ -7402,7 +7404,6 @@ def _edited(value):
     return value + " edited"
 
 
-@reads_saved_config
 def test_grouped_cold_plan_with_another_reason_text_still_compares_every_other_field(
     grouped_case, tmp_path, capsys, monkeypatch
 ):
@@ -7452,7 +7453,6 @@ def test_grouped_cold_plan_with_another_reason_text_still_compares_every_other_f
     assert edits > 30
 
 
-@reads_saved_config
 @pytest.mark.parametrize("kind", ["warm", "linear", "no_profile"])
 def test_a_recorded_reason_on_a_plan_that_records_none_is_refused(grouped_case, tmp_path, capsys, kind):
     from aisim.support.plan import check_plan
@@ -7505,7 +7505,6 @@ _REFUSAL_TEXT = {
 }
 
 
-@reads_saved_config
 @pytest.mark.parametrize("case", ["unmarked_group", "non_cacheable_window"])
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
 def test_the_marker_and_window_refusals_hold_on_each_version(grouped_case, tmp_path, capsys, case, version):
@@ -7534,7 +7533,6 @@ def test_the_marker_and_window_refusals_hold_on_each_version(grouped_case, tmp_p
     assert _prefix_caching_of(tmp_path / "collection") == [False, False]
 
 
-@reads_saved_config
 @pytest.mark.parametrize(
     "role,case,text",
     [
@@ -7572,7 +7570,6 @@ def test_grouped_plan_of_one_worker_type_records_and_prints_its_reason_or_stays_
     assert worker["kv_cache"]["prefix_caching"] is False
 
 
-@reads_saved_config
 def test_grouped_glm_plan_with_a_token_budget_off_the_grid_records_and_prints_its_reason(
     grouped_case, tmp_path, capsys
 ):
@@ -7647,7 +7644,6 @@ def test_grouped_prefix_caching_on_vllm_0330_refuses_a_prefill_schedule_interval
     CorePredictionConfig.model_validate(raw)
 
 
-@reads_saved_config
 @pytest.mark.parametrize("label,recorded", [("0.32.0", "0.33.0"), ("0.33.0", "0.32.0")])
 def test_grouped_plan_with_recorded_evidence_of_another_version_is_cold(
     grouped_case, tmp_path, capsys, label, recorded
@@ -7663,7 +7659,6 @@ def test_grouped_plan_with_recorded_evidence_of_another_version_is_cold(
         assert worker["kv_cache"]["prefix_caching"] is False
 
 
-@reads_saved_config
 def test_grouped_vllm_0330_plan_with_an_unmarked_window_group_is_cold_and_prints_the_missing_marker(
     grouped_case, tmp_path, capsys
 ):
@@ -7745,7 +7740,6 @@ def test_saved_pilots_cannot_be_changed_to_warm_for_historically_cold_geometry(g
         check_plan(request, saved)
 
 
-@reads_saved_config
 @pytest.mark.parametrize("role", ["prefill", "decode"])
 @pytest.mark.parametrize("checkpoint_blocks", [None, 0])
 def test_saved_single_role_warm_plan_keeps_its_original_cache_bound(
@@ -7760,7 +7754,9 @@ def test_saved_single_role_warm_plan_keeps_its_original_cache_bound(
         if checkpoint_blocks is None:
             for group in deployment["resources"]["cache_groups"]:
                 group.pop("prefill_checkpoint_blocks", None)
-    _onboarding_plan(profile, tmp_path, capsys, version, worker_type=role, earlier_commands=True)
+    _onboarding_plan(
+        profile, tmp_path, capsys, version, worker_type=role, old_estimator_fields=True, earlier_commands=True
+    )
     root = tmp_path / "collection"
     request = SupportRequest.from_yaml(root / "request.yaml")
     manifest = root / "support-plan.json"
@@ -7788,7 +7784,6 @@ def test_saved_single_role_warm_plan_keeps_its_original_cache_bound(
         check_plan(request, root)
 
 
-@reads_saved_config
 def test_saved_warm_convolution_pilots_verify_with_their_original_geometry(grouped_case, tmp_path, capsys, monkeypatch):
     from aisim import _runtime
     from aisim.support import plan as plan_module
@@ -7808,7 +7803,7 @@ def test_saved_warm_convolution_pilots_verify_with_their_original_geometry(group
         ]
     with monkeypatch.context() as patch:
         patch.setattr(_runtime, "validate_grouped_prefix_geometry", lambda *args: None)
-        _onboarding_plan(profile, tmp_path, capsys, "0.32.0", earlier_commands=True)
+        _onboarding_plan(profile, tmp_path, capsys, "0.32.0", old_estimator_fields=True, earlier_commands=True)
     saved = tmp_path / "collection"
     assert _prefix_caching_of(saved) == [True, True]
     plan_module.check_plan(SupportRequest.from_yaml(saved / "request.yaml"), saved)
@@ -7971,7 +7966,7 @@ def test_glm_shaped_grouped_profile_replays_a_multi_turn_trace_with_hits(
         "load": {"type": "concurrency", "concurrency": 1},
     }
     path = tmp_path / "predict.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    _write_config(path, raw)
     output = tmp_path / "prediction"
     assert (
         cli.main(
@@ -8041,7 +8036,7 @@ def _glm_pd_transfer_ms(profile, root, tmp_path, version, prompt=1000):
             "stop": {"requests": 1},
         }
         path = tmp_path / f"predict-{bandwidth}.yaml"
-        path.write_text(yaml.safe_dump(raw))
+        _write_config(path, raw)
         output = tmp_path / f"prediction-{prompt}-{bandwidth}"
         assert cli.main(["predict", "-c", str(path), "--output-dir", str(output)]) == 0
         mean_ttft[bandwidth] = json.loads((output / "prediction.json").read_text())["mean_ttft_ms"]
@@ -8192,7 +8187,6 @@ def test_cold_grouped_search_names_the_pd_role(grouped_case, role):
         SearchSpace.model_validate({**_pd_search(profile, root), field: True})
 
 
-@reads_saved_config
 @pytest.mark.parametrize("role", ["prefill", "decode"])
 def test_single_worker_plan_checks_the_pd_role_before_enabling_prefix_caching(
     grouped_case, tmp_path, capsys, role, monkeypatch
@@ -8573,7 +8567,7 @@ def test_detached_prediction_and_sweep_reject_duplicate_runtime_dtype(grouped_ca
     prediction["engine"]["context_length"] = 1024
     prediction["traffic"]["source"]["input_tokens"] = 128
     path = tmp_path / "predict.yaml"
-    path.write_text(yaml.safe_dump(prediction))
+    _write_config(path, prediction)
     out = tmp_path / "prediction"
     predict = ["predict", "-c", str(path), "--output-dir", str(out)]
     search = dict(

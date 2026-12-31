@@ -25,11 +25,7 @@ from aisim.support.schema import SupportRequest
 from .collector.test_fpm_runtime_probe import shared_private_delivery_root  # noqa: F401
 from .collector.test_runtime_observations import _derive_observer_copies, _mutate, _shift_group, observation_fixture
 
-pytestmark = [
-    pytest.mark.unit,
-    # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
-    pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
-]
+pytestmark = pytest.mark.unit
 
 
 def _write(path, value):
@@ -2310,7 +2306,7 @@ def test_saved_490_block_plan_verifies_with_the_historical_startup_bound(tmp_pat
 def test_historical_grouped_plan_repairs_files_with_retained_collection(tmp_path, capsys, smoke):
     from aisim.support import plan
 
-    from .test_support_plan import _seed_verified_plan_archive
+    from .test_support_plan import _assert_estimator_refresh, _file_contents, _seed_verified_plan_archive
 
     _, _, request, _ = _imported(tmp_path, capsys, layout="mamba_hybrid", capacity_multiplier=10)
     root = tmp_path / "collection"
@@ -2329,13 +2325,12 @@ def test_historical_grouped_plan_repairs_files_with_retained_collection(tmp_path
         plan.create_plan(request, root, overwrite=True)
     pilot.unlink()
     plan.check_plan(request, root, allow_missing=True)
-    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    before = _file_contents(root)
+    before["predict/pilot.yaml"] = original
     assert (
         cli.main(["onboard", "plan", "-c", str(root / "request.yaml"), "--output-dir", str(root), "--overwrite"]) == 0
     )
-    assert pilot.read_bytes() == original
-    assert {path: path.read_bytes() for path in before} == before
-    assert json.loads((root / "support-plan.json").read_text()) == historical
+    _assert_estimator_refresh(root, before, _file_contents(root), refresh_validation=True)
     plan.check_plan(request, root, for_collection=True)
 
 
@@ -2385,28 +2380,24 @@ def test_archived_warm_grouped_plan_and_pilot_integrity(tmp_path, monkeypatch):
 
 
 def test_glm_plan_saved_with_the_earlier_peak_bound_still_verifies(tmp_path, capsys):
-    from aisim.support import plan as support_plan
-    from aisim.support.plan import check_plan
+    from aisim.support import plan
 
     # The planner before the bound counted vLLM's startup blocks stored, for a request at the 1,048,576-token context,
     # 482 attention blocks of 2,176 tokens and the blocks_per_request of each state group: 1 block of the 4-token tail
     # ring (not one per 4 tokens of the context) and 1 block of each of the four KDA groups: 487 blocks.
     _, _, _, files = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
     root = tmp_path / "collection"
-    commands = support_plan._commands
-
-    def earlier_commands(*args, **kwargs):
-        # That planner also wrote its commands without --fpm-system-spec.
-        return commands(*args, **{**kwargs, "bind_hardware": False})
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(support_plan, "_commands", earlier_commands)
-        assert cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root)]) == 0
+    assert cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root)]) == 0
+    request = SupportRequest.from_yaml(root / "request.yaml")
+    # That planner also stated the estimator under engine and timing, so the saved plan holds those files.
+    _, earlier = plan._plan_documents(request, root, planner=plan._PlannerVersion.BEFORE_OFFLINE_HARDWARE)
+    for name, data in earlier.items():
+        (root / name).write_bytes(data)
     path = root / "support-plan.json"
     saved = json.loads(path.read_text())
     saved["resources"]["request_peak_cache_bytes"] = 487 * 13_516_800
     path.write_text(json.dumps(saved, indent=2, sort_keys=True) + "\n")
-    check_plan(SupportRequest.from_yaml(root / "request.yaml"), root)
+    plan.check_plan(request, root)
 
 
 def test_checkpoint_rejects_duplicate_probe_configuration_with_the_valid_value_last(tmp_path, capsys):

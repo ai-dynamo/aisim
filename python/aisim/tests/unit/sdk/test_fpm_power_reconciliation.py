@@ -34,6 +34,7 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 
+from aisim.config.ais_perf_model_migrate import without_old_fields
 from aisim.main import main
 
 from . import test_fpm_forward
@@ -473,7 +474,8 @@ def _assert_replay_power_unsupported(diagnostics: dict) -> None:
 @pytest.mark.parametrize("attention_data", [1, 2], ids=["dp1", "attention_dp2"])
 def test_unified_predict_publishes_powered_fpm(powered_engine_config, tmp_path, capsys, attention_data):
     path = tmp_path / "predict.yaml"
-    path.write_text(yaml.safe_dump(powered_engine_config(attention_data)))
+    written = without_old_fields(powered_engine_config(attention_data), "predict", config_dir=tmp_path)
+    path.write_text(yaml.safe_dump(written))
     out = tmp_path / "out"
     assert main(["predict", "-c", str(path), "--detail", "energy", "--format", "json", "--output-dir", str(out)]) == 0
     payload = json.loads(capsys.readouterr().out)

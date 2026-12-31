@@ -24,6 +24,49 @@ portable; tests substitute a temporary absolute root and recompute only the
 generated-file hashes affected by that substitution. They never regenerate
 the expected plan with the current writer.
 
+`estimator-fields-v2.json` captures the six aggregated-plan files emitted by
+`python/aisim/src/aisim/support/plan.py` at
+`d942d340ce5d19127ccb7b846e7eb60383035b56`, before the `ais_perf_model` writer
+migration. It uses the synthetic `_request()` input from
+`tests/unit/test_support_plan.py` at that commit and the fixed absolute root
+`/__aisim_historical_plan__`. The source module was loaded directly from
+`git show d942d340ce5d19127ccb7b846e7eb60383035b56:python/aisim/src/aisim/support/plan.py`
+and its `_plan_documents(request, root)` output was stored without conversion.
+The test relocates that root and rebinds the generated-file hashes, then checks
+the historical bytes against the real saved-plan reader, mixed-file rejection,
+and explicit overwrite. The fixture contains no measured data.
+
+The same file also captures `_plan_documents` from the published PR head
+`c365465f11189336fbde4aac4726e607335585aa` (`canonical_unbound`) and the
+prepared main revision `77aef4402f85d27b69e51c6cdf58f735c5122788`
+(`legacy_hardware_bound`), using the same declared synthetic FPM request and
+placeholder root. Each snapshot includes its serialized request; the profile
+declares a linear cache and rank-local memory bounds without measured timings.
+These independent snapshots verify both sides of the merge: canonical
+estimator YAML without collection hardware binding, and legacy estimator YAML
+with hardware binding. Explicit overwrite upgrades both to the merged writer.
+Each capture uses `fpm_cli_args` from `support/fpm.py` at the same source
+revision as `support/plan.py`, preserving the historical command defaults.
+Tests verify the stored fixture hashes before relocating any paths.
+
+The `grouped_refreshed` case in that file was saved by the actual
+`create_plan(..., overwrite=True)` implementation at
+`77aef4402f85d27b69e51c6cdf58f735c5122788`, with `fpm_cli_args` from the same
+revision. Its input derives from the synthetic request in
+`grouped-warm-state/`, with FP8 attention matching the collector's FP8 KV-cache
+dispatch. The complete synthetic checkpoint metadata, including dynamic FP8
+quantization and four experts, is stored in `model_metadata` in the JSON fixture.
+The historical writer first rendered
+`BEFORE_GROUPED_PREFIX_CACHING`; a CPU-planned collector archive and an empty
+collector checkpoint retained that collection during overwrite. The overwrite
+kept collection admission and commands, enabled prefix caching in the pilots,
+and saved `validation_planner: current` alongside the old estimator fields.
+The original writer verified the result with `check_plan(for_collection=True)`.
+Only the output root and its generated-file hashes were normalized for storage.
+Tests relocate those paths, verify without rewriting, reject a rehashed mix of
+estimator layouts, and explicitly overwrite twice while retaining collection
+artifacts. These are synthetic compatibility inputs, not measurements.
+
 `hardware-override-plan.json` was emitted by the plan and command writers at
 pre-PR commit `582e54b5f85f628c25a6406e76ed1d139f8b76b5`. It uses the synthetic
 aggregated request above retargeted to B200, with an SDK hardware root declaring

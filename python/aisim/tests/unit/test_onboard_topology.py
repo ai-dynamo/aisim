@@ -21,11 +21,7 @@ from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.fpm_profile import load_fpm_profile
 from aisim.support.schema import SupportRequest
 
-pytestmark = [
-    pytest.mark.unit,
-    # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
-    pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
-]
+pytestmark = pytest.mark.unit
 
 # Original synthetic decoder geometries, not downloaded checkpoints or measurements.
 _SMALL = {
@@ -202,7 +198,10 @@ def test_real_cli_grouped_topology_uses_native_role_estimate_and_preserves_saved
         artifact = yaml.safe_load((plan_root / "worker.yaml").read_text())
         assert artifact["worker_type"] == role
         assert set(artifact["engine"]["workers"]) == {role}
-        assert artifact["engine"]["fpm_profile"] == request.fpm_profile.model_dump(mode="json")
+        (entry,) = artifact["engine"]["ais_perf_model"]
+        assert entry["worker_type"] == role
+        assert entry["fpm_profile"] == request.fpm_profile.model_dump(mode="json")
+        assert "fpm_profile" not in artifact["engine"]
         assert not (plan_root / "predict/pilot.yaml").exists()
     else:
         prediction = CorePredictionConfig.from_yaml(plan_root / "predict/pilot.yaml")
@@ -462,10 +461,9 @@ def test_selected_moe_tuple_reaches_plan_collector_and_ordinary_runtime_configs(
     recommendation = CoreRecommendationConfig.from_yaml(plan_root / "recommend/pilot.yaml")
     assert prediction.engine.fpm_profile == recommendation.engine.fpm_profile == request.fpm_profile
     for config in (prediction, recommendation):
-        worker = config.engine.workers.aggregated
-        assert worker.timing.estimation_mode == "fpm_interpolation"
-        assert worker.timing.fallback_policy == "deny"
-        assert worker.timing.estimator_config["fpm_interpolation"]["method"] == "direct"
+        assert config.engine.estimation_mode == "fpm_interpolation"
+        assert config.engine.fallback_policy == "deny"
+        assert config.engine.estimator_config["fpm_interpolation"]["method"] == "direct"
     assert prediction.engine.workers.aggregated.parallelism.model_dump(exclude_none=True) == request.parallelism()
     assert (
         recommendation.engine.workers.aggregated.parallelism.preset[0].model_dump(exclude_none=True)
@@ -638,9 +636,9 @@ def _consume_configurations(root):
             assert config.engine.context_length == request.search.context_length
             assert [str(path) for path in config.engine.systems_paths] == [str(plan_root / "systems")]
             worker = config.engine.workers.aggregated
-            assert worker.timing.estimation_mode == "fpm_interpolation"
-            assert worker.timing.fallback_policy == "deny"
-            assert worker.timing.estimator_config["fpm_interpolation"]["method"] == "direct"
+            assert config.engine.estimation_mode == "fpm_interpolation"
+            assert config.engine.fallback_policy == "deny"
+            assert config.engine.estimator_config["fpm_interpolation"]["method"] == "direct"
             assert worker.kv_cache.capacity.memory_fraction == request.collection.memory_fraction
             if request.profile_deployment().resources.cache_layout == "grouped":
                 assert not worker.kv_cache.prefix_caching

@@ -6,6 +6,8 @@
 ``migrate_mapping`` takes a predict, recommend or search config as read from
 its file and returns the same config with every old estimator field replaced
 by ``engine.ais_perf_model`` or ``search_space.ais_perf_model``.
+``without_old_fields`` uses it to give the form in which AISim writes a
+predict or recommend config to a file.
 
 The conversion is all or nothing. When one old field cannot be moved, nothing
 is moved and ``CannotConvert`` lists every such field. Before a result is
@@ -45,7 +47,7 @@ from .ais_perf_model import (
     written_old_keys,
 )
 
-__all__ = ["CannotConvert", "MigrationCheckError", "migrate_mapping"]
+__all__ = ["CannotConvert", "MigrationCheckError", "migrate_mapping", "without_old_fields"]
 
 # What the legacy ``forward_model`` field of a worker selects.
 _MODE_BY_FORWARD_MODEL = {"op_level": "op_level", "fpm": "fpm_interpolation"}
@@ -721,3 +723,67 @@ def migrate_mapping(
     for after in readings:
         _check_same_settings(before, after, cwd)
     return new_raw, [old.path for old in old_keys], report.notes
+
+
+def without_old_fields(
+    raw: Mapping[str, Any],
+    kind: str,
+    *,
+    config_dir: str | os.PathLike[str],
+    cwd: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Return a predict or recommend config in the form AISim writes to a file.
+
+    ``raw`` is a config mapping that validates, most often the dump of a
+    validated config, which lists every estimator field in its old place.
+    ``config_dir`` is the folder of the file the result is written to and
+    ``cwd`` is the working directory, by default the current one. The result
+    is a copy:
+
+    - every old estimator field that states something is moved into
+      ``engine.ais_perf_model``, by the conversion ``migrate_mapping`` makes
+      and checks;
+    - every old estimator field that states nothing (a default at the engine
+      level, a null on a worker's timing) is left out.
+
+    A config that ``ais_perf_model`` cannot describe (an AFD worker, an encoder
+    pool, fixed or polynomial timing) keeps its fields: they are the only
+    spelling it has. So does a config with a field that cannot be moved
+    (``CannotConvert``). Both come back as a copy with nothing changed.
+    """
+    if kind not in ("predict", "recommend"):
+        raise ValueError(f"unknown config kind {kind!r}; use predict or recommend")
+    layout = _EngineLayout(kind)
+    copied = _plain_copy(raw)
+    try:
+        converted, _, _ = migrate_mapping(copied, kind, config_dir=config_dir, cwd=os.getcwd() if cwd is None else cwd)
+    except CannotConvert:
+        # The key cannot describe the config, or one field cannot be moved.
+        return copied
+    _drop_unstated(converted[layout.section], layout)
+    return converted
+
+
+def _drop_unstated(engine: dict[str, Any], layout: _EngineLayout) -> None:
+    """Remove the old estimator fields of an engine mapping that state nothing.
+
+    After the conversion these are the fields left: a value equal to the
+    default at the engine level, and a null on a worker's timing. The timing
+    of a worker type that the config does not run is left as it is.
+    """
+    from .ais_perf_model import is_written
+    from .engine import TimingConfig
+
+    engine_cls = layout.model()
+    for name in (*ROLE_ESTIMATOR_KEYS, "systems_path", "fpm_profile"):
+        if name in engine and not is_written(engine_cls, name, engine):
+            del engine[name]
+    for worker_type in layout.worker_types(engine):
+        timing = _mapping_at(engine, layout.role_location(worker_type))
+        for name in (*ROLE_ESTIMATOR_KEYS, "forward_model", "fpm_parquet_path"):
+            if name not in timing:
+                continue
+            # forward_model is a choice whenever it has a value, and the conversion moved it.
+            stated = timing[name] is not None if name == "forward_model" else is_written(TimingConfig, name, timing)
+            if not stated:
+                del timing[name]

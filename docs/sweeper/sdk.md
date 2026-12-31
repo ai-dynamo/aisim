@@ -53,15 +53,15 @@ search_space:
   backend_version:
     vllm: current
     sglang: current
-  database_mode: HYBRID
-  transfer_policy: balanced
-  estimation_mode: auto
-  fallback_policy: deny
-  estimator_config:
-    fpm_regression:
-      min_observations: 5
-  systems_paths: [default]
-  # The six estimator fields above are deprecated; ais_perf_model replaces them.
+  ais_perf_model:
+    database_mode: HYBRID
+    transfer_policy: balanced
+    estimation_mode: auto
+    fallback_policy: deny
+    estimator_config:
+      fpm_regression:
+        min_observations: 5
+    systems_paths: [default]
 
 workload:
   isl: 1024

@@ -60,7 +60,8 @@ def test_custom_backend_label_survives_public_init_plan_and_preview(tmp_path, fo
     for relative in ("predict/pilot.yaml", "recommend/pilot.yaml"):
         config = yaml.safe_load((root / relative).read_text())
         assert config["engine"]["backend_version"] == label
-        assert {item["backend_version"] for item in config["engine"]["fpm_profile"]["deployments"]} == {label}
+        (entry,) = config["engine"]["ais_perf_model"]
+        assert {item["backend_version"] for item in entry["fpm_profile"]["deployments"]} == {label}
 
     before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
     assert (

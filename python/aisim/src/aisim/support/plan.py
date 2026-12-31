@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from enum import IntEnum, auto
 from importlib.resources import files
 from importlib.util import find_spec, module_from_spec
+from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,8 @@ from .fpm import fpm_cli_args
 from .schema import EXTERNAL_SYSTEM_COLLECTION, SupportRequest
 
 _LOCK_NAME = ".support.lock"
+_REFRESH_NAME = ".support-refresh.json"
+_STAGE_PREFIX = ".support-stage-"
 # The collection plan of this architecture freezes a point list that the planner generates. Planning must not import
 # the collector, so the name repeats collector.fpm_forward.glm53flash_points.GLM_ARCHITECTURE, and a test compares them.
 _GLM_ARCHITECTURE = "Glm5NextForConditionalGeneration"
@@ -44,7 +47,7 @@ SOURCE_MANIFEST_RELEASES = ("0.32.0", "0.33.0")
 
 
 class _PlannerVersion(IntEnum):
-    """The successive planner changes that altered a grouped plan's files or cache bound."""
+    """The successive planner changes that altered a plan's files or a grouped plan's cache bound."""
 
     BEFORE_CLI_RENAME = auto()
     BEFORE_GROUPED_PREFIX_CACHING = auto()
@@ -55,6 +58,11 @@ class _PlannerVersion(IntEnum):
     BEFORE_NATIVE_GEOMETRY_CHECK = auto()
     BEFORE_OFFLINE_HARDWARE = auto()
     BEFORE_CAMPAIGN_HARDWARE = auto()
+    # The planners up to this one wrote the estimator under engine and timing, not under engine.ais_perf_model.
+    BEFORE_AIS_PERF_MODEL = auto()
+    # This planner with the grouped prefix caching releases of every planner before it (see _plan_documents). It
+    # verifies a plan that this planner saved cold after a later release models one more vLLM release.
+    BEFORE_NEWER_GROUPED_RELEASES = auto()
     CURRENT = auto()
 
 
@@ -191,8 +199,19 @@ def _probe_observed_resources(request: SupportRequest) -> dict[str, Any] | None:
 
 
 def _configs(
-    request: SupportRequest, root: Path, *, grouped_cold: bool = False, restore_unchecked_geometry: bool = False
+    request: SupportRequest,
+    root: Path,
+    *,
+    grouped_cold: bool = False,
+    restore_unchecked_geometry: bool = False,
+    old_estimator_fields: bool = False,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], list[dict[str, int]], str | None]:
+    """Return the pilot prediction (or the role document), the pilot recommendations, the presets and the cold reason.
+
+    The documents state the estimator as one ``engine.ais_perf_model`` entry for the worker type of the request.
+    ``old_estimator_fields`` gives the documents of an earlier planner, which wrote the same settings under
+    ``engine`` and under the worker's ``timing``.
+    """
     historical_warm = False
     preset = request.parallelism()
     workload = request.workload
@@ -214,20 +233,24 @@ def _configs(
         "hardware": request.identity.gpu,
         "backend": request.identity.framework,
         "backend_version": request.identity.framework_version,
-        "systems_paths": [str(root / "systems")],
+        **({"systems_paths": [str(root / "systems")]} if old_estimator_fields else {}),
         "context_length": request.search.context_length,
     }
+    # The estimator settings, in the order of the keys of an entry.
+    estimator: dict[str, Any] = {"estimation_mode": "fpm_interpolation", "fallback_policy": "deny"}
     # Recommendation otherwise expands scheduler defaults into extra domains.
     worker = {
         "scheduler": request.scheduler_limits(),
-        "timing": {"type": "default", "estimation_mode": "fpm_interpolation", "fallback_policy": "deny"},
+        "timing": {"type": "default", **(estimator if old_estimator_fields else {})},
     }
     if request.collection.gpu_memory_utilization is not None:
         worker["kv_cache"] = {"capacity": {"memory_fraction": request.collection.gpu_memory_utilization}}
     reason = None
     if request.fpm_profile is not None:
-        engine["fpm_profile"] = request.fpm_profile.model_dump(mode="json")
-        worker["timing"]["estimator_config"] = {"fpm_interpolation": {"method": "direct"}}
+        estimator["estimator_config"] = {"fpm_interpolation": {"method": "direct"}}
+        if old_estimator_fields:
+            engine["fpm_profile"] = request.fpm_profile.model_dump(mode="json")
+            worker["timing"]["estimator_config"] = estimator["estimator_config"]
         deployment = request.profile_deployment()
         resources = deployment.resources
         if resources.cache_layout == "grouped":
@@ -254,12 +277,18 @@ def _configs(
             block_size = None if observed is None else linear_block_size(observed)
             if block_size is not None:
                 worker.setdefault("kv_cache", {})["block_size"] = block_size
+    if not old_estimator_fields:
+        estimator["systems_paths"] = [str(root / "systems")]
+        if request.fpm_profile is not None:
+            estimator["fpm_profile"] = request.fpm_profile.model_dump(mode="json")
+        engine["ais_perf_model"] = [{"worker_type": request.worker_type or "aggregated", **estimator}]
     if request.worker_type in {"prefill", "decode"}:
         # A role is independently collectable. A complete P/D serving config
         # also needs the independently accepted counterpart and runtime support.
         if historical_warm:
             worker["kv_cache"]["prefix_caching"] = True
-        worker["timing"]["systems_paths"] = [str(root / "systems")]
+        if old_estimator_fields:
+            worker["timing"]["systems_paths"] = [str(root / "systems")]
         return (
             {
                 "schema_version": "aisimulate-onboarding-worker/v1",
@@ -439,7 +468,7 @@ def _commands(
     return commands
 
 
-def _planner_configs(request: SupportRequest, root: Path, planner: _PlannerVersion):
+def _planner_configs(request: SupportRequest, root: Path, planner: _PlannerVersion, *, old_estimator_fields: bool):
     """Render replay inputs independently of historical collection admission."""
     grouped_cold = planner <= _PlannerVersion.BEFORE_GROUPED_PREFIX_CACHING
     if not grouped_cold and planner < _PlannerVersion.CURRENT and request.fpm_profile is not None:
@@ -456,6 +485,7 @@ def _planner_configs(request: SupportRequest, root: Path, planner: _PlannerVersi
             root,
             grouped_cold=grouped_cold,
             restore_unchecked_geometry=planner <= _PlannerVersion.BEFORE_NATIVE_GEOMETRY_CHECK,
+            old_estimator_fields=old_estimator_fields,
         ),
         grouped_cold,
     )
@@ -469,6 +499,7 @@ def _plan_documents(
     recorded_reason: str | None = None,
     memory_system_spec: dict[str, Any] | None = None,
     refresh_validation: bool = False,
+    old_estimator_fields: bool | None = None,
 ) -> tuple[dict[str, Any], dict[Path, bytes]]:
     spec_name = f"{request.identity.gpu}.yaml"
     if request.system_spec is None:
@@ -485,15 +516,23 @@ def _plan_documents(
     legacy_cli = planner == _PlannerVersion.BEFORE_CLI_RENAME
     if request.identity.framework_version is None:
         return _pending_version_documents(request, root, legacy_cli=legacy_cli)
+    if old_estimator_fields is None:
+        old_estimator_fields = planner <= _PlannerVersion.BEFORE_AIS_PERF_MODEL and not refresh_validation
     replay_planner = _PlannerVersion.CURRENT if refresh_validation else planner
-    configs, grouped_cold = _planner_configs(request, root, replay_planner)
+    configs, grouped_cold = _planner_configs(request, root, replay_planner, old_estimator_fields=old_estimator_fields)
     prediction, recommendations, presets, reason = configs
     validation_changed = (
         refresh_validation
         and planner != _PlannerVersion.CURRENT
         and request.fpm_profile is not None
         and request.profile_deployment().resources.cache_layout == "grouped"
-        and configs != _planner_configs(request, root, planner)[0]
+        # Compare with the original planner's layout, including when an overwrite
+        # refreshed only estimator placement. Explicit layout selection above must
+        # also reconstruct pre-migration overwrites with refreshed validation.
+        and configs
+        != _planner_configs(
+            request, root, planner, old_estimator_fields=planner <= _PlannerVersion.BEFORE_AIS_PERF_MODEL
+        )[0]
     )
     commands = _commands(
         request,
@@ -909,6 +948,7 @@ def plan_lock(root: Path) -> Iterator[None]:
 
 def _check_paths(root: Path) -> None:
     for relative in (
+        _REFRESH_NAME,
         "request.yaml",
         "support-plan.json",
         "fpm-model-profile.json",
@@ -1027,19 +1067,53 @@ def _retained_collector_hardware_matches(
     return True if verified else None
 
 
+def _refresh_record(root: Path, saved: SupportRequest, prior: dict[str, Any], target: dict[Path, bytes]) -> bytes:
+    # request.yaml is replaced first and support-plan.json last. Keep both original
+    # inputs until the commit so even an interrupted validation edit can be replayed.
+    return json.dumps(
+        {
+            "request": saved.model_dump(mode="json", exclude_none=True),
+            "prior": prior,
+            "target_sha256": hashlib.sha256(target[Path("support-plan.json")]).hexdigest(),
+            # Preserve unrelated user files without accepting new pilot paths on retry.
+            "other_paths": sorted(
+                str(path.relative_to(root))
+                for directory in (root / "predict", root / "recommend")
+                for path in directory.glob("*")
+                if path.relative_to(root) not in target
+                # A killed replacement may leave its private staging directory.
+                # Its contents are never inputs and are never reused or deleted.
+                and not (path.name.startswith(_STAGE_PREFIX) and path.is_dir() and not path.is_symlink())
+            ),
+        },
+        sort_keys=True,
+    ).encode()
+
+
 def _verified_plan_documents(
-    request: SupportRequest, root: Path, *, allow_missing: bool = False
-) -> tuple[SupportRequest, dict[str, Any], dict[Path, bytes], _PlannerVersion]:
+    request: SupportRequest,
+    root: Path,
+    *,
+    allow_missing: bool = False,
+    refresh: bytes | None = None,
+    retain_collection: bool = False,
+) -> tuple[SupportRequest, dict[str, Any], dict[Path, bytes], _PlannerVersion, bool]:
     """Return the complete matched rendering after verifying retained inputs."""
 
     _check_paths(root)
     matched_planner = _PlannerVersion.CURRENT
-    if allow_missing and not (root / "support-plan.json").exists():
+    matched_old_fields = False
+    if refresh is None and allow_missing and not (root / "support-plan.json").exists():
         plan, documents = _plan_documents(request, root)
         _check_interrupted_plan(request, root, documents)
-        return request, plan, documents, matched_planner
+        return request, plan, documents, matched_planner, matched_old_fields
+    record = json.loads(refresh) if refresh is not None else None
     try:
-        prior = json.loads((root / "support-plan.json").read_text(encoding="utf-8"))
+        prior = (
+            record.get("prior")
+            if record is not None
+            else json.loads((root / "support-plan.json").read_text(encoding="utf-8"))
+        )
     except (OSError, ValueError) as exc:
         raise ValueError(f"a readable onboarding plan is required in {root}; run aisim onboard plan first") from exc
     if not isinstance(prior, dict) or prior.get("schema_version") != "aisimulate-support-plan/v2":
@@ -1050,8 +1124,14 @@ def _verified_plan_documents(
     if prior.get("request_id") != request_id(request):
         raise ValueError(f"refusing to mix a different request identity in {root}; choose a new output directory")
     try:
-        saved = SupportRequest.from_yaml(root / "request.yaml")
+        saved = (
+            SupportRequest.model_validate(record.get("request"))
+            if record is not None
+            else SupportRequest.from_yaml(root / "request.yaml")
+        )
     except ValueError as exc:
+        if record is not None:
+            raise ValueError(f"invalid interrupted plan refresh journal {root / _REFRESH_NAME}: bad request") from exc
         raise ValueError(f"saved request in {root} was modified or cannot be read") from exc
     if request_id(saved) != prior["request_id"] or validation_id(saved) != prior.get("validation_id"):
         raise ValueError(f"saved request identity in {root} was modified or differs from the requested plan")
@@ -1076,13 +1156,19 @@ def _verified_plan_documents(
         # A plan saved before hardware was priced from the saved YAML may need
         # its original SDK capacity to fit even one full-context request.
         # A plan saved before the peak bound counted vLLM's startup blocks keeps
-        # its value until `onboard plan --overwrite` writes it again. When its
+        # its value until `onboard plan --overwrite` writes it again. A plan saved
+        # before its configs stated the estimator under engine.ais_perf_model keeps
+        # the old estimator fields until `onboard plan --overwrite` writes it again. When its
         # pool is too small for the plan of this checkout, it keeps its value,
         # because the planner refuses to write it again. Only the pool refusal of
         # a rendering is caught; every other error of a rendering is raised.
         # Match either the historical writer or its supported overwrite: current
         # replay pilots with the same historical collection inputs and admission.
-        for planner in reversed(tuple(_PlannerVersion)[:-1]):
+        # Hardware binding and estimator YAML changed on separate branches.
+        # Match both complete presentations without accepting mixed files.
+        for planner, old_fields in product(reversed(tuple(_PlannerVersion)), (False, True)):
+            if planner == _PlannerVersion.CURRENT and not old_fields:
+                continue  # The current rendering was already tried above.
             try:
                 expected, documents = _plan_documents(
                     saved,
@@ -1090,6 +1176,7 @@ def _verified_plan_documents(
                     planner=planner,
                     recorded_reason=recorded_reason,
                     refresh_validation=prior.get("validation_planner") == "current",
+                    old_estimator_fields=old_fields,
                 )
             except ValueError as exc:
                 if not _pool_refusal(exc):
@@ -1098,6 +1185,7 @@ def _verified_plan_documents(
             completed = True
             if prior == expected:
                 matched_planner = planner
+                matched_old_fields = old_fields
                 break
         else:
             # The pool refusal stands only when every rendering refused the pool.
@@ -1108,20 +1196,38 @@ def _verified_plan_documents(
             )
     # Recompute the manifest rather than trusting hashes in an edited plan. An
     # evaluation-only refresh must never bless modified collector inputs.
-    for relative, content in documents.items():
+    target = documents
+    if refresh is not None:
+        planner = matched_planner if retain_collection else _PlannerVersion.CURRENT
+        _, target = _plan_documents(request, root, planner=planner, refresh_validation=True)
+        if (
+            target.keys() != documents.keys()
+            or target == documents
+            or refresh != _refresh_record(root, saved, prior, target)
+        ):
+            raise ValueError("interrupted plan refresh was modified or targets a different request")
+    # Only an overwrite with a matching record may have a prefix of the new
+    # rendering. Ordinary verification (including collection) stays strict.
+    in_prefix = refresh is not None
+    for relative, content in target.items():
         destination = root / relative
         if destination.is_symlink():
             raise ValueError(f"refusing symlinked plan output {destination}")
-        if not destination.exists() and allow_missing:
+        if not destination.exists() and allow_missing and relative.name not in {"request.yaml", "support-plan.json"}:
+            in_prefix = False
             continue
-        if not destination.is_file() or destination.read_bytes() != content:
+        actual = destination.read_bytes() if destination.is_file() else None
+        if in_prefix and actual == content:
+            continue
+        in_prefix = False
+        if actual != documents[relative]:
             raise ValueError(
                 f"generated plan input {destination} was modified or missing; choose a new output directory"
             )
     from .finalization import verify_finalized_data
 
     verify_finalized_data(saved, root)
-    return saved, prior, documents, matched_planner
+    return saved, prior, documents, matched_planner, matched_old_fields
 
 
 def check_plan(
@@ -1136,9 +1242,9 @@ def check_plan(
 ) -> Path | None:
     """Verify saved identity and optionally select the hardware source for collection.
 
-    A saved support-plan.json must equal one of four renderings of the saved request, and each generated file must hold
-    the bytes of that rendering, or may be absent with allow_missing: the plan of this planner, the same plan under the
-    older command and product name, and each of the two with the grouped replay cold, as an earlier planner wrote it.
+    A saved support-plan.json must equal a complete supported rendering of the saved request, and each generated file
+    must hold the bytes of that rendering, or may be absent with allow_missing. Historical renderings preserve the
+    earlier command name, hardware binding, cache bounds and estimator YAML layout together with their hashes.
     The text of fpm.prefix_caching_reason, the reason of a cold plan, is not compared: a rendering that holds the key
     takes the string of the saved plan, so only the presence of the key is compared, and a value that is not a string
     is refused. A cold rendering of a grouped profile keeps the string of the saved plan also when this planner
@@ -1146,7 +1252,13 @@ def check_plan(
     with prefix caching on.
     """
 
-    saved, prior, documents, matched_planner = _verified_plan_documents(request, root, allow_missing=allow_missing)
+    # A checkpoint created on either side of the manifest replacement can
+    # change which historical planner an interrupted overwrite must replay.
+    if for_collection and (root / _REFRESH_NAME).exists():
+        raise ValueError("unfinished plan refresh; retry onboard plan --overwrite before collection")
+    saved, prior, documents, matched_planner, old_fields = _verified_plan_documents(
+        request, root, allow_missing=allow_missing
+    )
     if allow_missing or not for_collection:
         # Plain archive verification does not select worker hardware. Overwrite
         # separately checks retained admission before repairing generated files.
@@ -1158,6 +1270,7 @@ def check_plan(
         documents,
         matched_planner,
         checkpoint_dir or root / "fpm-checkpoint",
+        old_estimator_fields=old_fields,
         cell_limit=cell_limit if smoke else None,
     )
     return selected[0] if selected is not None else None
@@ -1171,6 +1284,7 @@ def _verified_collection_hardware(
     matched_planner: _PlannerVersion,
     checkpoint_dir: Path,
     *,
+    old_estimator_fields: bool,
     cell_limit: int | None = None,
     require_unambiguous: bool = True,
 ) -> tuple[Path, dict[str, Any]] | None:
@@ -1217,6 +1331,7 @@ def _verified_collection_hardware(
                         recorded_reason=recorded_reason,
                         memory_system_spec=spec,
                         refresh_validation=prior.get("validation_planner") == "current",
+                        old_estimator_fields=old_estimator_fields,
                     )
                 except ValueError as exc:
                     if not _pool_refusal(exc):
@@ -1317,12 +1432,11 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
         nonempty = any(path.name != _LOCK_NAME for path in root.iterdir())
         checkpoint_dirs = set()
         planner = _PlannerVersion.CURRENT
+        journal = root / _REFRESH_NAME
+        refresh = None
         if nonempty:
             if not overwrite:
                 raise ValueError(f"output directory {root} is nonempty; use overwrite only for the same collection")
-            saved, prior, verified_documents, matched_planner = _verified_plan_documents(
-                request, root, allow_missing=True
-            )
             checkpoints = root / "fpm-checkpoint"
             checkpoint_dirs = {
                 checkpoint.parent
@@ -1330,6 +1444,39 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
                 for checkpoint in checkpoints.rglob(name)
                 if checkpoint.is_file()
             }
+            committed = False
+            if journal.exists():
+                if not journal.is_file():
+                    raise ValueError(f"unexpected plan refresh path {journal}")
+                refresh = journal.read_bytes()
+                try:
+                    record = json.loads(refresh)
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    raise ValueError(f"invalid interrupted plan refresh journal {journal}") from exc
+                if (
+                    not isinstance(record, dict)
+                    or not isinstance(record.get("prior"), dict)
+                    or record["prior"].get("schema_version") != "aisimulate-support-plan/v2"
+                    or not isinstance(record.get("request"), dict)
+                    or not isinstance(record.get("target_sha256"), str)
+                ):
+                    raise ValueError(f"invalid interrupted plan refresh journal {journal}")
+                manifest = root / "support-plan.json"
+                committed = manifest.is_file() and hashlib.sha256(manifest.read_bytes()).hexdigest() == record.get(
+                    "target_sha256"
+                )
+            if committed:
+                # The manifest landed but cleanup did not. Verify the complete
+                # target and its journal before starting a different refresh.
+                verified = _verified_plan_documents(request, root)
+                _verified_plan_documents(verified[0], root, refresh=refresh, retain_collection=bool(checkpoint_dirs))
+                journal.unlink()
+                refresh = None
+            else:
+                verified = _verified_plan_documents(
+                    request, root, allow_missing=True, refresh=refresh, retain_collection=bool(checkpoint_dirs)
+                )
+            saved, prior, verified_documents, matched_planner, old_fields = verified
             if checkpoint_dirs:
                 # Retain collection admission and command encoding, while replay
                 # pilots use the current validation rules on every overwrite.
@@ -1337,6 +1484,8 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
         plan, documents = (
             fresh if fresh is not None else _plan_documents(request, root, planner=planner, refresh_validation=True)
         )
+        if nonempty and documents.keys() != verified_documents.keys():
+            raise ValueError("overwrite would change the generated file set; choose a new output directory")
         if checkpoint_dirs:
             hardware = Path("systems") / f"{request.identity.gpu}.yaml"
             if yaml.safe_load(verified_documents[hardware]) != yaml.safe_load(documents[hardware]):
@@ -1357,6 +1506,7 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
                         verified_documents,
                         matched_planner,
                         checkpoint_dir,
+                        old_estimator_fields=old_fields,
                         require_unambiguous=False,
                     )
                     hardware_path, spec = selected or (root / hardware, yaml.safe_load(documents[hardware]))
@@ -1373,28 +1523,43 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
         # Inspect every generated file before writing any file. Existing data,
         # checkpoints and results are never replaced or deleted. Only verified
         # generated inputs may change after an evaluation-only request edit.
-        pending: dict[Path, bytes] = {}
+        pending: dict[Path, tuple[bytes, bool]] = {}
         for relative, content in documents.items():
             destination = root / relative
             if destination.is_symlink():
                 raise ValueError(f"refusing symlinked plan output {destination}")
-            if not destination.exists() or destination.read_bytes() != content:
-                pending[relative] = content
-        for relative, content in pending.items():
+            exists = destination.exists()
+            if not exists or destination.read_bytes() != content:
+                pending[relative] = content, exists
+        if refresh is None and nonempty and prior != plan and len(pending) > 1:
+            refresh = _refresh_record(root, saved, prior, documents)
+            with tempfile.NamedTemporaryFile(dir=root, prefix=_STAGE_PREFIX) as handle:
+                handle.write(refresh)
+                handle.flush()
+                os.fsync(handle.fileno())
+                os.link(handle.name, journal)
+        for relative, (content, existed) in pending.items():
             destination = root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if not destination.exists():
+            if not nonempty:
                 with destination.open("xb") as handle:
                     handle.write(content)
-            else:
-                temporary = None
-                try:
-                    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as handle:
+                continue
+            # Stage every refresh on the destination filesystem, including repairs
+            # of missing files. A partial final file would look like a user edit.
+            with tempfile.TemporaryDirectory(dir=destination.parent, prefix=_STAGE_PREFIX) as stage:
+                if existed:
+                    with tempfile.NamedTemporaryFile(dir=stage, delete=False) as handle:
                         temporary = Path(handle.name)
                         handle.write(content)
                     os.replace(temporary, destination)
-                finally:
-                    if temporary is not None:
-                        temporary.unlink(missing_ok=True)
+                else:
+                    # Preserve exclusive creation if another writer filled the gap.
+                    temporary = Path(stage) / destination.name
+                    with temporary.open("xb") as handle:
+                        handle.write(content)
+                    os.link(temporary, destination)
+        if refresh is not None:
+            journal.unlink()
         (root / "systems/data").mkdir(parents=True, exist_ok=True)
     return plan

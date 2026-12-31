@@ -18,6 +18,15 @@ engine:
   backend: vllm
   backend_version: "<captured-engine-version>"
   context_length: <captured-context-limit>
+  ais_perf_model:
+    estimation_mode: fpm_learned
+    fallback_policy: deny
+    estimator_config:
+      fpm_learned:
+        artifact_path: /absolute/path/fpm-run/models/aggregated.learned.json
+        adaptation: frozen
+      correction:
+        enabled: false
   workers:
     aggregated:
       parallelism:
@@ -39,11 +48,3 @@ engine:
           blocks: <observed-usable-blocks-per-dp-rank>
       timing:
         type: default
-        estimation_mode: fpm_learned
-        fallback_policy: deny
-        estimator_config:
-          fpm_learned:
-            artifact_path: /absolute/path/fpm-run/models/aggregated.learned.json
-            adaptation: frozen
-          correction:
-            enabled: false

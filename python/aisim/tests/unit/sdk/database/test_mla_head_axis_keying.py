@@ -357,6 +357,7 @@ _DSA_MODEL_NATIVE_HEADS = {
     "deepseek-ai/DeepSeek-V3.2": 128,
     # K3.1 uses its own KimiK31ForConditionalGeneration architecture; the
     # native DSA heads shard to 96/48/24 at the shipped TP1/2/4 points.
+    # B300 SGLang rows in aisim-data 6c18e4eed7 also use 96 native heads.
     "moonshotai/Kimi-K3.1-Pro": 96,
     # The NVFP4 artifact of the same architecture: vLLM 0.32.0 DSA rows name the checkpoint
     # whose self_attn projections they quantize.
@@ -373,9 +374,6 @@ _DSA_MODEL_NATIVE_HEADS = {
     # 64-head geometry as the NVFP4 sibling above.
     "zai-org/GLM-5.2": 64,
     "zai-org/GLM-5.2-FP8": 64,
-    # B300 native Kimi K3.1 SGLang DSA rows (aisim-data 6c18e4eed7, an SGLang dev-build
-    # version directory): its own KimiK31ForConditionalGeneration architecture, 96 heads.
-    "moonshotai/Kimi-K3.1-Pro": 96,
 }
 
 

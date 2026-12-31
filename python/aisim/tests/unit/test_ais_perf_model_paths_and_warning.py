@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import json
 import os
 import shlex
 import shutil
@@ -37,8 +38,12 @@ from aisim.support import serving_validation as serving
 from aisim.sweeper.replay import RunnerCapabilities
 from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning, AisPerfModelError
 
+from .test_onboard_model_config import _args as _onboard_args
+from .test_onboard_model_config import _files as _onboard_files
+
 # Onboarding fixtures: a reviewed profile, the replay config onboarding writes from it, and serving preparation.
 from .test_support_serving_validation import (  # noqa: F401
+    _as_an_earlier_release_wrote_it,
     _prepare_without_a_replay,
     materialized_workload,
     serving_case,
@@ -985,7 +990,7 @@ def _child_in_process(command, *, policy, events_output, output_lock=None):
     return {"status": "completed", "exit_code": cli.main(command[command.index("cli") + 1 :])}
 
 
-def test_onboarding_does_not_warn_about_the_replay_configs_it_writes(request, monkeypatch, tmp_path):
+def test_replay_configs_of_onboarding_do_not_warn_and_those_of_an_earlier_release_do(request, monkeypatch, tmp_path):
     *_, validation_output = request.getfixturevalue("_replay_validation_case")
     predictions: list[str] = []
 
@@ -1006,10 +1011,32 @@ def test_onboarding_does_not_warn_about_the_replay_configs_it_writes(request, mo
     assert predictions[0] == str(replay_config)
     assert from_onboarding == []
 
-    # The same files still warn when a person gives one to the CLI or to from_yaml. The warning does not
-    # send that person to migrate: onboarding compares each file with its record and rejects a converted one.
+    # Neither file states an old field, so a person who gives one to the CLI or to from_yaml gets no warning.
     matched_config = Path(predictions[1])
     assert matched_config.parent.name == "matched"
+    with _deprecations() as from_person:
+        assert parent_cli(_argv("predict", replay_config, tmp_path / "by-hand-new", ())) == 0
+        CorePredictionConfig.from_yaml(replay_config)
+        CorePredictionConfig.from_yaml(matched_config)
+    assert from_person == []
+
+    # Onboarding of an earlier release wrote the estimator under engine and timing. Those files still warn.
+    # The warning does not send the person to migrate: onboarding compares each file with its record and
+    # rejects a converted one.
+    records = (
+        (replay_config, validation_output / "validation.json", ("prediction_config",)),
+        (matched_config, matched_config.parent.parent / "recipe.json", ("matched_workload", "prediction_config")),
+    )
+    for config, report_path, keys in records:
+        earlier = _as_an_earlier_release_wrote_it(yaml.safe_load(config.read_text()), config.parent)
+        config.write_text(yaml.safe_dump(earlier, sort_keys=False))
+        # Onboarding records the size and the hash of the file it wrote.
+        report = json.loads(report_path.read_text())
+        holder = report
+        for key in keys[:-1]:
+            holder = holder[key]
+        holder[keys[-1]] = serving._identity(config)
+        report_path.write_text(json.dumps(report))
     with _deprecations() as from_person:
         assert parent_cli(_argv("predict", replay_config, tmp_path / "by-hand", ())) == 0
         CorePredictionConfig.from_yaml(replay_config)
@@ -1031,3 +1058,50 @@ def test_onboarding_does_not_warn_about_the_replay_configs_it_writes(request, mo
         CorePredictionConfig.from_yaml(own_copy)
     (warning,) = from_copy
     assert str(warning.message).endswith(f"use engine.ais_perf_model ({_migrate_hint(own_copy)})")
+
+
+def test_plan_configs_of_onboarding_do_not_warn_and_those_of_an_earlier_release_do(monkeypatch, tmp_path):
+    from aisim.support import plan as plan_module
+
+    source, resources = _onboard_files(tmp_path)
+    request_file = tmp_path / "request.yaml"
+    assert cli.main(_onboard_args(request_file, source, resources, model=str(tmp_path))) == 0
+
+    def plan_into(folder: Path) -> tuple[Path, Path]:
+        assert cli.main(["onboard", "plan", "--config", str(request_file), "--output-dir", str(folder)]) == 0
+        return folder / "predict/pilot.yaml", folder / "recommend/pilot.yaml"
+
+    with _deprecations() as from_person:
+        prediction, recommendation = plan_into(tmp_path / "plan")
+        CorePredictionConfig.from_yaml(prediction)
+        CoreRecommendationConfig.from_yaml(recommendation)
+    assert from_person == []
+
+    # An earlier planner wrote the estimator under engine and timing. The plan records the hash of each config
+    # and rejects a converted one, so the warning does not send the person to migrate.
+    configs = plan_module._configs
+    with monkeypatch.context() as earlier:
+        earlier.setattr(
+            plan_module, "_configs", lambda *args, **kwargs: configs(*args, **{**kwargs, "old_estimator_fields": True})
+        )
+        prediction, recommendation = plan_into(tmp_path / "earlier-plan")
+    with _deprecations() as from_person:
+        CorePredictionConfig.from_yaml(prediction)
+        CoreRecommendationConfig.from_yaml(recommendation)
+    assert len(from_person) == 2
+    for warning in from_person:
+        assert "engine.workers.aggregated.timing.estimation_mode" in str(warning.message)
+        assert str(warning.message).endswith(
+            "use engine.ais_perf_model "
+            "('aisim onboard' wrote this file and rejects it once it is changed, so leave it as it is)"
+        )
+
+    # A copy outside the plan, and a plan config that was changed, can be converted.
+    own_copy = tmp_path / "own.yaml"
+    shutil.copy(prediction, own_copy)
+    prediction.write_text(prediction.read_text() + "# edited\n")
+    for changed in (own_copy, prediction):
+        with _deprecations() as from_copy:
+            CorePredictionConfig.from_yaml(changed)
+        (warning,) = from_copy
+        assert str(warning.message).endswith(f"use engine.ais_perf_model ({_migrate_hint(changed)})")

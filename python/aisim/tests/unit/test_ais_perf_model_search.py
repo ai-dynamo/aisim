@@ -281,7 +281,7 @@ def test_the_validated_space_keeps_one_entry_per_worker_type_in_role_order():
 
 
 def test_fpm_profile_is_written_once_for_the_space():
-    profile = _profiled_config()["engine"]["fpm_profile"]
+    profile = _profiled_config()["engine"]["ais_perf_model"]["fpm_profile"]
     space = _space("agg", model_name=profile["model"])
 
     new = _validated({**space, "ais_perf_model": {"fpm_profile": profile, "fallback_policy": "allow"}})
@@ -301,7 +301,7 @@ def test_fpm_profile_must_be_one_value_for_all_worker_types():
 
 
 def test_old_fpm_profile_next_to_the_key_must_say_the_same():
-    profile = _profiled_config()["engine"]["fpm_profile"]
+    profile = _profiled_config()["engine"]["ais_perf_model"]["fpm_profile"]
     space = _space("agg", model_name=profile["model"], fpm_profile=profile)
     first = _validated(space)
     dumped = first.model_dump(mode="json")
