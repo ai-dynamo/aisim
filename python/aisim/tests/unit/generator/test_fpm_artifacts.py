@@ -144,11 +144,13 @@ def _topology_params(topology: str) -> dict:
     return _multinode_params(data_parallel=topology == "multinode-dp")
 
 
-def _render(params: dict | None = None, backend: str = "vllm") -> dict[str, str]:
+def _render(
+    params: dict | None = None, backend: str = "vllm", *, version: str | None = _BACKEND_VERSION
+) -> dict[str, str]:
     return render_backend_templates(
         copy.deepcopy(params or _params()),
         backend,
-        version=_BACKEND_VERSION,
+        version=version,
         deployment_target="fpm",
     )
 
@@ -1995,6 +1997,22 @@ def test_fpm_node_spanning_tdep_rank_leaders_run_the_benchmark_launcher(tmp_path
             assert "--headless" not in engine_args
             assert engine_args[engine_args.index("--data-parallel-rank") + 1] == str(rank // 2)
             assert engine_args[engine_args.index("--data-parallel-address") + 1] == "leader.example"
+
+
+@pytest.mark.parametrize(
+    ("version", "pcp", "accepted"), [("0.20.1", 4, True), ("0.20.1", 8, False), ("0.30.0", 8, True)]
+)
+def test_fpm_spanning_dp_rank_checks_pcp_in_the_vllm_launch_world(version, pcp, accepted):
+    params = _tdep_params(2, 2)
+    params["params"]["agg"].update(context_parallel_size=pcp, moe_expert_parallel_size=4 * pcp)
+    if not accepted:
+        with pytest.raises(ValueError, match=r"--nnodes=8 must divide TP \* PP \* DP=4"):
+            _render(params, version=version)
+        return
+
+    artifacts = _render(params, version=version)
+    assert _export_value(artifacts[FPM_ENV_FILENAME], "FPM_NODE_COUNT") == str(pcp)
+    assert '--nnodes "$FPM_NODE_COUNT"' in artifacts[FPM_RUN_SCRIPT_FILENAME]
 
 
 @pytest.mark.parametrize("placement", [{}, dict(fpm_compute_domain_claim_template=None, fpm_nvlink_clique_label=None)])

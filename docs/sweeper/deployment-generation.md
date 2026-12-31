@@ -587,6 +587,9 @@ must match it. PCP is prefill context parallelism. Multinode DP uses the `mp`
 data-parallel backend. If each DP rank fits on one node, the DP size must divide
 evenly across the nodes. If a DP rank spans nodes, that rank must fill a whole
 number of nodes. For example, TP8 × DP2 uses four nodes with four GPUs each.
+For launches with `--nnodes`, vLLM before 0.30.0 requires the node count to
+divide `TP * PP * DP`. The Generator also checks this when the backend
+version is unspecified.
 Select `lws` for a cluster with LeaderWorkerSet, or `grove` for a cluster with
 Grove. The Collector exposes the same choice as `--fpm-orchestrator`.
 

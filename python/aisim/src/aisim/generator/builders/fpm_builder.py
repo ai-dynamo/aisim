@@ -23,6 +23,8 @@ import re
 import shlex
 from typing import Any
 
+from packaging.version import Version
+
 from aisim.fpm_contract import (
     FPM_BARRIER_TIMEOUT_ENV,
     FPM_BENCHMARK_MODES,
@@ -111,6 +113,7 @@ def build_fpm_artifacts(
     param_values: dict[str, Any] | None = None,
     *,
     launch: FpmLaunchSpec | None = None,
+    backend_version: Version | None = None,
 ) -> dict[str, str]:
     """Return the contract artifact trio for one FPM cell.
 
@@ -163,7 +166,7 @@ def build_fpm_artifacts(
 
     env, barrier_timeout_override = _collect_concrete_env(worker, main_container)
     benchmark_mode = _require_benchmark_mode(args)
-    topology = _resolve_topology(context, worker, args)
+    topology = _resolve_topology(context, worker, args, backend_version=backend_version)
     if topology["data_parallel_size"] > 1 and _cli_option_value(args, "--data-parallel-backend") is None:
         args.extend(["--data-parallel-backend", "mp"])
     if topology["data_parallel_size"] > 1:
@@ -543,7 +546,9 @@ def _force_disable_allreduce_fusion(args: list[str]) -> None:
     args[index] = f"{flag}={value}" if joined else value
 
 
-def _resolve_topology(context: dict[str, Any], worker: DGDService, args: list[str]) -> dict[str, int]:
+def _resolve_topology(
+    context: dict[str, Any], worker: DGDService, args: list[str], *, backend_version: Version | None = None
+) -> dict[str, int]:
     # The DGD GPU limit is per Pod; a multinode worker runs one Pod per node.
     gpus_per_node = _worker_gpu_limit(worker.resources)
     multinode = worker.multinode
@@ -570,7 +575,8 @@ def _resolve_topology(context: dict[str, Any], worker: DGDService, args: list[st
     # vLLM prefill context parallelism (-pcp) expands the world size
     # (world = tp * pp * pcp); decode CP (-dcp) reuses the TP ranks and adds nothing.
     prefill_context_parallel_size = _positive_cli_int(args, "--prefill-context-parallel-size")
-    expected_gpus = tensor_parallel_size * pipeline_parallel_size * data_parallel_size * prefill_context_parallel_size
+    launch_world_without_pcp = tensor_parallel_size * pipeline_parallel_size * data_parallel_size
+    expected_gpus = launch_world_without_pcp * prefill_context_parallel_size
     if expected_gpus != total_gpus:
         raise ValueError(
             "FPM topology does not match the resolved GPU count: "
@@ -579,6 +585,19 @@ def _resolve_topology(context: dict[str, Any], worker: DGDService, args: list[st
         )
 
     rank_gpus = tensor_parallel_size * pipeline_parallel_size * prefill_context_parallel_size
+    # Before vLLM 0.30.0, create_engine_config excludes PCP from the --nnodes
+    # divisibility check. The executor still counts PCP when placing GPUs.
+    uses_nnodes = node_count > 1 and (data_parallel_size == 1 or rank_gpus > gpus_per_node)
+    if (
+        uses_nnodes
+        and launch_world_without_pcp % node_count
+        and (backend_version is None or backend_version < Version("0.30.0"))
+    ):
+        raise ValueError(
+            f"FPM --nnodes={node_count} must divide TP * PP * DP={launch_world_without_pcp} "
+            "with vLLM before 0.30.0 or when the backend version is unspecified"
+        )
+
     if data_parallel_size > 1 and rank_gpus > gpus_per_node:
         # One data-parallel rank spans whole nodes (for example TP8 on four-GPU nodes). Each node hosts at most
         # one rank's engine core; vLLM's --nnodes launch places the remaining TP workers on headless followers.
