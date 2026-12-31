@@ -335,6 +335,15 @@ worker shape, it enumerates positive replica counts that fit the budget. A disag
 prefill/decode pairs whose combined GPU count fits the same budget. Aggregated and disaggregated modes
 use separate optimizer studies; backend remains a categorical parameter within each study.
 
+The KV-capacity filter keeps a shape whose cache holds the context length. Where a recommendation
+estimates the request state of a recurrent-state model (the
+[default estimate for Kimi K3](../replay/engine/kv-cache.md#default-estimate-for-kimi-k3)), the filter
+counts the tokens one request can cache beside its own state in the GPU-memory budget. Every other
+search keeps the plain token count, which reserves a state for every scheduler slot.
+For an estimated-state worker with fixed capacity or an authored `block_size` or `bytes_per_token`,
+the filter defers the capacity check to candidate compilation, where the role's state pages and token
+geometry are resolved together. Such a candidate can still fail compilation if its resolved pool is too small.
+
 Second, each complete mapping is encoded into a smaller latent search space:
 
 | Deployment | Latent Parameter | Optimizer Type | Encoding |
