@@ -1381,6 +1381,10 @@
     "fpmMeasurementSupport": {
       "type": "object",
       "properties": {
+        "enforced_tgp_cap_w": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
         "coordinates": {
           "$ref": "#/$defs/fpmCoordinates"
         },
@@ -1426,8 +1430,13 @@
             "within_curve_interpolation",
             "cross_kv_interpolation",
             "cross_batch_interpolation",
-            "kv_first_interpolation"
+            "kv_first_interpolation",
+            "tgp_interpolation"
           ]
+        },
+        "requested_tgp_cap_w": {
+          "type": "number",
+          "exclusiveMinimum": 0
         },
         "latency_ms": {
           "type": "number",

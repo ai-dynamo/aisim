@@ -256,10 +256,10 @@ collector points under the `sglbench_single_sample_power_window_v1` policy.
 For vLLM tables using `dynamo_native_settled_tgp_window_v1`, queries at
 default TGP use baseline watts under the same coverage rules. Only the native
 reader loads these tables; the Python data library and `aisim data validate`
-reject the policy. The loader and default-TGP power path have contract tests.
-Replay lookup at a requested cap
-and its qualification are tracked in
-[AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
+reject the policy. The loader and default-TGP power path have contract tests. The direct method also supports
+Replay lookup at a [requested cap](configuration.md#estimator-controls)
+through `estimator_config.fpm_interpolation.tgp_cap_w`. Its qualification is
+tracked in [AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
 
 Numeric power is available on these paths:
 

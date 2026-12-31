@@ -141,7 +141,15 @@ def _validate_performance_diagnostics(record: dict[str, Any]) -> None:
         number(value["total_kv_read_tokens"], f"{path}.total_kv_read_tokens")
 
     def fpm_query(value: Any, path: str) -> None:
-        fields(value, path, {"phase", "model_path", "decode_baseline", "query", "resolution", "latency_ms", "support"})
+        fields(
+            value,
+            path,
+            {"phase", "model_path", "decode_baseline", "query", "resolution", "latency_ms", "support"},
+            {"requested_tgp_cap_w"},
+        )
+        if "requested_tgp_cap_w" in value:
+            number(value["requested_tgp_cap_w"], f"{path}.requested_tgp_cap_w")
+            require(value["requested_tgp_cap_w"] > 0, f"{path}.requested_tgp_cap_w", "positive")
         require(value["phase"] in ("prefill", "decode"), f"{path}.phase", "prefill or decode")
         require(
             isinstance(value["model_path"], str) and bool(value["model_path"]),
@@ -158,6 +166,7 @@ def _validate_performance_diagnostics(record: dict[str, Any]) -> None:
                 "cross_kv_interpolation",
                 "cross_batch_interpolation",
                 "kv_first_interpolation",
+                "tgp_interpolation",
             ),
             f"{path}.resolution",
             "a supported direct resolution",
@@ -167,7 +176,10 @@ def _validate_performance_diagnostics(record: dict[str, Any]) -> None:
         require(bool(value["support"]), f"{path}.support", "nonempty")
         for i, support in enumerate(value["support"]):
             sp = f"{path}.support[{i}]"
-            fields(support, sp, {"coordinates", "latency_ms", "weight"})
+            fields(support, sp, {"coordinates", "latency_ms", "weight"}, {"enforced_tgp_cap_w"})
+            if "enforced_tgp_cap_w" in support:
+                number(support["enforced_tgp_cap_w"], f"{sp}.enforced_tgp_cap_w")
+                require(support["enforced_tgp_cap_w"] > 0, f"{sp}.enforced_tgp_cap_w", "positive")
             fpm_coordinates(support["coordinates"], f"{sp}.coordinates")
             number(support["latency_ms"], f"{sp}.latency_ms")
             number(support["weight"], f"{sp}.weight")

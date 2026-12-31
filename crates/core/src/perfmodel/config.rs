@@ -179,9 +179,12 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   appends the Qwen38MtpIteration MTP decode-iteration term (tag 63),
 //   after TokenSwitch, and gives `Qwen38QsaOp` a tail-appended `draft_nextn`
 //   (positional; the serde default covers JSON only).
-//   engine::spec::tests::v34_engine_spec_matches_frozen_bytes pins a v34
-//   encoding without the appended tags, and that v33 is refused.
-pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 34;
+//   engine::spec::tests::v34_engine_spec_matches_frozen_bytes pinned a v34
+//   encoding without the appended tags, and that v33 is refused, until v35.
+// - 35: FpmForwardOp gained nullable tgp_cap_w (positional; the serde default
+//   covers JSON only). engine::spec::tests::v35_engine_spec_matches_frozen_bytes
+//   pins a v35 encoding, and that v34 is refused.
+pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 35;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

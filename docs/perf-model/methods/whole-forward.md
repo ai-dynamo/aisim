@@ -100,6 +100,8 @@ appends fused all-reduce at tag 51 and fused MoE at tag 52. Under schema 33,
 `HostEmbedding` appends at tag 53 and TRT-LLM Nemotron Shortcut appends `Gdp`
 (tag 54), `NvsaContext` (tag 55), and `NvsaGeneration` (tag 56) while preserving
 existing v33 encodings (older v33 readers reject unknown tail tags on decode).
+Schema 35 adds nullable `FpmForwardOp.tgp_cap_w`. Its reader rejects schema 34
+payloads.
 
 ## Hybrid FPM/OP deprecation and migration
 
@@ -697,8 +699,9 @@ default-TGP energy from the baseline rows when measured draw is available.
 The usual [Replay power coverage gate](../power.md#supported-paths) applies.
 Only the native reader loads these pairs; the Python data library and
 `aisim data validate` reject the policy.
-Synthetic contract tests verify baseline latency and power readback. Replay
-lookup at a requested cap and its qualification are tracked in
+Synthetic contract tests verify baseline latency and power readback. The
+direct method also supports Replay lookup at a requested cap through
+`estimator_config.fpm_interpolation.tgp_cap_w`. Its qualification is tracked in
 [AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
 The Gym accuracy dataset gate rejects the settled-TGP policy.
 
@@ -788,11 +791,13 @@ only.
 
 ### From rows to operation energy
 
-The SOL and direct methods blend each row's power with the same weights as its
-latency, using the anchors selected by that method: exact hits, curve
-interpolation, SOL transfer, decode brackets and the decode pass baseline. The FPM operation then returns
-`energy_wms = power_w * latency_ms` for the query. A prefill clamp scales
-latency and energy and leaves power unchanged.
+The SOL and direct methods use the anchors selected by that method: exact
+hits, curve interpolation, SOL transfer, decode brackets and the decode pass
+baseline. The SOL method blends each row's power with the same weights as its
+latency, then returns `energy_wms = power_w * latency_ms` for the query. The
+direct method blends energy instead: each contributing endpoint adds
+`weight * latency_ms * power_w`, and `energy_wms` is the sum. A prefill clamp
+scales latency and energy and leaves power unchanged.
 
 A query that touches a row without power, whether as an exact hit, an
 interpolation neighbour, a bracket side or a boundary-hold anchor, returns

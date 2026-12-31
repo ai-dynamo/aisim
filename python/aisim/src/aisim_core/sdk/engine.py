@@ -187,6 +187,7 @@ from aisim_core.sdk.rust_engine_step import (
 #   `linear_attention_replayssm_spec` and `cuda_graph_backend_prefill`.
 #   The positional op fields include `Qwen38PrefillHostOp.cuda_graph_backend_prefill`
 #   and `Qwen38QsaOp.draft_nextn`.
+# - 35 (direct FPM TGP selection): FpmForwardOp carries nullable tgp_cap_w.
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
 # Schema 30 adds P2P fabric selectors and independent AFD F-node width.
@@ -1035,6 +1036,7 @@ def _direct_fpm_spec_json(
                 "verify_width": 1,
                 "sol_ops": [],
                 "interpolation": "direct",
+                "tgp_cap_w": controls.get("tgp_cap_w"),
             }
         }
 
