@@ -636,10 +636,11 @@ otherwise the sidecar resources attach to no model.
 Schema 7 additionally requires the table's `model_config_sha256`, `execution_profile`, `engram_residency` and
 `input_modality` columns. Its sidecar must record the coordinate system and runtime identity; it is never
 reconstructed using the historical schema-6 recovery policy. The manifest schema and sidecar version must agree.
-Schema 8 keeps those requirements and adds a nullable DOUBLE `power_w` column. The Python data library
-supports the vLLM pair only: `measurement_policy` must be `dynamo_native_single_sample_power_window_v1`
-in the sidecar and every row. See [measured power](methods/whole-forward.md#measured-power-schema-8)
-for the power values and the broader native table contract.
+Schema 8 retains schema 7's execution-identity requirements and adds a nullable float64 `power_w`
+column. Every non-null power value must be finite and positive. Its recorded power-window policy must match
+the backend in both the sidecar and every row; vLLM, SGLang and TRT-LLM have distinct policies.
+The data-library route validates and stages schema-8 pairs; see the
+[measured-power contract](methods/whole-forward.md#measured-power-schema-8) for policy names and units.
 The selector and verified library identity must identify one distinct deployment. An absent or partial selector
 matching several deployments (for example, `tp: 1` matching both DEP4 and DEP8) leaves their resources pending.
 Supplying resources explicitly for one deployment does not disambiguate the sidecar evidence for the others.

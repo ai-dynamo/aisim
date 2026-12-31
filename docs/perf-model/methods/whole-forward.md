@@ -667,8 +667,7 @@ does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
 - Units are ms, W and W-ms. Power is never derived from latency, TDP or power
   limits.
 - For `aic_fpm_forward_perf/v8`, the Python data library and `aisim data validate`
-  currently accept only `vllm` with `dynamo_native_single_sample_power_window_v1`.
-  The native reader also supports the TRT-LLM observer pair above. The CLI checks
+  accept the three backend and policy pairs above. The CLI checks
   the sidecar backend and policy, each row's policy and execution identity, and
   the `power_w` column type and values. The Python schema snapshots are
   `aic_fpm_forward_perf.v8.json` and `aic_fpm_forward_perf.metadata.v8.json`.

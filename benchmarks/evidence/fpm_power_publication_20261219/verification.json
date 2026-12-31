@@ -1,0 +1,83 @@
+{
+  "dataset_revision": "aee22a4f3a91b45aad69a5bbb8a4d9e9afe95d7e",
+  "dataset_pr": "https://huggingface.co/datasets/ai-dynamo/aisim-data/discussions/22",
+  "dataset_merge_status": "pending; connected contributor account lacks merge permission",
+  "native_source_revision": "837ddb7be2b8f76f08c3f3a80f10abd86b850834",
+  "native_runtime_sha256": "bd46fd96f22b80ba7dfc4c0f4ccbd815351b83f45f26c3dcc12c2339e0f9e910",
+  "verification": "All nine fetched through materialize_fpm_profile with allow_unqualified=True, then staged by updated Python loader and queried through RustForwardPassPerfModel.best_available.",
+  "profiles": [
+    {
+      "hardware": "h200_sxm",
+      "backend": "vllm",
+      "rows": 3227,
+      "exact_power_queries": 3116,
+      "passed": true
+    },
+    {
+      "hardware": "b200_sxm",
+      "backend": "vllm",
+      "rows": 3322,
+      "exact_power_queries": 3202,
+      "passed": true
+    },
+    {
+      "hardware": "gb200",
+      "backend": "vllm",
+      "rows": 3322,
+      "exact_power_queries": 3253,
+      "passed": true
+    },
+    {
+      "hardware": "h200_sxm",
+      "backend": "sglang",
+      "rows": 78,
+      "exact_power_queries": 78,
+      "passed": true
+    },
+    {
+      "hardware": "b200_sxm",
+      "backend": "sglang",
+      "rows": 78,
+      "exact_power_queries": 78,
+      "passed": true
+    },
+    {
+      "hardware": "gb200",
+      "backend": "sglang",
+      "rows": 78,
+      "exact_power_queries": 78,
+      "passed": true
+    },
+    {
+      "hardware": "h200_sxm",
+      "backend": "trtllm",
+      "rows": 78,
+      "exact_power_queries": 78,
+      "passed": true
+    },
+    {
+      "hardware": "b200_sxm",
+      "backend": "trtllm",
+      "rows": 78,
+      "exact_power_queries": 78,
+      "passed": true
+    },
+    {
+      "hardware": "gb200",
+      "backend": "trtllm",
+      "rows": 78,
+      "exact_power_queries": 78,
+      "passed": true
+    }
+  ],
+  "python_repository": "https://github.com/ai-dynamo/aisim",
+  "python_checkout_revision": "9498004ca04063cae9d7ef477185dcbcb60a1798",
+  "python_dirty_patch_sha256": null,
+  "python_source_tree_clean": true,
+  "verifier_sha256": "e06c34cd8377e8c10f147a2b17d4f48556ac875c9ad1d7c445463ce8e82a3e10",
+  "raw_output": {
+    "path": "readback.json",
+    "sha256": "d40892a76abfea60f20c81ccd127c0f7ab53e64ec4715ca5135b8ab22283a276",
+    "bytes": 1152
+  }
+}
