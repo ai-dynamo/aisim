@@ -8,6 +8,7 @@ import os
 import shutil
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -546,6 +547,74 @@ def test_init_source_reaches_native_prediction(native_dataset, monkeypatch, over
     assert selected.is_relative_to(Path(os.environ["AISIM_DATA_CACHE"]) / "materialized")
     assert (selected / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
     assert model.predict_prefill_latency(1, 4) >= 7.0  # the published 7 ms attention measurement is consumed
+
+
+@pytest.mark.parametrize("source", ["saved", "saved-with-own-roots", "environment", "explicit-pin", "none"])
+def test_a_resolved_config_gives_the_native_constructor_the_same_model(native_dataset, monkeypatch, source):  # noqa: F811
+    import aisim_core
+
+    published, systems, config = native_dataset
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: FakeTransport(_tree(published)))
+    if source.startswith("saved"):
+        assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
+    if source == "environment":
+        monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    pin = ensure_mod.DataPin(local_root=published) if source == "explicit-pin" else None
+    payload = config.to_dict() | {"systems_paths": [str(systems)]}
+    if source == "saved":
+        payload.pop("systems_paths")
+
+    resolved = res.RustForwardPassPerfModel.resolve_config(payload, dataset=pin)
+    native = aisim_core.RustForwardPassPerfModel.best_available(json.dumps(resolved))
+    model = res.RustForwardPassPerfModel.best_available(payload, dataset=pin)
+
+    provenance = json.loads(native.diagnostics())["provenance"]
+    assert provenance == model.diagnostics()["provenance"]
+    # Only a source someone named replaces the caller's own roots.
+    own_roots = source in {"saved-with-own-roots", "none"}
+    assert (provenance["selected_systems_root"] == str(systems)) is own_roots
+
+
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("roots", ["unset", "default", "relative", "environment", "snapshot under a pin"])
+def test_a_resolved_config_is_what_best_available_sends(monkeypatch, tmp_path, default_root, roots, typed):
+    import aisim_core
+
+    sent = []
+    native = SimpleNamespace(best_available=lambda payload: sent.append(json.loads(payload)))
+    monkeypatch.setattr(aisim_core, "RustForwardPassPerfModel", native)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "own").mkdir()
+    config = {"model": "m", "system": "h200_sxm", "backend": "vllm", "worker_type": "decode"}
+    expected = [default_root]
+    if roots == "default":
+        config["systems_paths"] = ["default"]
+    elif roots == "relative":
+        config["systems_paths"] = ["own", "default"]
+        expected = [str(tmp_path / "own"), default_root]
+    elif roots == "environment":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "own"))
+        expected = [str(tmp_path / "own")]
+    elif roots == "snapshot under a pin":
+        # A snapshot owns its inputs, so the pin to a missing dataset does not apply.
+        monkeypatch.setenv("AISIM_DATA_LOCAL", str(tmp_path / "missing"))
+        config |= {"systems_paths": ["moved"], "estimator_config": {"state_snapshot": {"path": "snapshot"}}}
+        expected = [str(tmp_path / "moved")]
+    if typed:
+        config = res.ForwardPassPerfModelConfig(**config)
+
+    resolved = res.RustForwardPassPerfModel.resolve_config(config)
+    res.RustForwardPassPerfModel.best_available(config)
+
+    assert sent == [resolved]
+    assert resolved["systems_paths"] == expected
+
+
+def test_a_config_whose_pinned_data_is_missing_does_not_resolve(monkeypatch, tmp_path):
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(tmp_path / "missing"))
+    config = {"system": "h200_sxm", "backend": "vllm", "systems_paths": [str(tmp_path)]}
+    with pytest.raises(ensure_mod.MissingDataError):
+        res.RustForwardPassPerfModel.resolve_config(config)
 
 
 @pytest.mark.parametrize(

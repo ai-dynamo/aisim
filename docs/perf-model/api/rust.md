@@ -38,7 +38,9 @@ crate-root types remain re-exported during the migration window, but the
 Native engine construction in standalone binaries requires the crate's `embed-python`
 feature; applications hosted by an initialized Python interpreter do not need
 auto-initialization. The matching `aisim` wheel must be importable for native
-construction. Explicit `fpm_regression` construction works without the Python feature. See the
+construction. The Rust constructor applies no dataset pin and does not know the
+`default` data root: a program that takes such a configuration from a user first
+calls [`resolve_config`](python.md#canonical-estimator) in Python. Explicit `fpm_regression` construction works without the Python feature. See the
 [crate README](../../../crates/core/README.md) for setup and usage examples.
 
 See [SDK entry-point migration](../../aic-backward-compatibility/migration.md#sdk-entry-points) for the removed
