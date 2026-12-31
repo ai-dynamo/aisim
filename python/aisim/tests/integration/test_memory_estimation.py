@@ -257,3 +257,103 @@ def test_eagle_prefill_kv_budget_nonnegative_kimi_gb200(nextn):
     # must not grow with the draft length on the capacity path.
     assert est["memory_breakdown"]["activations_bytes"] == baseline["memory_breakdown"]["activations_bytes"]
     assert est["total_kv_size_bytes"] == baseline["total_kv_size_bytes"]
+
+
+def test_plain_mxfp8_checkpoint_reaches_native_kv_estimation(tmp_path):
+    """#979: a `quant_method: mxfp8` checkpoint must size KV instead of raising.
+
+    On main every MiniMaxAI/MiniMax-M3-MXFP8 InferenceX row stopped here with
+    "Unsupported quant algorithm: mxfp8". The checkpoint below is the packaged
+    MiniMax-M3 config with MiniMax-M3-MXFP8's quantization block. On B200 the
+    inferred fp8_block modes apply, and one-byte weights leave more KV memory
+    than the same model in BF16. On H100, vLLM runs MXFP8 weight-only
+    (Marlin/Humming), so fp8_block timing is refused, inferred or explicit.
+    """
+    import json
+
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    document = _load_pre_downloaded_hf_config("MiniMaxAI/MiniMax-M3")
+    layers = document.get("text_config", document)["num_hidden_layers"]
+    quantized = {
+        **document,
+        "quantization_config": {
+            "quant_method": "mxfp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [1, 32],
+            "ignored_layers": ["lm_head", "model.embed_tokens"]
+            + [f"model.layers.{i}.block_sparse_moe.gate" for i in range(layers)],
+        },
+    }
+    paths = {}
+    for name, config in (("mxfp8", quantized), ("bf16", document)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.json").write_text(json.dumps(config))
+        paths[name] = str(tmp_path / name)
+    common = dict(
+        backend_version="0.32.0",
+        scheduler_block_size=128,
+        max_num_tokens=16384,
+        max_batch_size=64,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=_FRACTION,
+        tp_size=8,
+        pp_size=1,
+        moe_tp_size=8,
+        moe_ep_size=1,
+    )
+
+    mxfp8 = memory.estimate_num_gpu_blocks(paths["mxfp8"], "b200_sxm", "vllm", **common)
+    bf16 = memory.estimate_num_gpu_blocks(paths["bf16"], "b200_sxm", "vllm", **common)
+    assert mxfp8 > bf16 > 0
+
+    explicit = dict(gemm_quant_mode="fp8_block", moe_quant_mode="fp8_block")
+    for modes in ({}, explicit):
+        with pytest.raises(ValueError, match="only on SM100-family GPUs; on SM90, vLLM serves it with weight-only"):
+            memory.estimate_num_gpu_blocks(paths["mxfp8"], "h100_sxm", "vllm", **modes, **common)
+
+
+def test_plain_mxfp8_task_is_refused_on_hopper_vllm(tmp_path):
+    """The Task path fills both quant modes before get_model; the refusal must still apply."""
+    import json
+
+    from aisim.sdk.task_v2 import Task
+    from aisim_core.sdk.errors import InvalidEngineConfigurationError
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    document = _load_pre_downloaded_hf_config("MiniMaxAI/MiniMax-M3")
+    document["quantization_config"] = {"quant_method": "mxfp8", "weight_block_size": [1, 32]}
+    (tmp_path / "config.json").write_text(json.dumps(document))
+    task = Task(
+        serving_mode="agg",
+        isl=1024,
+        osl=128,
+        ttft=10000,
+        tpot=1000,
+        model_path=str(tmp_path),
+        system_name="h100_sxm",
+        backend_name="vllm",
+        backend_version="0.32.0",
+        database_mode="HYBRID",
+        total_gpus=8,
+    )
+    with pytest.raises(InvalidEngineConfigurationError, match="only on SM100-family GPUs"):
+        task.run_single_agg(tp=8, moe_tp=8, batch_size=8)
+
+
+@pytest.mark.parametrize("role", ["a", "f"])
+def test_plain_mxfp8_afd_pool_is_refused_on_hopper_sglang(tmp_path, role):
+    """The AFD builder makes its reference model without a database; the pool's GPU check must still apply."""
+    import json
+
+    from aisim_core.sdk.engine import compile_engine
+    from aisim_core.sdk.errors import InvalidEngineConfigurationError
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    document = _load_pre_downloaded_hf_config("Qwen/Qwen3-30B-A3B")
+    document["quantization_config"] = {"quant_method": "mxfp8", "weight_block_size": [1, 32]}
+    (tmp_path / "config.json").write_text(json.dumps(document))
+    pool = dict(afd_pool_role=role, tp_size=2, moe_ep_size=2)
+    with pytest.raises(InvalidEngineConfigurationError, match="only on SM100-family GPUs; on SM90, sglang"):
+        compile_engine(str(tmp_path), "h100_sxm", "sglang", None, **pool)
+    assert compile_engine(str(tmp_path), "b200_sxm", "sglang", None, **pool)
