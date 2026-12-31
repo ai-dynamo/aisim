@@ -44,6 +44,20 @@ Licensed under Apache-2.0; the full license is included here as `LICENSE`.
 Modified for AISim's standalone per-operator timing and parquet rows. Serving
 implementations are imported from the pinned runtime, not vendored.
 
+## vLLM Nemotron Shortcut collector boundaries
+
+`collector/vllm/collect_gdp.py`, `collect_nvsa_module.py`, and
+`collect_nemotron_shortcut_moe.py` adapt invocation, the GDP prefill glue, the
+SDSA tensor-parallel prefill split, and synthetic cache and metadata setup from
+vLLM `v0.35.0` at commit `4cc0dd4cb95e7cbe783e2532778520cfda95b914`, including
+`vllm/models/nemotron_shortcut/nvidia/{gdp.py,sdsa/attention.py,sdsa/prefill.py,sdsa/backend.py,moe/layer.py,moe/experts.py}`:
+https://github.com/vllm-project/vllm/tree/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/models/nemotron_shortcut/nvidia
+
+Copyright contributors to the vLLM project. Licensed under Apache-2.0:
+https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/LICENSE
+Modified for AISim's standalone per-operator timing and parquet rows. Serving
+implementations are imported from the pinned runtime, not vendored.
+
 ## NVIDIA Agent Skills CI request workflow
 
 The repository-root `.github/workflows/request-nvskills-ci.yml` is a modified

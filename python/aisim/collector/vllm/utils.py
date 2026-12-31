@@ -41,7 +41,14 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec, get_kv_quant_mode
+from vllm.v1.kv_cache_interface import get_kv_quant_mode
+
+try:
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+except ImportError:
+    # vLLM 0.35.0 has neither class. Its collectors import this module but build no standard spec; the attention
+    # collectors that call create_standard_kv_cache_spec run on releases that have both.
+    FullAttentionSpec = SlidingWindowSpec = None
 
 # Constructor surface of the runtime's own CommonAttentionMetadata. The
 # per-row CPU fields it carries moved between releases (0.24/0.25 store
@@ -192,7 +199,7 @@ _MODEL_WINDOW = object()
 
 def create_standard_kv_cache_spec(
     vllm_config: VllmConfig, use_fp8_kv_cache: bool = False, *, sliding_window=_MODEL_WINDOW
-) -> FullAttentionSpec | SlidingWindowSpec:
+) -> "FullAttentionSpec | SlidingWindowSpec":
     """Create the KV-cache spec used by vLLM's production attention layer.
 
     ``sliding_window`` is the layer's window, None for full attention; left

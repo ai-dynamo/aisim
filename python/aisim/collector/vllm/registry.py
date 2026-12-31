@@ -9,9 +9,42 @@ Only add a versioned route when the manifest intentionally supports multiple
 live framework APIs for the same op.
 """
 
-from collector.registry_types import OpEntry, PerfFile
+from collector.registry_types import OpEntry, PerfFile, VersionRoute
 
 REGISTRY: list[OpEntry] = [
+    # Nemotron Shortcut native ops: model-scoped runtime (framework_manifest.yaml models), like the TRT-LLM entries.
+    OpEntry(
+        op="gdp",
+        versions=(VersionRoute("0.35.0", "collector.vllm.collect_gdp"),),
+        get_func="get_gdp_test_cases",
+        run_func="run_gdp_torch",
+        perf_filename=PerfFile.GDP,
+        unverified_sms=(100,),
+    ),
+    OpEntry(
+        op="nvsa_context_module",
+        versions=(VersionRoute("0.35.0", "collector.vllm.collect_nvsa_module"),),
+        get_func="get_nvsa_context_module_test_cases",
+        run_func="run_nvsa_module_worker",
+        perf_filename=PerfFile.NVSA_CONTEXT_MODULE,
+        unverified_sms=(100,),
+    ),
+    OpEntry(
+        op="nvsa_generation_module",
+        versions=(VersionRoute("0.35.0", "collector.vllm.collect_nvsa_module"),),
+        get_func="get_nvsa_generation_module_test_cases",
+        run_func="run_nvsa_module_worker",
+        perf_filename=PerfFile.NVSA_GENERATION_MODULE,
+        unverified_sms=(100,),
+    ),
+    OpEntry(
+        op="nemotron_shortcut_moe",
+        versions=(VersionRoute("0.35.0", "collector.vllm.collect_nemotron_shortcut_moe"),),
+        get_func="get_nemotron_shortcut_moe_test_cases",
+        run_func="run_nemotron_shortcut_moe",
+        perf_filename=PerfFile.MOE,
+        unverified_sms=(100,),
+    ),
     OpEntry(
         op="gemm",
         module="collector.vllm.collect_gemm",

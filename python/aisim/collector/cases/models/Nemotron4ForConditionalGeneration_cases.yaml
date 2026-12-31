@@ -61,3 +61,8 @@ framework_specific_op_cases:
     nvsa_context_module: {cases: all}
     nvsa_generation_module: {cases: all}
     nemotron_shortcut_moe: {cases: all}
+  vllm:
+    gdp: {cases: all}
+    nvsa_context_module: {cases: all}
+    nvsa_generation_module: {cases: all}
+    nemotron_shortcut_moe: {cases: all}
