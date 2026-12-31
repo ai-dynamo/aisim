@@ -297,8 +297,10 @@ pub struct EnginePassResult {
     /// its forward runs, with or without an output; see
     /// [`Scheduler::resolve_pass`].
     pub committed_requests: Vec<Uuid>,
-    /// Requests that the forward this pass observes ran or kept KV for
-    /// (SGLang host loop); empty otherwise.
+    /// Requests that the forward this pass observes ran or kept KV for,
+    /// where `committed_requests` does not say so: under the SGLang host loop
+    /// those of the previous launch, and under vLLM, whose pass observes its
+    /// own forward, the recomputed chunks that sample nothing.
     pub(crate) observed_requests: Vec<Uuid>,
     /// When the pass's forward ends.
     pub end_ms: f64,

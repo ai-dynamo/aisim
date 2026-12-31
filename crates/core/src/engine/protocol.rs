@@ -604,9 +604,8 @@ pub struct PendingPass {
     pub(crate) started_at_ms: f64,
     pub(crate) end_without_selection_ms: Option<f64>,
     pub(crate) effects: PassCompletionEffects,
-    /// Requests that the forward this pass observes ran or kept KV for
-    /// (SGLang host loop). The rank accounts for a cancelled one until the
-    /// pass completes.
+    /// See `EnginePassResult::observed_requests`. The rank accounts for a
+    /// cancelled one until the pass completes.
     pub(crate) observed_requests: Vec<Uuid>,
 }
 

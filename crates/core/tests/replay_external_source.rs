@@ -4006,3 +4006,60 @@ fn a_host_loop_disagg_prefill_cancellation_waits_for_observation_before_quiescen
         "disagg prefill host-loop cancellation must wait until observation at 40 ms, got {quiescent_ms}"
     );
 }
+
+/// Request 3 has 13 prompt tokens and is preempted with three outputs. It is
+/// readmitted with 12 cached tokens and computes the other four beside
+/// request 2, whose outputs date the passes: its last prompt token in the
+/// 0.75 ms pass that ends at 11.75, tokens 13 and 14 in the 0.25 ms pass that
+/// ends at 12, and token 15, which samples its last output, at 12.25. The
+/// middle chunk samples nothing, and its pass still runs the request.
+#[rstest::rstest]
+#[case::prompt_chunk(11.5, 11.75)]
+#[case::chunk_of_earlier_outputs(11.875, 12.0)]
+#[case::between_two_passes(12.0, 12.0)]
+#[case::sampling_chunk(12.125, 12.25)]
+fn a_request_cancelled_while_it_recomputes_waits_for_the_pass_that_runs_it(
+    #[case] cancel_at_ms: f64,
+    #[case] quiescent_ms: f64,
+) {
+    let replay = spec_with(Backend::Vllm, false, 1, 0.5, |rank| {
+        rank.enable_prefix_caching = true;
+        rank.num_gpu_blocks = 7;
+        rank.max_num_batched_tokens = 3;
+        rank.timing_model = TimingModelConfig::Fixed {
+            prefill_ms: 0.5,
+            decode_ms: 0.25,
+        };
+    });
+    let request = |ordinal, input_tokens: u32, output_tokens| DirectRequest {
+        tokens: (0..input_tokens).collect(),
+        ..direct_request(ordinal, output_tokens, None)
+    };
+    let source = Canceller::default()
+        .submit(5.5, request(1, 12, 11))
+        .submit(6.0, request(2, 7, 9))
+        .submit(6.5, request(3, 13, 4))
+        .cancel(cancel_at_ms, [3]);
+    let log = source.log();
+    let report = run_external(replay, source).unwrap();
+
+    let log = log.borrow();
+    let tokens = |ordinal| -> Vec<f64> {
+        let of_request = log.tokens.iter().filter(|(id, _)| *id == ordinal);
+        of_request.map(|(_, at_ms)| *at_ms).collect()
+    };
+    // The state under test: preempted once after three outputs, with request
+    // 2 decoding in each of the three passes.
+    assert_eq!(record(&report, 3).readmission_count, 1);
+    assert_eq!(tokens(3), [9.0, 9.25, 9.5]);
+    assert!(tokens(2).ends_with(&[11.75, 12.0, 12.25]));
+    assert!(
+        log.terminals
+            .contains(&(3, cancel_at_ms, ReplayTerminalStatus::Canceled))
+    );
+    assert!(
+        log.quiescent.contains(&(3, quiescent_ms)),
+        "{:?}",
+        log.quiescent
+    );
+}
