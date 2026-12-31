@@ -637,11 +637,18 @@ impl FpmForwardOp {
                 "batch_size must be a positive integer",
             ));
         }
+        let token_bounds = match cell.prefill_cuda_graph_max_tokens {
+            Some(limit) if tokens > f64::from(limit) => (limit.saturating_add(1), u32::MAX),
+            Some(limit) => (0, limit),
+            None => (0, u32::MAX),
+        };
         if let Some((curve, value)) = cell
             .direct_prefill
             .get(&(batch as u32, kv as u32))
             .filter(|_| kv == (kv as u32) as f64)
-            .and_then(|curve| direct_curve_value(curve, tokens).map(|value| (curve, value)))
+            .and_then(|curve| {
+                direct_curve_value_in_range(curve, tokens, token_bounds).map(|value| (curve, value))
+            })
         {
             let support = direct_curve_support(curve, tokens, |token| {
                 fpm_coordinates(self.phase, &[batch, token, kv])
@@ -657,7 +664,8 @@ impl FpmForwardOp {
             .direct_prefill
             .range((batch as u32, 0)..=(batch as u32, u32::MAX))
             .filter_map(|(&(.., site_kv), curve)| {
-                direct_curve_value(curve, tokens).map(|value| (site_kv, value))
+                direct_curve_value_in_range(curve, tokens, token_bounds)
+                    .map(|value| (site_kv, value))
             })
             .collect();
         // The map orders sites by KV. Direct interpolation uses the nearest
@@ -668,7 +676,7 @@ impl FpmForwardOp {
             .find(|&&(site_kv, _)| (site_kv as f64) < kv);
         let upper = covered.iter().find(|&&(site_kv, _)| (site_kv as f64) > kv);
         let Some((&(lo, lo_ms), &(hi, hi_ms))) = lower.zip(upper) else {
-            return self.resolve_direct_prefill_kv_first(cell, coords);
+            return self.resolve_direct_prefill_kv_first(cell, coords, token_bounds);
         };
         let weight = (kv - lo as f64) / (hi as f64 - lo as f64);
         let latency = lo_ms + (hi_ms - lo_ms) * weight;
@@ -701,16 +709,22 @@ impl FpmForwardOp {
         &self,
         cell: &FpmForwardCell,
         coords: &[f64],
+        (min_tokens, max_tokens): (u32, u32),
     ) -> Result<(PerformanceResult, DirectFpmResolution), AicError> {
         let (batch, tokens, kv) = (coords[0], coords[1], coords[2]);
         let unsupported = || {
-            self.direct_coverage_err(
-                cell,
-                coords,
-                "no same-batch, two-sided measured support in either token-first or KV-first interpolation",
-            )
+            let reason = if let Some(limit) = cell.prefill_cuda_graph_max_tokens {
+                format!(
+                    "no same-batch, two-sided measured support on the query's side of the prefill CUDA Graph boundary ({limit} tokens)"
+                )
+            } else {
+                "no same-batch, two-sided measured support in either token-first or KV-first interpolation".into()
+            };
+            self.direct_coverage_err(cell, coords, &reason)
         };
-        let Some(token_key) = direct_axis(tokens) else {
+        let Some(token_key) =
+            direct_axis(tokens).filter(|key| (min_tokens..=max_tokens).contains(key))
+        else {
             return Err(unsupported());
         };
         // A collection's maximum KV can differ at each measured token count.
@@ -723,7 +737,7 @@ impl FpmForwardOp {
             direct_curve_value(curve, kv).map(|latency| (row_tokens, latency))
         };
         let (lo, lo_ms) = rows
-            .range((batch_key, 0)..=(batch_key, token_key))
+            .range((batch_key, min_tokens)..=(batch_key, token_key))
             .rev()
             .find_map(covered)
             .ok_or_else(unsupported)?;
@@ -733,7 +747,7 @@ impl FpmForwardOp {
             let (hi, hi_ms) = rows
                 .range((
                     std::ops::Bound::Excluded((batch_key, lo)),
-                    std::ops::Bound::Included((batch_key, u32::MAX)),
+                    std::ops::Bound::Included((batch_key, max_tokens)),
                 ))
                 .find_map(covered)
                 .ok_or_else(unsupported)?;
@@ -1226,12 +1240,28 @@ fn direct_curve_support(
 /// Exact lookup or raw linear interpolation strictly inside one measured
 /// curve. There is deliberately no callback, boundary hold, or SOL input.
 fn direct_curve_value(curve: &BTreeMap<u32, f64>, coordinate: f64) -> Option<f64> {
-    let (&lo, &lo_ms) = curve.range(..=direct_axis(coordinate)?).next_back()?;
-    if coordinate == lo as f64 {
+    direct_curve_value_in_range(curve, coordinate, (0, u32::MAX))
+}
+
+/// Resolve a curve using only measurements within the allowed coordinate range.
+fn direct_curve_value_in_range(
+    curve: &BTreeMap<u32, f64>,
+    coordinate: f64,
+    (min, max): (u32, u32),
+) -> Option<f64> {
+    let key = direct_axis(coordinate)?;
+    if key < min || coordinate > f64::from(max) {
+        return None;
+    }
+    let (&lo, &lo_ms) = curve.range(min..=key).next_back()?;
+    if coordinate == f64::from(lo) {
         return Some(lo_ms);
     }
     let (&hi, &hi_ms) = curve
-        .range((std::ops::Bound::Excluded(lo), std::ops::Bound::Unbounded))
+        .range((
+            std::ops::Bound::Excluded(lo),
+            std::ops::Bound::Included(max),
+        ))
         .next()?;
     Some(direct_lerp((lo, lo_ms), (hi, hi_ms), coordinate))
 }
@@ -1437,6 +1467,81 @@ mod tests {
                     1.0
                 );
             }
+        }
+    }
+
+    #[test]
+    fn direct_prefill_graph_boundary_keeps_exact_and_same_side_support() {
+        use crate::perf_database::fpm_forward::tests::{RowSpec, write_pair_with};
+        let rows = [
+            (1, 400, 0, 4.0),
+            (1, 512, 0, 16.0),
+            (1, 528, 0, 32.0),
+            (1, 640, 0, 48.0),
+            (1, 400, 8, 8.0),
+            (1, 512, 8, 20.0),
+            (1, 528, 8, 36.0),
+            (1, 640, 8, 52.0),
+            (2, 400, 0, 4.0),
+            (2, 400, 16, 8.0),
+            (2, 512, 8, 16.0),
+            (2, 512, 16, 20.0),
+        ]
+        .into_iter()
+        .map(
+            |(batch_size, total_prefill_tokens, total_kv_read_tokens, latency_ms)| RowSpec {
+                workload_kind: "prefill",
+                batch_size,
+                total_prefill_tokens,
+                total_kv_read_tokens,
+                latency_ms,
+                ..Default::default()
+            },
+        )
+        .collect::<Vec<_>>();
+        let tmp = tempfile::tempdir().unwrap();
+        write_pair_with(tmp.path(), &rows, |metadata| {
+            metadata.insert("prefill_cuda_graph_max_tokens".into(), 512.into());
+        });
+        let db = db_with_pair(tmp.path());
+        let mut prefill = op(FpmPhase::Prefill);
+        let untagged = tempfile::tempdir().unwrap();
+        write_pair(untagged.path(), &rows);
+        let untagged_db = db_with_pair(untagged.path());
+        let across_boundary = [1.0, 520.0, 0.0];
+        assert_eq!(
+            prefill.query_totals(&db, &across_boundary).unwrap(),
+            prefill
+                .query_totals(&untagged_db, &across_boundary)
+                .unwrap()
+        );
+        prefill.interpolation = FpmInterpolation::Direct;
+        // The 456-token midpoint of 400/512 is 10 ms at KV=0 and 14
+        // ms at KV=8. KV=4 is halfway between them. The 584-token
+        // midpoint of 528/640 is 40 ms at KV=0.
+        for (coords, expected) in [
+            ([1.0, 512.0, 0.0], 16.0),
+            ([1.0, 528.0, 0.0], 32.0),
+            ([1.0, 456.0, 0.0], 10.0),
+            ([1.0, 456.0, 4.0], 12.0),
+            ([1.0, 584.0, 0.0], 40.0),
+            // KV-first: at KV=8, 400 tokens cost 6 ms and 512 cost
+            // 16 ms. Token-first cannot bracket KV=8 at 456 tokens.
+            ([2.0, 456.0, 8.0], 11.0),
+        ] {
+            assert_eq!(
+                prefill.query_totals(&db, &coords).unwrap().latency_ms,
+                expected
+            );
+        }
+        for kv in [0.0, 4.0, 8.0] {
+            let error = prefill.query_totals(&db, &[1.0, 520.0, kv]).unwrap_err();
+            assert!(matches!(error, AicError::FpmQueryUnsupported(_)));
+            assert!(
+                error
+                    .to_string()
+                    .contains("prefill CUDA Graph boundary (512 tokens)")
+            );
         }
     }
 

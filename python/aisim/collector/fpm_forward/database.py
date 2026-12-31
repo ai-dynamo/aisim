@@ -924,6 +924,39 @@ def _validate_power_rows(rows: list[dict[str, Any]], policy: str) -> None:
             raise ValueError("schema-8 FPM power_w must be null or finite and greater than zero")
 
 
+def _json_uint(value: Any) -> int | None:
+    """Accept a nonnegative integral JSON number the way Rust `json_uint` does.
+
+    Bools are not integers here. An integral float is accepted because the
+    loader compares sidecar numbers by value, then the value is saturated to ``u64``.
+    """
+    if type(value) is int:
+        return value if value >= 0 else None
+    if type(value) is not float or not math.isfinite(value) or value < 0 or value != math.trunc(value):
+        return None
+    # `u64::MAX as f64` is 2**64; `f as u64` saturates at u64::MAX.
+    if value > 2**64:
+        return None
+    return min(int(value), 2**64 - 1)
+
+
+def _declared_prefill_cuda_graph_max_tokens(metadata: dict[str, Any], backend: str) -> int | None:
+    """Return the declared vLLM prefill capture limit, or None when the key is absent.
+
+    This is the Rust sidecar contract. Key presence is distinct from JSON null:
+    ``dict.get`` collapses both to None, and treating null as absent would drop
+    the boundary on republish. A present value must be a positive ``u32`` on vLLM.
+    """
+    if "prefill_cuda_graph_max_tokens" not in metadata:
+        return None
+    if backend != "vllm":
+        raise ValueError("FPM prefill_cuda_graph_max_tokens requires backend=vllm")
+    value = _json_uint(metadata["prefill_cuda_graph_max_tokens"])
+    if value is None or value == 0 or value > 0xFFFFFFFF:
+        raise ValueError("FPM prefill_cuda_graph_max_tokens must be a positive integer")
+    return value
+
+
 def validate_formal_database_commit(
     parquet_path: Path,
     metadata_path: Path,
@@ -972,6 +1005,7 @@ def validate_formal_database_commit(
         raise ValueError(f"FPM database commit record does not match the frozen plan: {mismatches}")
     if payload.get("parquet_sha256") != _sha256(parquet_path):
         raise ValueError(f"FPM database does not match its commit record: {parquet_path}")
+    _declared_prefill_cuda_graph_max_tokens(payload, plan.backend)
 
     try:
         import pyarrow.parquet as pq
@@ -1276,6 +1310,7 @@ def write_formal_database(
     lock_path = destination / ".fpm_forward_perf.lock"
     with _publication_lock(lock_path):
         merged = []
+        prefill_graph_limit = None
         if parquet_path.exists():
             # The metadata sidecar is the commit record of the last successful
             # publication: refuse to merge onto a parquet whose bytes it does
@@ -1308,6 +1343,8 @@ def write_formal_database(
                 raise ValueError(
                     "cannot merge FPM profiles with different TGP contracts; publish to a clean destination"
                 )
+            # Reject a malformed limit before either published file is replaced.
+            prefill_graph_limit = _declared_prefill_cuda_graph_max_tokens(committed, plan.backend)
             existing_rows = table.to_pylist()
             if cap_aware:
                 _validate_tgp_rows(existing_rows, tgp_limits, require_baselines=True)
@@ -1370,6 +1407,19 @@ def write_formal_database(
                 "identity; database left unchanged"
             )
             return parquet_path, metadata_path, tuple(skipped_cells)
+        # The sidecar declares one capture limit for every prefill row. The plan hash covers the capture
+        # settings, so prefill rows of another plan cannot be assumed to share it.
+        if prefill_graph_limit is not None:
+            published, incoming = (
+                {row["source_plan_sha256"] for row in group if row["workload_kind"] == "prefill"}
+                for group in (merged, rows)
+            )
+            if not incoming <= published:
+                raise ValueError(
+                    "cannot merge prefill rows from another collection plan into an FPM profile that declares "
+                    f"prefill_cuda_graph_max_tokens={prefill_graph_limit}. Publish to a clean destination: "
+                    f"{parquet_path}"
+                )
         if powered:
             for row in [*merged, *rows]:
                 row.setdefault("power_w", None)
@@ -1449,6 +1499,8 @@ def write_formal_database(
             }
             if cap_aware:
                 metadata["tgp_limits"] = tgp_limits
+            if prefill_graph_limit is not None:
+                metadata["prefill_cuda_graph_max_tokens"] = prefill_graph_limit
             _validate_median_publication(metadata, merged, plan.backend)
             dense_cells = sorted(
                 {

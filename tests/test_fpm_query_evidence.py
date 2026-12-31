@@ -230,6 +230,40 @@ def test_detailed_coverage_retains_mixed_baseline_and_unsupported_queries(profil
     }
 
 
+@pytest.mark.parametrize("has_same_regime_point", [False, True])
+def test_mixed_prefill_honors_declared_graph_boundary(profile, evidence_systems, has_same_regime_point):
+    path = Path(evidence_systems) / "data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
+    meta_path = path.with_suffix(".metadata.json")
+    metadata = json.loads(meta_path.read_text())
+    metadata["prefill_cuda_graph_max_tokens"] = 6
+    if has_same_regime_point:
+        rows = pq.read_table(path).to_pylist()
+        rows.extend(
+            {**row, "total_prefill_tokens": 7, "latency_ms": 14.0}
+            for row in list(rows)
+            if row["workload_kind"] == "prefill"
+            and row["total_prefill_tokens"] == 4
+            and row["total_kv_read_tokens"] == 0
+        )
+        pq.write_table(pa.Table.from_pylist(rows), path)
+        metadata.update(row_count=len(rows), parquet_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    meta_path.write_text(json.dumps(metadata))
+    model = RustForwardPassPerfModel.best_available(canonical(profile, evidence_systems))
+    assert model.estimate_forward_pass_time_ms(prefill()) == 10.0
+    mixed = {"scheduled_requests": {**prefill()["scheduled_requests"], **decode()["scheduled_requests"]}}
+    if has_same_regime_point:
+        result = model.estimate_forward_pass_detailed(mixed)
+        # Four prefill plus three decode tokens select the 14 ms observation.
+        # The decode increment remains 23 - 15 = 8 ms.
+        assert result["latency_ms"] == 22.0
+        query = result["ranks"][0]["queries"][0]
+        assert query["resolution"] == "exact_lookup"
+        assert query["query"]["total_prefill_tokens"] == 7
+    else:
+        with pytest.raises(Exception, match="CUDA Graph boundary"):
+            model.estimate_forward_pass_time_ms(mixed)
+
+
 def test_mixed_baseline_rank_max_correction_and_clamp(profile, evidence_systems):
     model = RustForwardPassPerfModel.best_available(canonical(profile, evidence_systems))
     mixed = {"scheduled_requests": {**prefill()["scheduled_requests"], **decode()["scheduled_requests"]}}

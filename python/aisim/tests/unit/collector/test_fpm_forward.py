@@ -3094,6 +3094,116 @@ def test_formal_database_uses_schema_v7_and_rejects_conflicts(tmp_path):
         write_formal_database(plan, conflicting, systems_root=tmp_path / "systems")
 
 
+def _seal_prefill_graph_limit(metadata, value):
+    committed = json.loads(metadata.read_text())
+    committed["prefill_cuda_graph_max_tokens"] = value
+    metadata.write_text(json.dumps(committed))
+    return committed
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [0, -1, 512.5, "512", None, 2**32, True],
+    ids=["zero", "negative", "fraction", "string", "null", "above-u32", "bool"],
+)
+def test_formal_database_rejects_malformed_prefill_graph_limit(tmp_path, bad_value):
+    """Commit validation and republish use the Rust sidecar contract.
+
+    Explicit null must not disappear on republish: that would drop the boundary.
+    Rejection happens before either published file changes.
+    """
+
+    plan, cell, cell_dir = _synthetic_plan_and_cell(tmp_path)
+    rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    systems_root = tmp_path / "systems"
+    parquet, metadata, _skipped = write_formal_database(plan, rows, systems_root=systems_root)
+    _seal_prefill_graph_limit(metadata, bad_value)
+    published = parquet.read_bytes(), metadata.read_bytes()
+
+    with pytest.raises(ValueError, match="must be a positive integer"):
+        validate_formal_database_commit(parquet, metadata, plan)
+    with pytest.raises(ValueError, match="must be a positive integer"):
+        write_formal_database(plan, rows, systems_root=systems_root)
+    assert (parquet.read_bytes(), metadata.read_bytes()) == published
+
+
+@pytest.mark.parametrize("bad_value", [0, None, "512", 512], ids=["zero", "null", "string", "positive"])
+def test_formal_database_prefill_graph_limit_requires_vllm(tmp_path, bad_value):
+    """The synthetic artifact is vLLM-shaped; the published backend is what the loader checks."""
+    plan, cell, cell_dir = _synthetic_plan_and_cell(tmp_path)
+    rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    plan.backend = "sglang"
+    rows = [{**row, "backend": "sglang"} for row in rows]
+    systems_root = tmp_path / "systems"
+    parquet, metadata, _skipped = write_formal_database(plan, rows, systems_root=systems_root)
+    _seal_prefill_graph_limit(metadata, bad_value)
+    published = parquet.read_bytes(), metadata.read_bytes()
+
+    with pytest.raises(ValueError, match="requires backend=vllm"):
+        validate_formal_database_commit(parquet, metadata, plan)
+    with pytest.raises(ValueError, match="requires backend=vllm"):
+        write_formal_database(plan, rows, systems_root=systems_root)
+    assert (parquet.read_bytes(), metadata.read_bytes()) == published
+
+
+@pytest.mark.parametrize("limit", [512, 2**32 - 1, 512.0], ids=["int", "u32-max", "integral-float"])
+def test_formal_database_accepts_positive_u32_prefill_graph_limit(tmp_path, limit):
+    plan, cell, cell_dir = _synthetic_plan_and_cell(tmp_path)
+    rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    systems_root = tmp_path / "systems"
+    parquet, metadata, _skipped = write_formal_database(plan, rows, systems_root=systems_root)
+    _seal_prefill_graph_limit(metadata, limit)
+
+    commit = validate_formal_database_commit(parquet, metadata, plan)
+    assert commit["prefill_cuda_graph_max_tokens"] == limit
+
+    write_formal_database(plan, rows, systems_root=systems_root)
+    assert json.loads(metadata.read_text())["prefill_cuda_graph_max_tokens"] == int(limit)
+
+
+def test_formal_database_republish_keeps_declared_prefill_graph_limit(tmp_path):
+    plan, cell, cell_dir = _synthetic_plan_and_cell(tmp_path)
+    rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    systems_root = tmp_path / "systems"
+    _parquet, metadata, _skipped = write_formal_database(plan, rows, systems_root=systems_root)
+    committed = json.loads(metadata.read_text())
+    assert "prefill_cuda_graph_max_tokens" not in committed
+
+    committed["prefill_cuda_graph_max_tokens"] = 512
+    metadata.write_text(json.dumps(committed))
+    write_formal_database(plan, rows, systems_root=systems_root)
+    assert json.loads(metadata.read_text())["prefill_cuda_graph_max_tokens"] == 512
+
+
+def test_formal_database_declared_prefill_graph_limit_refuses_another_prefill_plan(tmp_path):
+    plan, cell, cell_dir = _synthetic_plan_and_cell(tmp_path)
+    rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    systems_root = tmp_path / "systems"
+    parquet, metadata, _skipped = write_formal_database(plan, rows, systems_root=systems_root)
+    committed = json.loads(metadata.read_text())
+    committed["prefill_cuda_graph_max_tokens"] = 512
+    metadata.write_text(json.dumps(committed))
+    published = parquet.read_bytes(), metadata.read_bytes()
+
+    # A 640-token capture limit gives the plan another hash; its 600-token row ran in a graph.
+    other = {
+        **rows[0],
+        "cell_id": "fpm-test-640",
+        "source_plan_sha256": "plan-sha-640",
+        "total_prefill_tokens": 600,
+    }
+    with pytest.raises(ValueError, match="prefill rows from another collection plan"):
+        write_formal_database(plan, [other], systems_root=systems_root)
+    assert (parquet.read_bytes(), metadata.read_bytes()) == published
+
+    # The limit does not apply to decode rows, which may come from their own plan.
+    decode = {**other, "workload_kind": "decode", "total_prefill_tokens": 0}
+    write_formal_database(plan, [decode], systems_root=systems_root)
+    merged = json.loads(metadata.read_text())
+    assert merged["row_count"] == len(rows) + 1
+    assert merged["prefill_cuda_graph_max_tokens"] == 512
+
+
 def test_formal_database_first_publisher_wins_on_rerun_overlap(tmp_path):
     """A cell republished under a different run identity is skipped whole
     (first publisher wins, sealed rows never mixed or overwritten) while the
