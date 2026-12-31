@@ -11,6 +11,7 @@ import math
 import re
 import shlex
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -85,14 +86,20 @@ def _requested_scheduling(flags: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def _effective_launch(plan: FPMCollectionPlan, cell_dir: Path) -> dict[str, Any]:
-    """Read the generator's literal argv array; never evaluate archived shell."""
+def _effective_launch(plan: FPMCollectionPlan, cell_dir: Path, *, argv: Sequence[str] | None = None) -> dict[str, Any]:
+    """Read the flags of the engine's frozen launch; never evaluate archived shell.
+
+    Without ``argv`` they are read from the generator's literal argv array in ``run.sh``. ``argv`` holds the
+    arguments that a rank result of the self-benchmark contract records (``engine.argv``), which the validation
+    of the cell has held to the record of the launch: they are read in the place of ``run.sh``. Everything else
+    is held either way: the files of the launch, the archived deployment inputs and the model path.
+    """
     try:
         for name in ("fpm_env.sh", "collector-runtime-env.sh"):
             (cell_dir / name).read_bytes()
         deployment = json.loads((cell_dir.parent.parent / "generator-overrides.json").read_text())
         request = json.loads((cell_dir / "generator-request.json").read_text())
-        script = (cell_dir / "run.sh").read_text()
+        script = (cell_dir / "run.sh").read_text() if argv is None else ""
     except FileNotFoundError as error:
         raise _MissingExecutionEvidence(f"frozen generated launch is missing: {error.filename}") from error
     if not isinstance(deployment, dict):
@@ -118,12 +125,13 @@ def _effective_launch(plan: FPMCollectionPlan, cell_dir: Path) -> dict[str, Any]
         raise ValueError("generated ServiceConfig must be an object")
     if service.get("model_path") != expected_model:
         raise ValueError("generated model path differs from the plan and its explicit checkpoint mount")
-    commands = re.findall(r"^engine_command=\((.*)\)$", script, re.MULTILINE)
-    if len(commands) != 1:
-        raise _MissingExecutionEvidence("frozen launch does not contain one literal generated engine_command array")
-    argv = shlex.split(commands[0])
-    if argv[:3] != ["python3", "-m", "dynamo.vllm"]:
-        raise _MissingExecutionEvidence("frozen launch uses an unsupported engine command")
+    if argv is None:
+        commands = re.findall(r"^engine_command=\((.*)\)$", script, re.MULTILINE)
+        if len(commands) != 1:
+            raise _MissingExecutionEvidence("frozen launch does not contain one literal generated engine_command array")
+        argv = shlex.split(commands[0])
+        if argv[:3] != ["python3", "-m", "dynamo.vllm"]:
+            raise _MissingExecutionEvidence("frozen launch uses an unsupported engine command")
     # The current generator emits one shell-quoted token per argument. Read
     # only these literal tokens, including argparse's --option=value form.
     flags = {}
@@ -147,6 +155,42 @@ def _effective_launch(plan: FPMCollectionPlan, cell_dir: Path) -> dict[str, Any]
     return flags
 
 
+def _pinned_hub_snapshot_commit(expected: object, observed: object, revisions: set[Any]) -> str | None:
+    """Return the commit of ``observed`` when it is the Hub cache snapshot of ``expected`` at the source pins.
+
+    Offline vLLM replaces the Hub ID with its cached snapshot directory
+    (``.../models--<org>--<name>/snapshots/<commit>``). The directory must name
+    the full repository identity, and its immutable commit must equal every
+    source pin, of which there must be at least one. Anything else, an
+    arbitrary local alias included, gives ``None``. This is not a weight hash.
+    """
+    if not isinstance(expected, str) or not isinstance(observed, str):
+        return None
+    if (
+        re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*", expected) is None
+        or "--" in expected
+        or ".." in expected
+        or any(part.endswith((".", "-", ".git")) for part in expected.split("/"))
+    ):
+        return None
+    path = PurePosixPath(observed)
+    if path.anchor != "/" or str(path) != observed or ".." in path.parts or "\\" in observed or "\x00" in observed:
+        return None
+    if len(path.parts) < 4 or path.parts[-3:-1] != (f"models--{expected.replace('/', '--')}", "snapshots"):
+        return None
+    commit = path.name
+    if re.fullmatch(r"[0-9a-fA-F]{40}", commit) is None or not revisions:
+        return None
+    if any(
+        not isinstance(revision, str)
+        or re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None
+        or revision.lower() != commit.lower()
+        for revision in revisions
+    ):
+        return None
+    return commit
+
+
 def _matches_pinned_hub_snapshot(
     expected: str, model: dict[str, Any], revisions: set[Any], native_model: dict[str, Any] | None = None
 ) -> bool:
@@ -156,28 +200,8 @@ def _matches_pinned_hub_snapshot(
     Require its full repository identity and immutable commit to agree with
     both the source pins and the loaded config; this is not a weight hash.
     """
-    if (
-        re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*", expected) is None
-        or "--" in expected
-        or ".." in expected
-        or any(part.endswith((".", "-", ".git")) for part in expected.split("/"))
-    ):
-        return False
-    observed = model["model"]
-    path = PurePosixPath(observed)
-    if path.anchor != "/" or str(path) != observed or ".." in path.parts or "\\" in observed or "\x00" in observed:
-        return False
-    if len(path.parts) < 4 or path.parts[-3:-1] != (f"models--{expected.replace('/', '--')}", "snapshots"):
-        return False
-    commit = path.name
-    if re.fullmatch(r"[0-9a-fA-F]{40}", commit) is None or not revisions:
-        return False
-    if any(
-        not isinstance(revision, str)
-        or re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None
-        or revision.lower() != commit.lower()
-        for revision in revisions
-    ):
+    commit = _pinned_hub_snapshot_commit(expected, model["model"], revisions)
+    if commit is None:
         return False
     loaded = model.get("loaded_config_commit_hash")
     if loaded is not None:

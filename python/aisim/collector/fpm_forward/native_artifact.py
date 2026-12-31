@@ -70,6 +70,9 @@ class NativePointMeasurement:
     # Mean power per GPU (W) over the point's power window; None when the
     # window is unavailable, gated, or absent (schema-2 artifacts).
     power_w: float | None = None
+    # How many recorded samples each rank's time was reduced from, by rank, for a result of the self-benchmark
+    # contract (``estimate.sample_indices``). None for the rank artifacts of vLLM and TRT-LLM.
+    rank_sample_counts: tuple[tuple[int, int], ...] | None = None
 
 
 # Distinguishes "no artifact seen yet" from a legitimately absent (legacy)

@@ -1227,6 +1227,17 @@ _SEED_REGIMES = {
     (selfbench_contract.PHASE_DECODE, selfbench_contract.STATE_SYNTHETIC): "fake_fallback",
 }
 _SEED_REGIME_NOT_APPLICABLE = "not_applicable"
+# How a ``state_method`` starts that names the reason for which no cached state was prepared. The publication knows
+# such a word as a seed regime of its own (database.py ``aggregate_cell``).
+_SKIPPED_STATE = "skip:"
+
+
+def _seed_regime(row: Mapping[str, Any]) -> str:
+    """The word of ``NativePointMeasurement.kv_seed_regime`` for one row of a result."""
+    method = row["state_method"]
+    if method is not None and method.startswith(_SKIPPED_STATE):
+        return method
+    return _SEED_REGIMES.get((row["point"]["point_type"], row["state"]), _SEED_REGIME_NOT_APPLICABLE)
 
 
 def refusal(name: str, /, **values: Any) -> str:
@@ -1657,12 +1668,15 @@ def validate_collection(
     ``native_artifact._InvalidGlmMeasurement``: the files are there and contradict the cell, which fails the cell.
 
     The collection holds what a result has no key for, in the words the publication reads: the seed regime
-    of each point from the state of its row (``_SEED_REGIMES``), the points in the order of their ids, the
-    warm-up record of a decode cell (enabled and eligible, without a skip reason, with the method of
-    ``protocol.state.decode_context`` and the dataset record of ``protocol.content``), no execution mode and
+    of each point from the state of its row and from a method that says why no state was prepared
+    (``_seed_regime``), the points in the order of their ids, how many samples the time of each rank was reduced
+    from, the warm-up record of a decode cell, no execution mode and
     no input provenance, and the release and the attempt of the provenance file. The time of each rank of
     a point is the one the results name (``protocol.timing.metric``, one name for the ranks of a run, which
-    share a clock), and the collection carries that name (``measurement_metric``).
+    share a clock), and the collection carries that name (``measurement_metric``). The warm-up record is read
+    from ``protocol.state.decode_context`` and holds the dataset record of ``protocol.content``: it is enabled
+    unless the request asks for a synthetic context, its skip reason is the reason of the record, and the cell
+    was eligible where there is none.
 
     8. The power of each point, for a cell whose request asks for a power window. The contract has held
        that every step record of such a cell holds a power block and that no step record of any other cell
@@ -1827,7 +1841,7 @@ def validate_collection(
     measurements = []
     power_statuses: Counter[str] = Counter()
     for index in sorted(range(len(rows)), key=lambda index: rows[index]["point"]["benchmark_id"]):
-        point, state = rows[index]["point"], rows[index]["state"]
+        point = rows[index]["point"]
         power_w = None
         if power_window:
             try:
@@ -1846,8 +1860,12 @@ def validate_collection(
                 rank_wall_times=tuple(
                     (rank, float(payload["results"][index]["fpms"][0][metric])) for rank, payload in enumerate(payloads)
                 ),
-                kv_seed_regime=_SEED_REGIMES.get((point["point_type"], state), _SEED_REGIME_NOT_APPLICABLE),
+                kv_seed_regime=_seed_regime(rows[index]),
                 power_w=power_w,
+                rank_sample_counts=tuple(
+                    (rank, len(payload["results"][index]["fpms"][0]["estimate"]["sample_indices"]))
+                    for rank, payload in enumerate(payloads)
+                ),
             )
         )
     if power_statuses:
@@ -1863,11 +1881,12 @@ def validate_collection(
     kvwarm_meta = None
     if cell.workload_kind == contract.PHASE_DECODE:
         protocol = payloads[0]["protocol"]
+        context = protocol["state"]["decode_context"]
         kvwarm_meta = {
-            "enabled": True,
-            "warm_eligible": True,
-            "skip_reason": None,
-            "method": protocol["state"]["decode_context"]["method"],
+            "enabled": context["requested"] != contract.STATE_SYNTHETIC,
+            "warm_eligible": context["reason"] is None,
+            "skip_reason": context["reason"],
+            "method": context["method"],
         }
         if protocol["content"]["dataset"] is not None:
             kvwarm_meta["dataset"] = copy.deepcopy(protocol["content"]["dataset"])
