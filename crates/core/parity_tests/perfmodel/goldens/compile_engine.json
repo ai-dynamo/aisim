@@ -16,15 +16,15 @@
   "post_freeze_pins": {
     "chunked_prefill::ctx300_gen7_isl1000_osl64_prefix100::mixed_step": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "chunked_prefill::ctx512_gen4_isl4096_osl128_prefix0::mixed_step": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "chunked_prefill::ctx512_gen4_isl4096_osl128_prefix256::mixed_step": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "gpt-oss-20b-b200-trtllm-isl1024-osl2::decode_step": {
       "engine": "rust",
@@ -44,11 +44,11 @@
     },
     "imbalance_scale::decode_step": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "imbalance_scale::mixed_step": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "imbalance_scale::static_ctx": {
       "engine": "rust",
@@ -56,7 +56,7 @@
     },
     "imbalance_scale::static_gen": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "kimi-k25-b200-sglang-isl1024-osl2::decode_step": {
       "engine": "rust",
@@ -100,11 +100,11 @@
     },
     "minimax-m25-b200-sglang-isl1024-osl2::decode_step": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-sglang-isl1024-osl2::mixed_step": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-sglang-isl1024-osl2::static_ctx": {
       "engine": "rust",
@@ -112,15 +112,15 @@
     },
     "minimax-m25-b200-sglang-isl1024-osl2::static_gen": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-isl1024-osl2::decode_step": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-isl1024-osl2::mixed_step": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-isl1024-osl2::static_ctx": {
       "engine": "rust",
@@ -128,15 +128,15 @@
     },
     "minimax-m25-b200-vllm-isl1024-osl2::static_gen": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-sampled-prefix::decode_step": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-sampled-prefix::mixed_step": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-sampled-prefix::static_ctx": {
       "engine": "rust",
@@ -144,15 +144,15 @@
     },
     "minimax-m25-b200-vllm-sampled-prefix::static_gen": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m27-b200-vllm-isl1024-osl2::decode_step": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m27-b200-vllm-isl1024-osl2::mixed_step": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m27-b200-vllm-isl1024-osl2::static_ctx": {
       "engine": "rust",
@@ -160,7 +160,7 @@
     },
     "minimax-m27-b200-vllm-isl1024-osl2::static_gen": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "nemotron-nas-b200-trtllm-isl1024-osl2::decode_step": {
       "engine": "rust",
@@ -180,11 +180,11 @@
     },
     "qwen3-30b-a3b-b200-vllm-isl1024-osl2::decode_step": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-30b-a3b-b200-vllm-isl1024-osl2::mixed_step": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-30b-a3b-b200-vllm-isl1024-osl2::static_ctx": {
       "engine": "rust",
@@ -192,7 +192,7 @@
     },
     "qwen3-30b-a3b-b200-vllm-isl1024-osl2::static_gen": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "wideep_sglang::decode_step": {
       "engine": "rust",
@@ -236,17 +236,17 @@
     }
   },
   "references": {
-    "chunked_prefill::ctx300_gen7_isl1000_osl64_prefix100::mixed_step": 15.811718355912477,
-    "chunked_prefill::ctx512_gen4_isl4096_osl128_prefix0::mixed_step": 18.338490902779853,
-    "chunked_prefill::ctx512_gen4_isl4096_osl128_prefix256::mixed_step": 18.336432147571195,
+    "chunked_prefill::ctx300_gen7_isl1000_osl64_prefix100::mixed_step": 14.175394515912478,
+    "chunked_prefill::ctx512_gen4_isl4096_osl128_prefix0::mixed_step": 16.810338840855753,
+    "chunked_prefill::ctx512_gen4_isl4096_osl128_prefix256::mixed_step": 16.808280085647095,
     "gpt-oss-20b-b200-trtllm-isl1024-osl2::decode_step": 2.2270298932115926,
     "gpt-oss-20b-b200-trtllm-isl1024-osl2::mixed_step": 10.206298645119082,
     "gpt-oss-20b-b200-trtllm-isl1024-osl2::static_ctx": 9.951529172469153,
     "gpt-oss-20b-b200-trtllm-isl1024-osl2::static_gen": 2.2270214182081776,
-    "imbalance_scale::decode_step": 5.9005004591318695,
-    "imbalance_scale::mixed_step": 27.579518191968774,
+    "imbalance_scale::decode_step": 4.50922045913187,
+    "imbalance_scale::mixed_step": 26.188238191968775,
     "imbalance_scale::static_ctx": 25.52164525042353,
-    "imbalance_scale::static_gen": 5.90048075155658,
+    "imbalance_scale::static_gen": 4.50920075155658,
     "kimi-k25-b200-sglang-isl1024-osl2::decode_step": 6.005601741681347,
     "kimi-k25-b200-sglang-isl1024-osl2::mixed_step": 39.953397654521034,
     "kimi-k25-b200-sglang-isl1024-osl2::static_ctx": 40.06222409138336,
@@ -257,30 +257,30 @@
     "kimi-k25-b200-vllm-isl1024-osl2::static_gen": 7.748247854675716,
     "kimi_k31_gb300_tp8::fused_allreduce_ms": 0.7433867187500012,
     "kimi_k31_gb300_tp8::fused_moe_ms": 3.3285602213541643,
-    "minimax-m25-b200-sglang-isl1024-osl2::decode_step": 6.853908864058628,
-    "minimax-m25-b200-sglang-isl1024-osl2::mixed_step": 26.309110824156853,
+    "minimax-m25-b200-sglang-isl1024-osl2::decode_step": 5.217108864058628,
+    "minimax-m25-b200-sglang-isl1024-osl2::mixed_step": 24.672310824156853,
     "minimax-m25-b200-sglang-isl1024-osl2::static_ctx": 24.11843602707642,
-    "minimax-m25-b200-sglang-isl1024-osl2::static_gen": 6.853907585298891,
-    "minimax-m25-b200-vllm-isl1024-osl2::decode_step": 6.261625794812115,
-    "minimax-m25-b200-vllm-isl1024-osl2::mixed_step": 26.57757293282405,
+    "minimax-m25-b200-sglang-isl1024-osl2::static_gen": 5.217107585298891,
+    "minimax-m25-b200-vllm-isl1024-osl2::decode_step": 4.624825794812115,
+    "minimax-m25-b200-vllm-isl1024-osl2::mixed_step": 25.05944130556688,
     "minimax-m25-b200-vllm-isl1024-osl2::static_ctx": 24.277243028341392,
-    "minimax-m25-b200-vllm-isl1024-osl2::static_gen": 6.2616026094294215,
-    "minimax-m25-b200-vllm-sampled-prefix::decode_step": 6.423840173939103,
-    "minimax-m25-b200-vllm-sampled-prefix::mixed_step": 35.898187239363644,
+    "minimax-m25-b200-vllm-isl1024-osl2::static_gen": 4.624802609429421,
+    "minimax-m25-b200-vllm-sampled-prefix::decode_step": 4.787119533939103,
+    "minimax-m25-b200-vllm-sampled-prefix::mixed_step": 34.261466599363644,
     "minimax-m25-b200-vllm-sampled-prefix::static_ctx": 52.643845834808786,
-    "minimax-m25-b200-vllm-sampled-prefix::static_gen": 25.695352558247084,
-    "minimax-m27-b200-vllm-isl1024-osl2::decode_step": 6.261625794812115,
-    "minimax-m27-b200-vllm-isl1024-osl2::mixed_step": 26.57757293282405,
+    "minimax-m25-b200-vllm-sampled-prefix::static_gen": 19.14846999824708,
+    "minimax-m27-b200-vllm-isl1024-osl2::decode_step": 4.624825794812115,
+    "minimax-m27-b200-vllm-isl1024-osl2::mixed_step": 25.05944130556688,
     "minimax-m27-b200-vllm-isl1024-osl2::static_ctx": 24.277243028341392,
-    "minimax-m27-b200-vllm-isl1024-osl2::static_gen": 6.2616026094294215,
+    "minimax-m27-b200-vllm-isl1024-osl2::static_gen": 4.624802609429421,
     "nemotron-nas-b200-trtllm-isl1024-osl2::decode_step": 4.87218723852366,
     "nemotron-nas-b200-trtllm-isl1024-osl2::mixed_step": 24.556887420439132,
     "nemotron-nas-b200-trtllm-isl1024-osl2::static_ctx": 24.144176036613963,
     "nemotron-nas-b200-trtllm-isl1024-osl2::static_gen": 4.872107919775774,
-    "qwen3-30b-a3b-b200-vllm-isl1024-osl2::decode_step": 3.92561665388232,
-    "qwen3-30b-a3b-b200-vllm-isl1024-osl2::mixed_step": 11.660625020769066,
+    "qwen3-30b-a3b-b200-vllm-isl1024-osl2::decode_step": 2.6584166538823193,
+    "qwen3-30b-a3b-b200-vllm-isl1024-osl2::mixed_step": 10.393425020769067,
     "qwen3-30b-a3b-b200-vllm-isl1024-osl2::static_ctx": 9.792448894154116,
-    "qwen3-30b-a3b-b200-vllm-isl1024-osl2::static_gen": 3.9256060538714554,
+    "qwen3-30b-a3b-b200-vllm-isl1024-osl2::static_gen": 2.6584060538714547,
     "wideep_sglang::decode_step": 11.39231305142858,
     "wideep_sglang::mixed_step": 104.03654358645551,
     "wideep_sglang::static_ctx": 100.62218918767189,
