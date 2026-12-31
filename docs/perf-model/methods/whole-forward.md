@@ -100,7 +100,7 @@ appends fused all-reduce at tag 51 and fused MoE at tag 52. Under schema 33,
 `HostEmbedding` appends at tag 53 and TRT-LLM Nemotron Shortcut appends `Gdp`
 (tag 54), `NvsaContext` (tag 55), and `NvsaGeneration` (tag 56) while preserving
 existing v33 encodings (older v33 readers reject unknown tail tags on decode).
-Schema 34 adds nullable `FpmForwardOp.tgp_cap_w`. Its reader rejects schema 33
+Schema 35 adds nullable `FpmForwardOp.tgp_cap_w`. Its reader rejects schema 34
 payloads.
 
 ## Hybrid FPM/OP deprecation and migration

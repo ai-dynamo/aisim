@@ -8,6 +8,26 @@ qualification bundle. Publication still requires Kai’s approval and merge
 of PRs [#1409](https://github.com/ai-dynamo/aisim/pull/1409) and
 [#1414](https://github.com/ai-dynamo/aisim/pull/1414).
 
+## Rerun after merging main
+
+The recorded results were measured at `8bdf54d27da933eb555d527860d3bb1e2c8f8c28`.
+The CPU evaluators were rerun at `6c79f112f3518091920bc52556e929644f161060`,
+which includes [#1427](https://github.com/ai-dynamo/aisim/pull/1427):
+
+- The 85 uncapped lookups, the 512 W holdouts, the 551 to 699 W windows and
+  the frozen queries are identical to the recorded results.
+- Direct Replay passes 5 of the 15 cases, all at concurrency 1. The ten cases
+  at concurrency 4 and 8 stop on an unsupported prefill lookup. #1427 looks a
+  mixed step up at its prefill tokens plus one per decode request, for example
+  4,104 tokens at batch 2 with no cached tokens, where this profile measures
+  only 4,096. Uncapped direct Replay stops in the same way.
+- With only the source changes of #1427 undone, all 15 cases pass and their
+  predictions match the recorded run.
+
+`replay_coverage` in the aggregate results therefore describes the recorded
+revision only. This profile needs prefill measurements around these totals
+before direct Replay supports concurrency 4 and 8 again.
+
 ## Verify the inputs
 
 Use the authorized validation workspace as `EVIDENCE_ROOT` and its sibling
