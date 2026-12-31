@@ -306,16 +306,26 @@ impl AgenticReplayContext {
         self.graph_identity.clone()
     }
 
-    /// Token identities for source node `index` in the play instance `slot`.
-    /// The caller passes the slot of a prepared play, whose range check bounds
-    /// `(slot + 1) * token_stride` by 2^32; every rank is below the stride.
+    /// Play slots whose token-identity ranges fit in u32 side by side.
+    fn identity_slots(&self) -> u64 {
+        (1_u64 << 32) / self.token_stride
+    }
+
+    /// Cache namespace of play instance `slot`. Once the u32 identity space is
+    /// used up, later slots reuse token identities, and each such wrap gets its
+    /// own cache salt so that distinct play instances still never share KV
+    /// (the vLLM/SGLang `cache_salt` isolation). Slots in the first wrap keep
+    /// the unsalted namespace, so runs that fit in u32 are unchanged.
+    pub(super) fn cache_salt(&self, slot: u64) -> Option<String> {
+        let wrap = slot / self.identity_slots();
+        (wrap > 0).then(|| format!("aisim-agentic-identity-wrap:{wrap}"))
+    }
+
+    /// Token identities for source node `index` in the play instance `slot`:
+    /// the slot's range within its wrap (see [`Self::cache_salt`]); every rank
+    /// is below the stride, so ranges within one wrap are disjoint.
     pub(super) fn token_ids(&self, slot: u64, index: usize) -> Vec<u32> {
-        debug_assert!(
-            slot.checked_add(1)
-                .and_then(|next| next.checked_mul(self.token_stride))
-                .is_some_and(|end| end <= 1 << 32)
-        );
-        let base = (slot * self.token_stride) as u32;
+        let base = ((slot % self.identity_slots()) * self.token_stride) as u32;
         self.graph.nodes[index]
             .hash_ids
             .iter()
@@ -400,13 +410,6 @@ impl AgenticReplayContext {
             .checked_mul(u64::try_from(self.lanes)?)
             .and_then(|x| x.checked_add(lane_id as u64))
             .context("play ordinal overflow")?;
-        let range_end = slot
-            .checked_add(1)
-            .and_then(|s| s.checked_mul(self.token_stride))
-            .context("play token range overflow")?;
-        if range_end > u64::from(u32::MAX) + 1 {
-            bail!("play token identity range exceeds u32 capacity; identities cannot be recycled");
-        }
         let source_play_index =
             source_play_index.unwrap_or((slot % self.graph.plays.len() as u64) as usize);
         let play = &self.graph.plays[source_play_index];
@@ -625,6 +628,9 @@ impl AgenticPlaySnapshot {
     }
     pub(super) fn token_ids(&self, index: usize) -> Vec<u32> {
         self.context.token_ids(self.slot, index)
+    }
+    pub(super) fn cache_salt(&self) -> Option<String> {
+        self.context.cache_salt(self.slot)
     }
     pub(super) fn request_uuid(&self, index: usize) -> Result<Uuid> {
         let ordinal = u128::from(self.slot)

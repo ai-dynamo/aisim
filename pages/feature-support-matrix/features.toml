@@ -85,8 +85,8 @@ note = "Backend block and admission rules apply. SGLang P/D decode reuse is opt-
 [[sections.rows]]
 name = "Request cache-salt isolation"
 doc = "replay/engine/kv-cache.md#sglang-request-cache-salt"
-cells = ["not_supported", "supported", "not_supported"]
-note = "Native SGLang requests and inline replay preserve salt in prefix identity and KV events. Different salts cannot reuse each other's KV; memory pools remain shared. Built-in trace formats are unsalted."
+cells = ["supported", "supported", "supported"]
+note = "Native requests and inline replay preserve salt in prefix identity and KV events. Different salts cannot reuse each other's KV; memory pools remain shared. Built-in trace formats are unsalted. engine.kv_connector rejects a salt."
 
 [[sections.rows]]
 name = "Sub-block prefix reuse"

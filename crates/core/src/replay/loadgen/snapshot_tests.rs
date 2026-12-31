@@ -839,7 +839,7 @@ fn encounter_allocated_prompt_preserves_full_width_source_ids_and_lane_offsets()
 }
 
 #[test]
-fn invalid_snapshot_inputs_and_exhausted_identity_ranges_fail_before_execution() {
+fn invalid_snapshot_inputs_fail_and_exhausted_identity_ranges_wrap() {
     let graph = cycle_graph();
     assert!(
         graph
@@ -859,7 +859,13 @@ fn invalid_snapshot_inputs_and_exhausted_identity_ranges_fail_before_execution()
         .prepare_play(1, (1_u64 << 30) - 1, Some(0.0))
         .unwrap();
     assert_eq!(last.materialize_prefix("b1", 1).unwrap(), [u32::MAX]);
-    assert!(context.prepare_play(0, 1_u64 << 30, Some(0.0)).is_err());
+    assert_eq!(last.cache_salt(), None);
+    // Past the u32 identity space the slot wraps under its own cache salt.
+    let wrapped = context.prepare_play(0, 1_u64 << 30, Some(0.0)).unwrap();
+    assert_eq!(
+        wrapped.cache_salt().as_deref(),
+        Some("aisim-agentic-identity-wrap:1")
+    );
     let play = context.prepare_play(0, 0, Some(0.0)).unwrap();
     assert!(play.materialize_prefix("missing", 0).is_err());
     assert!(play.materialize_prefix("b0", 1).is_err());
@@ -928,4 +934,31 @@ fn historical_request_cannot_depend_on_a_request_not_started_at_the_cut() {
             .to_string()
             .contains("historical request's unresolved dependency")
     );
+}
+
+#[test]
+fn identity_wrap_reuses_token_ids_in_a_new_cache_namespace() {
+    use crate::engine::block_hashes_with_salt;
+    // One play with two unique hash ids: token stride 2, so 2^31 slots fit in u32.
+    let prepared = graph(vec![row("a", "a", 0.0, Some(1.0))])
+        .prepare_snapshots(1, AgenticSnapshotOptions::seeded(1))
+        .unwrap();
+    let context = prepared.context();
+    let first = context.prepare_play_from_start(0, 0).unwrap();
+    let last = context.prepare_play_from_start(0, (1 << 31) - 1).unwrap();
+    let wrapped = context.prepare_play_from_start(0, 1 << 31).unwrap();
+    assert_eq!(first.token_ids(0), [0, 1]);
+    assert_eq!(last.token_ids(0), [u32::MAX - 1, u32::MAX]);
+    assert_eq!(wrapped.token_ids(0), first.token_ids(0));
+    assert_eq!(first.cache_salt(), None);
+    assert_eq!(last.cache_salt(), None);
+    assert_eq!(
+        wrapped.cache_salt().as_deref(),
+        Some("aisim-agentic-identity-wrap:1")
+    );
+    let hashes = |play: &AgenticPlaySnapshot| {
+        let tokens = play.materialize_prefix("a", 128).unwrap();
+        block_hashes_with_salt(&tokens, 64, play.cache_salt().as_deref()).collect::<Vec<_>>()
+    };
+    assert_ne!(hashes(&wrapped), hashes(&first));
 }

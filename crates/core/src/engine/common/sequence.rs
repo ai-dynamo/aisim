@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::engine::common::hashing::{
-    BlockHash, SequenceHash, XXH3_SEED, block_hashes, compute_block_hash_for_tokens,
-    compute_next_sequence_hash,
+    BlockHash, SequenceHash, block_hashes_with_salt, cache_salt_seed,
+    compute_block_hash_for_tokens, compute_next_sequence_hash,
 };
 use rand::random;
 use uuid::Uuid;
@@ -130,6 +130,8 @@ pub(crate) struct RequestSequence {
     enable_prefix_caching: bool,
     emit_token_ids: bool,
     retain_local_hashes: bool,
+    /// Seed of the request's `cache_salt` namespace.
+    hash_seed: u64,
 }
 
 impl RequestSequence {
@@ -145,6 +147,34 @@ impl RequestSequence {
         emit_token_ids: bool,
         planned_output_ids: Option<Vec<u32>>,
     ) -> (Self, Vec<BlockIdentity>) {
+        Self::new_with_cache_salt(
+            request_id,
+            tokens,
+            max_output_tokens,
+            output_capacity_hint,
+            block_size,
+            enable_prefix_caching,
+            retain_local_hashes,
+            emit_token_ids,
+            planned_output_ids,
+            None,
+        )
+    }
+
+    /// [`Self::new`] with the block identities in the namespace of `cache_salt`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_cache_salt(
+        request_id: Uuid,
+        tokens: Vec<u32>,
+        max_output_tokens: usize,
+        output_capacity_hint: usize,
+        block_size: usize,
+        enable_prefix_caching: bool,
+        retain_local_hashes: bool,
+        emit_token_ids: bool,
+        planned_output_ids: Option<Vec<u32>>,
+        cache_salt: Option<&str>,
+    ) -> (Self, Vec<BlockIdentity>) {
         assert!(block_size >= 2, "block_size must be at least two");
         let num_input_tokens = tokens.len();
         let output_capacity_hint = output_capacity_hint.min(max_output_tokens);
@@ -158,7 +188,7 @@ impl RequestSequence {
         let mut identities = Vec::with_capacity(completion_blocks);
         if enable_prefix_caching {
             let mut parent_hash = None;
-            for local_hash in block_hashes(&tokens, block_size) {
+            for local_hash in block_hashes_with_salt(&tokens, block_size, cache_salt) {
                 let sequence_hash = parent_hash
                     .map(|parent| compute_next_sequence_hash(parent, local_hash))
                     .unwrap_or(local_hash);
@@ -189,6 +219,7 @@ impl RequestSequence {
             enable_prefix_caching,
             emit_token_ids,
             retain_local_hashes,
+            hash_seed: cache_salt_seed(cache_salt),
         };
         sequence.debug_assert_invariants(identities.iter().copied());
         (sequence, identities)
@@ -263,7 +294,7 @@ impl RequestSequence {
                 local_hash: None,
             };
         }
-        let local_hash = compute_block_hash_for_tokens(tokens, XXH3_SEED);
+        let local_hash = compute_block_hash_for_tokens(tokens, self.hash_seed);
         let sequence_hash = parent_hash
             .map(|parent| compute_next_sequence_hash(parent, local_hash))
             .unwrap_or(local_hash);

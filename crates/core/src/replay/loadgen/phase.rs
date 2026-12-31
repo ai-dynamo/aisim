@@ -498,6 +498,7 @@ impl AgenticPreparation {
         let evidence = &mut requests[request_index];
         let source = &lane.snapshot.context.graph.nodes[source_index];
         let metadata = DirectRequest {
+            cache_salt: lane.snapshot.cache_salt(),
             uuid: Some(evidence.uuid),
             max_output_tokens: 1,
             // A source prefill-only request has no output plan. Its warmup

@@ -405,6 +405,35 @@ fn a_supplied_scheduler_rejects_speedup_before_building(
 }
 
 #[test]
+fn a_custom_scheduler_rejects_a_cache_salt() {
+    let mut engine = EngineFactory::new(engine_config())
+        .unwrap()
+        .with_scheduler(|identity, timing| fifo(identity.dp_rank, timing, false))
+        .build(EngineIdentity::new(0), NonZeroU32::MIN)
+        .unwrap();
+    let mut submit = |salt: &str| {
+        let request = Request {
+            cache_salt: Some(salt.into()),
+            request_id: Uuid::from_u128(1),
+            tokens: vec![1; 4],
+            max_output_tokens: 2,
+            output_token_ids: None,
+            session_id: None,
+            images: Vec::new(),
+            kv_hint: None,
+        };
+        engine.apply_command_effects(SchedulerCommand::new(0, Command::Submit(request)), 0.0)
+    };
+    let error = submit("alpha").err().unwrap();
+    assert!(
+        format!("{error:#}").contains("cache_salt is not supported"),
+        "{error:#}"
+    );
+    // An empty salt is absent, and the rejected request left nothing behind.
+    submit("").unwrap();
+}
+
+#[test]
 fn a_pass_completes_with_the_statistics_the_scheduler_reports() {
     let mut engine = EngineFactory::new(engine_config())
         .unwrap()

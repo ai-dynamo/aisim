@@ -156,7 +156,7 @@ Replay's responsibility during worker drain and removal.
 
 ## Observations and telemetry
 
-SGLang requests and stored KV events expose an optional `cache_salt`. Pass it
+Requests and stored KV events expose an optional `cache_salt`. Pass it
 from the request into `Request`/`ReplayRequest`, and preserve it when forwarding
 `StoredBlocks` or reconstructing event identities from token IDs. Hash-only
 consumers can retain the published salted block and sequence hashes unchanged;

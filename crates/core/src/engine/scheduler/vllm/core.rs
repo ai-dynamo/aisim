@@ -2765,6 +2765,12 @@ impl VllmCore {
         self.passes_executed + queued + u64::from(!pass_in_flight)
     }
 
+    /// An external KV connector keys its store on token IDs alone, so it
+    /// cannot keep the KV of different `cache_salt` namespaces apart.
+    pub(crate) fn supports_cache_salt(&self) -> bool {
+        self.kv_connector.is_none()
+    }
+
     fn submit(
         &mut self,
         mut request: DirectRequest,
@@ -2834,7 +2840,7 @@ impl VllmCore {
         // because that path can emit the lifecycle signal.
         let output_capacity_hint = self.output_capacity_hint(prompt_len, max_output_tokens);
         let prefix_tokens = self.args.prefix_match_unit.map(|_| request.tokens.clone());
-        let mut sequence = RequestKvState::native(
+        let mut sequence = RequestKvState::native_with_cache_salt(
             uuid,
             request.tokens,
             max_output_tokens,
@@ -2844,6 +2850,10 @@ impl VllmCore {
             self.retain_local_hashes,
             self.emit_token_ids,
             planned_output_ids,
+            request
+                .cache_salt
+                .as_deref()
+                .filter(|salt| !salt.is_empty()),
         );
         sequence.lease.session_id = request.session_id;
         if let (Some(unit), Some(tokens)) = (self.args.prefix_match_unit, prefix_tokens) {

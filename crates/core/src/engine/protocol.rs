@@ -87,7 +87,7 @@ pub struct Request {
     /// Optional session attribution; does not affect scheduling or cache identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// SGLang cache namespace; empty is equivalent to absent. Other backends
+    /// Cache namespace; empty is equivalent to absent. Custom schedulers
     /// reject nonempty salts before accepting the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_salt: Option<String>,
