@@ -8435,7 +8435,8 @@ fn linear_prefill_and_decode_ranks_preempt_a_request_that_the_pass_in_flight_run
     // one. An aggregated rank has no connector and preempts Y too. A state
     // cache adds blocks to each request, so on its pool of 7 blocks a pass
     // preempts Y earlier, and the passes of two batches are those of one batch
-    // there too.
+    // there too until Y returns. On an aggregated rank X then holds a previous
+    // state copy until its processed count passes it, as vLLM does.
     for pool in ["linear", "state cache"] {
         for worker_type in [
             WorkerType::Prefill,
@@ -8485,7 +8486,15 @@ fn linear_prefill_and_decode_ranks_preempt_a_request_that_the_pass_in_flight_run
             };
             let label = format!("{pool} {worker_type:?}");
             let rows = run(2);
-            assert_eq!(rows, run(1), "{label}");
+            if pool == "state cache" && worker_type == WorkerType::Aggregated {
+                // Pass 6 has the processed count 8 and keeps the copy of X's
+                // slot 1, so the admission of Y, which counts Y's whole known
+                // sequence, waits for pass 7.
+                assert_eq!(rows[..6], run(1)[..6], "{label}");
+                assert_eq!(rows[6..], [(10, 0, 0), (11, 4, 0)], "{label}");
+            } else {
+                assert_eq!(rows, run(1), "{label}");
+            }
             if pool == "linear" {
                 assert_eq!(rows[4..6], [(8, 8, 0), (9, 0, 1)], "{label}");
             }

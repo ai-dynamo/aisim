@@ -227,11 +227,12 @@ impl PrefixHashMemo {
 }
 
 /// The last scheduled step of a request on a grouped pool or a state cache,
-/// for the processed token count of its next allocation. Only a grouped pool
-/// reads that count: its allocation frees held blocks on it, and the
-/// scheduler checks a grouped forward against it. A state cache records the
-/// step but does not read the count: an allocation of the request releases
-/// the copies that an earlier step held, with one batch and with two.
+/// for the processed token count of its next allocation. A grouped pool's
+/// allocation frees held blocks on that count, and the scheduler checks a
+/// grouped forward against it. A state cache in align mode without
+/// speculative states, an internal checkpoint or a sliding window frees its
+/// previous state copies on it; another state cache frees them at the next
+/// allocation of the request, with one batch and with two.
 #[derive(Debug, Clone, Copy)]
 struct ScheduledStep {
     /// [`VllmKvManager`]'s step counter at the step.
@@ -787,13 +788,16 @@ pub(crate) struct VllmKvManager {
     /// when the step before this one is still in flight and the rank is a
     /// grouped prefill or decode rank, or an aggregated rank whose layout
     /// passes [`GroupedPrefixRules::keeps_in_flight_hold`] or
-    /// has no grouped prefix rules: with async scheduling
+    /// has no grouped prefix rules, a linear one only without a host tier or
+    /// KV connector: with async scheduling
     /// vLLM forms a step before it processes the outputs of the step before
     /// (v0.33 `vllm/v1/engine/core.py:735`, `:778-793`). On a linear prefill
     /// or decode rank it stays false, also with a step in flight. Only
-    /// [`Self::processed_tokens`] reads it, and only a grouped pool frees held
-    /// blocks on that count: a linear state cache releases its held copies by
-    /// the step. [`Self::begin_step`] clears it.
+    /// [`Self::processed_tokens`] reads it. A grouped pool frees held blocks
+    /// on that count, and so does a linear state cache in align mode without
+    /// speculative states, an internal checkpoint or a sliding window; another
+    /// state cache releases its held copies by the step. [`Self::begin_step`]
+    /// clears it.
     previous_pass_in_flight: bool,
     /// The sum of `first_pass_need` over the grouped destination loads in
     /// flight: reserved, or activated before their first pass. vLLM keeps
@@ -1000,6 +1004,7 @@ impl VllmKvManager {
         &mut self,
         config: Option<crate::engine::StateCacheConfig>,
         bytes_per_token: Option<usize>,
+        eagle_block_drop: bool,
         mtp_enabled: bool,
     ) {
         if let Some(config) = config {
@@ -1009,8 +1014,9 @@ impl VllmKvManager {
                     bytes_per_token.expect("validated state-cache token bytes"),
                 )
                 .expect("validated state cache geometry");
-            self.enable_state_cache(blocks, mtp_enabled);
+            self.enable_state_cache(blocks, eagle_block_drop);
             let manager = self.state_cache.as_mut().unwrap();
+            manager.mtp_enabled = mtp_enabled;
             manager.sliding_window = config.sliding_window;
             manager.speculative_blocks = blocks
                 .checked_mul(config.num_speculative_states.unwrap_or(0))
@@ -1101,20 +1107,45 @@ impl VllmKvManager {
         computed_tokens: usize,
         slot_tokens: usize,
     ) -> bool {
+        self.can_compute_at_step(lease, computed_tokens, slot_tokens, self.step)
+    }
+
+    /// Read-only capacity projection before the scheduler calls begin_step.
+    pub(crate) fn can_compute_next_step(
+        &self,
+        lease: &BlockRequestLease,
+        computed_tokens: usize,
+        slot_tokens: usize,
+    ) -> bool {
+        self.can_compute_at_step(
+            lease,
+            computed_tokens,
+            slot_tokens,
+            self.step.checked_add(1).expect("scheduler step overflow"),
+        )
+    }
+
+    fn can_compute_at_step(
+        &self,
+        lease: &BlockRequestLease,
+        computed_tokens: usize,
+        slot_tokens: usize,
+        step: u64,
+    ) -> bool {
         let Some(state) = &self.state_cache else {
             return true;
         };
+        // The request's next allocation frees the copies that this count
+        // passes before it writes, so they take no capacity.
+        let processed = self.processed_tokens_at_step(lease, lease.allocated_tokens, step);
         slot_tokens
             .div_ceil(self.block_size)
             .saturating_add(state.blocks_per_state)
             .saturating_add(state.speculative_blocks)
             .saturating_add(self.state_write_blocks(lease, computed_tokens))
-            .saturating_add(
-                lease
-                    .state
-                    .as_ref()
-                    .map_or(0, |request| state.current_source_blocks(request)),
-            )
+            .saturating_add(lease.state.as_ref().map_or(0, |request| {
+                state.current_source_blocks(request, processed, step)
+            }))
             .saturating_add(if lease.prefill_checkpoint.is_some() {
                 state.blocks_per_state
             } else {
@@ -1193,9 +1224,18 @@ impl VllmKvManager {
         lease: &BlockRequestLease,
         computed_before: usize,
     ) -> usize {
+        self.processed_tokens_at_step(lease, computed_before, self.step)
+    }
+
+    fn processed_tokens_at_step(
+        &self,
+        lease: &BlockRequestLease,
+        computed_before: usize,
+        step: u64,
+    ) -> usize {
         match lease.scheduled_step {
-            Some(record) if record.step == self.step => record.processed,
-            Some(record) if self.previous_pass_in_flight && record.step + 1 == self.step => {
+            Some(record) if record.step == step => record.processed,
+            Some(record) if self.previous_pass_in_flight && record.step + 1 == step => {
                 record.computed_before
             }
             _ => computed_before,
@@ -1626,8 +1666,9 @@ impl VllmKvManager {
     ) -> NativeAllocation<usize> {
         // Match remove_skipped_blocks: release only a completed previous
         // state. Never reclaim this pass's input before its forward can run.
+        let processed = self.processed_tokens(lease, lease.allocated_tokens);
         if let (Some(manager), Some(state)) = (&mut self.state_cache, &mut lease.state) {
-            manager.release_previous(&mut self.pool, state);
+            manager.release_previous(&mut self.pool, state, processed);
         }
         let reusable_tokens =
             reusable_prefix_blocks * self.prefix_match_unit.unwrap_or(self.block_size);
@@ -1649,6 +1690,11 @@ impl VllmKvManager {
             lease.prefill_checkpoint,
         );
         let state_blocks = manager.fresh_blocks(&state_plan);
+        let partial_restore_blocks = manager.partial_restore_blocks(
+            lease.state.as_deref(),
+            reusable_tokens,
+            cumulative_tokens,
+        );
         let reused_tokens = reusable_prefix_blocks.saturating_sub(previous);
         assert!(reused_tokens <= new_tokens);
         let mut keys = lease.entries[previous..previous + reused_tokens]
@@ -1670,7 +1716,7 @@ impl VllmKvManager {
             );
             keys.extend(manager.restore_keys(&self.pool, hit));
         }
-        let fresh = state_blocks + new_tokens - reused_tokens;
+        let fresh = state_blocks + partial_restore_blocks + new_tokens - reused_tokens;
         let total = keys
             .len()
             .checked_add(fresh)
@@ -1696,6 +1742,16 @@ impl VllmKvManager {
         }
         let state = lease.state.get_or_insert_with(Default::default);
         let manager = self.state_cache.as_mut().expect("state cache enabled");
+        // The hit slot's copy is held through the next allocation, like a
+        // previous working state.
+        for _ in 0..partial_restore_blocks {
+            let copy = self.pool.allocate_private(&mut outcome.reservation);
+            manager.hold_previous_through(
+                state,
+                copy,
+                reusable_tokens.next_multiple_of(self.block_size),
+            );
+        }
         manager.apply(
             &mut self.pool,
             state,
@@ -1707,7 +1763,7 @@ impl VllmKvManager {
         for (key, copy) in sources {
             if self.prefix_match_unit.is_some() {
                 if matches!(key, CacheKey::State { .. }) && !partial_source {
-                    manager.hold_previous(state, copy);
+                    manager.hold_previous_through(state, copy, reusable_tokens);
                 } else {
                     manager.hold_copy(state, copy);
                 }
@@ -1720,7 +1776,7 @@ impl VllmKvManager {
         lease.allocated_tokens = lease.allocated_tokens.max(cumulative_tokens);
         self.publish_removed(outcome.removed);
         NativeAllocation::Ready {
-            value: state_blocks + new_tokens,
+            value: state_blocks + partial_restore_blocks + new_tokens,
             // A rank whose host tier stores state holds its store sources, so
             // this capacity has no pending reader.
             dependencies: Vec::new(),
@@ -3383,7 +3439,7 @@ impl VllmKvManager {
             // vLLM drops the MTP block from the hit. For a sliding window the
             // MTP group's dropped block must lie inside the block-aligned token
             // hit, so the state hit also lands one block lower.
-            if needs_logits && manager.mtp_enabled {
+            if needs_logits && manager.eagle_block_drop {
                 overlap_blocks = overlap_blocks.saturating_sub(1);
             }
             overlap_blocks = landed.unwrap_or_else(|| find(overlap_blocks));

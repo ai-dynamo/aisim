@@ -28,6 +28,7 @@ pub(crate) struct StateAlignRules {
     pub(super) hash: usize,
     pub(super) alignment: usize,
     checkpoint_alignment: Option<usize>,
+    known_stop: bool,
 }
 
 impl StateAlignRules {
@@ -43,6 +44,7 @@ impl StateAlignRules {
             hash,
             alignment: hash,
             checkpoint_alignment: checkpoint.then_some(1),
+            known_stop: false,
         }
     }
 
@@ -59,6 +61,18 @@ impl StateAlignRules {
             hash,
             alignment,
             checkpoint_alignment,
+            known_stop: false,
+        }
+    }
+
+    /// Stop a state_cache prefill at the known sequence's last full block, as
+    /// vLLM v0.29.0's `_mamba_block_aligned_split` does without MTP or an
+    /// internal checkpoint, also when a resumed request replays its output
+    /// tokens. No stop is added before a prompt that ends on a block.
+    pub(crate) fn stop_at_known_block(self, enabled: bool) -> Self {
+        Self {
+            known_stop: enabled,
+            ..self
         }
     }
 
@@ -215,10 +229,16 @@ impl StateAlignRules {
                 end = aligned;
             }
         }
-        let last = self.last_cacheable_stop(stop_tokens);
+        let (last, resend) = if self.known_stop {
+            (known / self.block * self.block, None)
+        } else {
+            (
+                self.last_cacheable_stop(stop_tokens),
+                matches!(self.layout, Layout::StateCache { .. })
+                    .then(|| self.replay_boundary(prompt, self.block)),
+            )
+        };
         let tail = self.partial_tail(prompt);
-        let resend = matches!(self.layout, Layout::StateCache { .. })
-            .then(|| self.replay_boundary(prompt, self.block));
         let stops = [
             start
                 .checked_add(self.block - start % self.block)

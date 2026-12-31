@@ -221,6 +221,8 @@ pub(crate) struct StateCacheManager {
     pub(crate) speculative_blocks: usize,
     /// MTP applies vLLM's trailing-block drop; false under
     /// `disable_eagle_block_drop`.
+    pub(crate) eagle_block_drop: bool,
+    /// Actual MTP enablement, independent of the trailing-block drop switch.
     pub(crate) mtp_enabled: bool,
     pub(crate) align_block_size: Option<usize>,
     pub(crate) sliding_window: Option<SlidingWindowStateConfig>,
@@ -241,13 +243,14 @@ pub(crate) struct StateCacheManager {
 }
 
 impl StateCacheManager {
-    pub(crate) fn new(blocks_per_state: usize, mtp_enabled: bool) -> Self {
+    pub(crate) fn new(blocks_per_state: usize, eagle_block_drop: bool) -> Self {
         assert!(blocks_per_state > 0);
         Self {
             groups: Vec::new(),
             blocks_per_state,
             speculative_blocks: 0,
-            mtp_enabled,
+            eagle_block_drop,
+            mtp_enabled: eagle_block_drop,
             align_block_size: None,
             sliding_window: None,
             prefill_checkpoint: false,
@@ -429,7 +432,7 @@ impl StateCacheManager {
     ) -> impl Iterator<Item = usize> {
         let window = self.sliding_window.expect("sliding-window state");
         // The MTP group must also cache the block after the boundary.
-        let lookahead = if self.mtp_enabled {
+        let lookahead = if self.eagle_block_drop {
             window.lookahead_tokens
         } else {
             0
@@ -438,7 +441,7 @@ impl StateCacheManager {
         // prompt resumes. With MTP vLLM keeps one block below each, so the
         // MTP group's dropped block stays inside the prompt.
         let resend = prompt_tokens.saturating_sub(1) / block_size * block_size;
-        let replay = if self.mtp_enabled {
+        let replay = if self.eagle_block_drop {
             [
                 resend.saturating_sub(block_size),
                 (prompt_tokens / block_size * block_size).saturating_sub(block_size),
@@ -528,7 +531,7 @@ impl StateCacheManager {
     /// (`use_eagle_block_drop`). Speculative scratch capacity is independent of
     /// this rule.
     pub(crate) fn speculative_drop(&self) -> bool {
-        self.speculative_blocks > 0 && self.mtp_enabled
+        self.speculative_blocks > 0 && self.eagle_block_drop
     }
 
     /// Blocks a request's state takes: the working state and its speculative
@@ -587,10 +590,38 @@ impl StateCacheManager {
         Some(copies)
     }
 
-    pub(crate) fn release_previous(&self, pool: &mut VllmBlockPool, state: &mut StateRequest) {
-        state
-            .blocks
-            .release_previous(self.step, |id| pool.release(id));
+    /// Release the previous copies that this allocation no longer reads.
+    /// `processed` is the request's processed token count.
+    pub(crate) fn release_previous(
+        &self,
+        pool: &mut VllmBlockPool,
+        state: &mut StateRequest,
+        processed: usize,
+    ) {
+        state.blocks.previous.retain(|&(id, until)| {
+            let held = match until {
+                PreviousRelease::AfterStep(step) => step >= self.step,
+                PreviousRelease::Above(end) => processed <= end,
+            };
+            if !held {
+                pool.release(id);
+            }
+            held
+        });
+    }
+
+    /// When a previous copy of a block that ends at token `end` goes. vLLM
+    /// v0.29.0 frees it at the first allocation of the request whose processed
+    /// token count, the computed count less the tokens of a step in flight,
+    /// lies past `end` (`kv_cache_manager.py:503-507`,
+    /// `single_type_kv_cache_manager.py:1529-1557`). Other layouts keep the
+    /// request's next allocation.
+    fn previous_release(&self, end: usize) -> PreviousRelease {
+        if self.plain_align().is_some() {
+            PreviousRelease::Above(end)
+        } else {
+            PreviousRelease::AfterStep(self.step)
+        }
     }
 
     /// Hold a source or saved copy through this step's allocation/compute
@@ -607,16 +638,37 @@ impl StateCacheManager {
         state.blocks.hold_previous(id, self.step);
     }
 
+    /// Hold a copy of the block that ends at token `end` as a previous state.
+    pub(crate) fn hold_previous_through(
+        &self,
+        state: &mut StateRequest,
+        id: BlockCopyId,
+        end: usize,
+    ) {
+        state.blocks.previous.push((id, self.previous_release(end)));
+    }
+
     /// Sources from this pass cannot be reclaimed to satisfy sampled-token
-    /// headroom. Earlier previous-state refs are released by the next allocation.
-    pub(crate) fn current_source_blocks(&self, state: &StateRequest) -> usize {
+    /// headroom. Earlier previous-state refs are released by the next
+    /// allocation, and a copy that waits for the processed count only once
+    /// `processed`, the count that allocation passes to
+    /// [`Self::release_previous`], lies past its block.
+    pub(crate) fn current_source_blocks(
+        &self,
+        state: &StateRequest,
+        processed: usize,
+        step: u64,
+    ) -> usize {
         let previous = state
             .blocks
             .previous
             .iter()
-            .filter(|(_, until)| *until == PreviousRelease::AfterStep(self.step))
+            .filter(|(_, until)| match until {
+                PreviousRelease::AfterStep(until) => *until == step,
+                PreviousRelease::Above(end) => processed <= *end,
+            })
             .count();
-        let copies = if state.copy_step == self.step {
+        let copies = if state.copy_step == step {
             state.copy_holds.len()
         } else {
             0
@@ -646,6 +698,39 @@ impl StateCacheManager {
     fn working_slot(&self, target: usize) -> Option<usize> {
         self.align_block_size
             .map(|block| target.saturating_sub(1) / block)
+    }
+
+    /// Align mode without speculative states, an internal prefill checkpoint
+    /// or a sliding window.
+    fn plain_align(&self) -> Option<usize> {
+        self.align_block_size.filter(|_| {
+            self.sliding_window.is_none()
+                && !self.mtp_enabled
+                && self.speculative_blocks == 0
+                && !self.prefill_checkpoint
+        })
+    }
+
+    /// A partial hit whose chunk crosses into a later slot needs a copy of the
+    /// hit slot besides the new working state, as vLLM v0.29.0
+    /// `MambaManager.allocate_new_blocks` copies a partial hit on write. The
+    /// copy stays with the prior slot.
+    pub(super) fn partial_restore_blocks(
+        &self,
+        state: Option<&StateRequest>,
+        cached: usize,
+        target: usize,
+    ) -> usize {
+        match self.plain_align() {
+            Some(block)
+                if state.is_none_or(|state| state.blocks.working.is_empty())
+                    && !cached.is_multiple_of(block)
+                    && target.div_ceil(block) > cached.div_ceil(block) =>
+            {
+                self.blocks_per_state
+            }
+            _ => 0,
+        }
     }
 
     pub(super) fn plan(
@@ -700,8 +785,10 @@ impl StateCacheManager {
             });
         let initial = self.plan(pool, None, known, checkpoint);
         let fresh = self.fresh_blocks(&initial);
+        let partial_restore = self.partial_restore_blocks(state, cached, known);
         let total = fresh
             .saturating_add(if cached > 0 { self.blocks_per_state } else { 0 })
+            .saturating_add(partial_restore)
             .saturating_add(usize::from(!cached.is_multiple_of(token_block)));
         if known == 0 || known.div_ceil(token_block).saturating_add(total) > pool.capacity() {
             return None;
@@ -722,7 +809,12 @@ impl StateCacheManager {
                 .sum()
         });
         let held_scratch = state.map_or(0, |state| state.speculative.len());
-        Some(fresh.saturating_sub(held_scratch).saturating_add(inactive))
+        Some(
+            fresh
+                .saturating_sub(held_scratch)
+                .saturating_add(inactive)
+                .saturating_add(partial_restore),
+        )
     }
 
     pub(super) fn write_blocks(
@@ -771,12 +863,15 @@ impl StateCacheManager {
             StateWrite::Keep => {}
             StateWrite::Start => self.start(pool, state, reservation, computed, target),
             StateWrite::Rotate => {
-                state.blocks.rotate(
-                    pool,
-                    reservation,
-                    self.blocks_per_state,
-                    Some(PreviousRelease::AfterStep(self.step)),
-                );
+                let until = state
+                    .working_slot
+                    .zip(self.align_block_size)
+                    .map_or(PreviousRelease::AfterStep(self.step), |(slot, block)| {
+                        self.previous_release((slot + 1) * block)
+                    });
+                state
+                    .blocks
+                    .rotate(pool, reservation, self.blocks_per_state, Some(until));
                 state.working_slot = self.working_slot(target);
             }
             StateWrite::Preserve => self.preserve_working(pool, state, reservation),
