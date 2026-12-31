@@ -99,8 +99,7 @@ def _resume(path, capsys, expected=0):
     return json.loads(capsys.readouterr().out)
 
 
-@pytest.mark.parametrize("module", ["aisim", "aisimulate"])
-def test_pre_rename_checkpoint_preserves_acceptance_and_artifact_bindings(tmp_path, module):
+def test_pre_rename_checkpoint_preserves_acceptance_and_artifact_bindings(tmp_path):
     fixture = Path(__file__).parents[1] / "fixtures" / "legacy_onboarding"
     session = tmp_path / "session"
     shutil.copytree(fixture, session)
@@ -108,7 +107,7 @@ def test_pre_rename_checkpoint_preserves_acceptance_and_artifact_bindings(tmp_pa
     original = path.read_bytes()
     saved = json.loads(original)
     result = subprocess.run(
-        [sys.executable, "-m", module, "onboard", "resume", "--checkpoint", str(path)],
+        [sys.executable, "-m", "aisim", "onboard", "resume", "--checkpoint", str(path)],
         cwd=tmp_path,
         capture_output=True,
         text=True,

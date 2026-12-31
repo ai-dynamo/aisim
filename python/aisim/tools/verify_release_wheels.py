@@ -154,7 +154,7 @@ def _source_payloads() -> set[str]:
     """Return package payloads that the sole wheel must own."""
     source_root = PACKAGE_ROOT / "src"
     expected: set[str] = set()
-    for package in ("aisim", "aisim_core", "aisimulate", "aisimulate_core"):
+    for package in ("aisim", "aisim_core"):
         _add_source_tree(expected, source_root / package, package)
     # A checkout can contain local model configs and operation data that the wheel must omit.
     expected = {name for name in expected if "/model_configs/" not in name and not _is_operation_data(name)}
@@ -210,9 +210,12 @@ def _verify_wheel(wheel: Path, expected_payload: set[str]) -> set[str]:
     )
     if retired:
         raise RuntimeError(f"{wheel.name}: retired AIC payload is still present: {retired}")
-    # AISim 0.15.0 is the last release that ships ``aisim/sdk/``, the aliases of the core SDK.
+    # AISim 0.15.0 is the last release that ships ``aisim/sdk/``, the aliases of the core SDK, and the
+    # ``aisimulate`` and ``aisimulate_core`` import aliases.
     legacy = sorted(
-        name for name in names if name.startswith(("aiconfigurator/", "aiconfigurator_core/", "aisim/sdk/"))
+        name
+        for name in names
+        if name.startswith(("aiconfigurator/", "aiconfigurator_core/", "aisim/sdk/", "aisimulate/", "aisimulate_core/"))
     )
     if legacy:
         raise RuntimeError(f"{wheel.name}: removed legacy import packages are still present: {legacy}")

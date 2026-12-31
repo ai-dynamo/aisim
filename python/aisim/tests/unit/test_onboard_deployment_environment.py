@@ -11,8 +11,9 @@ import subprocess
 import traceback
 
 import pytest
-from aisimulate.support.fpm import fpm_cli_args
-from aisimulate.support.schema import FPMDeployment, SupportRequest
+
+from aisim.support.fpm import fpm_cli_args
+from aisim.support.schema import FPMDeployment, SupportRequest
 
 pytestmark = pytest.mark.unit
 
@@ -60,7 +61,7 @@ def test_deployment_names_both_supported_environment_forms():
 
 
 def test_preview_redacts_environment_credentials_and_keeps_execution_arguments(tmp_path, capsys):
-    from aisimulate.support.fpm import run_fpm
+    from aisim.support.fpm import run_fpm
 
     request = SupportRequest.model_validate(
         {
@@ -91,7 +92,7 @@ def test_preview_redacts_environment_credentials_and_keeps_execution_arguments(t
 @pytest.mark.parametrize("failure", ["timeout", "stderr", "bytes_stderr", "oserror"])
 @pytest.mark.parametrize("token", ["dummy-private-token-746", 'private-"quoted"-\\path\n$secret'])
 def test_runtime_probe_failures_redact_environment_and_exception_chain(monkeypatch, executor, failure, token):
-    from aisimulate.support import versioning
+    from aisim.support import versioning
 
     deployment = FPMDeployment(
         executor=executor,
@@ -134,7 +135,7 @@ def test_runtime_probe_failures_redact_environment_and_exception_chain(monkeypat
 
 
 def test_probe_delivers_archived_private_value_only_over_exec_stdin(monkeypatch):
-    from aisimulate.support import versioning
+    from aisim.support import versioning
 
     token = "synthetic-private-probe-value"
     monkeypatch.setenv("HF_TOKEN", token)
@@ -173,7 +174,7 @@ def test_probe_delivers_archived_private_value_only_over_exec_stdin(monkeypatch)
 
 
 def test_short_environment_values_preserve_diagnostic_numbers():
-    from aisimulate.support.versioning import _redact_diagnostic
+    from aisim.support.versioning import _redact_diagnostic
 
     diagnostic = "HF_HUB_OFFLINE=1 --nodes=1 exit status 1 node1 version 0.1.1"
     assert _redact_diagnostic(diagnostic, ("1",), ("HF_HUB_OFFLINE",)) == (
@@ -182,7 +183,7 @@ def test_short_environment_values_preserve_diagnostic_numbers():
 
 
 def test_short_private_value_is_redacted_outside_environment_assignments():
-    from aisimulate.support.versioning import _redact_diagnostic
+    from aisim.support.versioning import _redact_diagnostic
 
     assert _redact_diagnostic("HF_TOKEN: xyz; rejected xyz", ("xyz",), ("HF_TOKEN",)) == (
         "HF_TOKEN: <redacted>; rejected <redacted>"
@@ -203,7 +204,7 @@ def test_retained_worker_log_redacts_normalized_crlf_input(tmp_path):
 def test_shell_quoted_private_value_is_redacted():
     import shlex
 
-    from aisimulate.support.versioning import _redact_diagnostic
+    from aisim.support.versioning import _redact_diagnostic
 
     value = "synthetic'quote"
     assert _redact_diagnostic(shlex.quote(value), (value,), ("CUSTOM_AUTH",)) == "<redacted>"
@@ -212,8 +213,9 @@ def test_shell_quoted_private_value_is_redacted():
 @pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
 @pytest.mark.parametrize("value", ["x'y", 'sample\' with "quotes" and $sign', "xy", "é", "é\x01", "\x1b"])
 def test_bash_trace_redacts_private_arguments_and_embedded_values(value, locale):
-    from aisimulate.support.versioning import _redact_diagnostic
     from collector.fpm_forward.private_inputs import redact
+
+    from aisim.support.versioning import _redact_diagnostic
 
     trace = subprocess.run(
         ["bash", "-xc", ': "$SAMPLE_LABEL"; : "before $SAMPLE_LABEL after"'],
@@ -230,8 +232,9 @@ def test_bash_trace_redacts_private_arguments_and_embedded_values(value, locale)
 @pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
 @pytest.mark.parametrize("value", ["\x1b", "é\x01", "sample'quote", r"sample\path"])
 def test_bash_ansi_c_argument_redacts_its_escaped_private_value(locale, value):
-    from aisimulate.support.versioning import _redact_diagnostic
     from collector.fpm_forward.private_inputs import redact
+
+    from aisim.support.versioning import _redact_diagnostic
 
     def quote(word):
         return subprocess.run(
@@ -264,7 +267,7 @@ def test_bash_ansi_c_argument_redacts_its_escaped_private_value(locale, value):
 
 @pytest.mark.parametrize("separator", [":", ": ", ":  "])
 def test_short_credentials_redacted_in_json_diagnostics(separator):
-    from aisimulate.support.versioning import _redact_diagnostic
+    from aisim.support.versioning import _redact_diagnostic
 
     diagnostic = '{"name":"CUSTOM_AUTH","value"' + separator + '"s3cr3t","exit_code":1}'
     redacted = _redact_diagnostic(diagnostic, ("s3cr3t",), ("CUSTOM_AUTH",))
@@ -273,7 +276,7 @@ def test_short_credentials_redacted_in_json_diagnostics(separator):
 
 @pytest.mark.parametrize("failure", ["timeout", "oserror", "returncode"])
 def test_probe_fallback_does_not_format_exception_command(monkeypatch, failure):
-    from aisimulate.support.versioning import _run
+    from aisim.support.versioning import _run
 
     def fail(*args, **kwargs):
         if failure == "timeout":
@@ -292,7 +295,7 @@ def test_probe_fallback_does_not_format_exception_command(monkeypatch, failure):
 
 @pytest.mark.parametrize("key", ["name", "value"])
 def test_duplicate_extra_env_fields_are_rejected_without_disclosing_values(key):
-    from aisimulate.support.cli import _extra_env_argument
+    from aisim.support.cli import _extra_env_argument
 
     value = '[{"name":"HF_HOME","value":"original","' + key + '":"sensitive-input"}]'
     with pytest.raises(argparse.ArgumentTypeError, match="duplicate object key") as error:
@@ -448,11 +451,12 @@ def test_probe_backed_collection_delivers_caller_literals_privately(tmp_path, mo
     from contextlib import nullcontext
     from types import SimpleNamespace
 
-    from aisimulate.support import collection_readiness, fpm, plan, runtime
     from collector.fpm_forward import entry
     from collector.fpm_forward.cli import _parser
     from collector.fpm_forward.config import archive_generator_overrides, resolve_archived_generator_overrides
     from collector.fpm_forward.private_inputs import private_values
+
+    from aisim.support import collection_readiness, fpm, plan, runtime
 
     token = "/synthetic/private-hf-cache"
     request = SupportRequest.model_validate(
