@@ -603,6 +603,20 @@ def test_publisher_accepts_public_infx_run_ids_and_rejects_invalid_links(artifac
             publish.validate_artifact(archive(summary), run)
 
 
+def test_publisher_accepts_the_measured_version_and_pinned_kernel(artifact):
+    summary, run = artifact
+    point = summary["models"][0]["workloads"][0]["gpus"][0]["topologies"][0]["points"][0]
+    point["configuration"] = {
+        "backend_version": "0.32.0",
+        "measured_backend_version": "0.21.0",
+        "moe_kernel_source": "vllm_gptossmxfp4moe_marlin_marlinexperts",
+    }
+    assert publish.validate_artifact(archive(summary), run) == summary
+    point["configuration"]["moe_backend"] = "marlin"
+    with pytest.raises(ValueError, match="unexpected public artifact fields"):
+        publish.validate_artifact(archive(summary), run)
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -2086,12 +2100,16 @@ def test_resolved_adapter_rejects_unrepresentable_inputs(source_config_adapter, 
 @pytest.mark.parametrize("disagg", [False, True])
 @pytest.mark.parametrize("baseline_fails", [False, True])
 @pytest.mark.parametrize("mtp", [False, True])
+@pytest.mark.parametrize("served_kernel", [None, "vllm_gptossmxfp4moe_marlin_marlinexperts"])
 def test_source_resolved_prediction_preserves_settings_and_independent_outcomes(
-    monkeypatch, source_config_adapter, framework, disagg, baseline_fails, mtp
+    monkeypatch, source_config_adapter, framework, disagg, baseline_fails, mtp, served_kernel
 ):
     point = resolved_point(framework, disagg)
     point["source_row"]["github_run_id"] = "28196140241"
     point["benchmark"]["metrics"].update(mean_e2el=2.5, tput_per_gpu=600, output_tput_per_gpu=250)
+    if served_kernel:
+        for role in point["deployment"]["roles"].values():
+            role["quantization"]["moe_kernel_source"] = served_kernel
     if mtp:
         point["config"]["spec_method"] = "mtp"
         for role in point["deployment"]["roles"].values():
@@ -2121,6 +2139,10 @@ def test_source_resolved_prediction_preserves_settings_and_independent_outcomes(
                     assert deployment.prefill_engine_args["aic_nextn"] == 2
             else:
                 assert "aic_nextn" not in args
+            if served_kernel:
+                assert args["aic_moe_kernel_source"] == served_kernel
+            else:
+                assert "aic_moe_kernel_source" not in args
             assert args["max_num_seqs"] == 48
             assert args["max_num_batched_tokens"] == 16384
             assert args["enable_prefix_caching"] is True
@@ -2166,15 +2188,16 @@ def test_source_resolved_prediction_preserves_settings_and_independent_outcomes(
     result = campaign.predict_point(point)
     assert result["outcome"] == "evaluated"
     assert result["row"]["silicon_github_run_id"] == "28196140241"
-    assert result["row"]["aic_status"] == ("unsupported" if mtp else "failed" if baseline_fails else "success")
+    no_baseline = mtp or served_kernel is not None
+    assert result["row"]["aic_status"] == ("unsupported" if no_baseline else "failed" if baseline_fails else "success")
     assert result["row"]["aisimulate_status"] == "success"
-    assert calls == (["replay", "close"] if mtp else ["estimate", "replay", "close"])
+    assert calls == (["replay", "close"] if no_baseline else ["estimate", "replay", "close"])
     gpus = 8 if disagg else 4
     assert result["row"]["aisimulate_total_gpus"] == gpus
     assert result["row"]["dynamo_output_per_gpu"] == 2400 / gpus
     assert result["row"]["dynamo_total_per_gpu"] == 21000 / gpus
     assert result["row"]["dynamo_e2e_ms"] == 3200
-    if not baseline_fails and not mtp:
+    if not baseline_fails and not no_baseline:
         assert result["row"]["aic_output_per_gpu"] == 3200 / gpus
         assert result["row"]["aic_e2e_ms"] == 3040
         assert result["row"]["aic_total_per_gpu"] is None
@@ -2184,10 +2207,18 @@ def test_source_resolved_prediction_preserves_settings_and_independent_outcomes(
     assert row["silicon_e2e_ms"] == 2500
     assert row["silicon_total_per_gpu"] == 600
     assert row["silicon_output_per_gpu"] == 250
-    if baseline_fails or mtp:
+    if baseline_fails or no_baseline:
         assert row.get("aic_e2e_ms") is None
         assert row.get("aic_output_per_gpu") is None
-    expected_config = {"backend_version": "database-2.0", "forward_model": "op_level"}
+    expected_config = {
+        "backend_version": "database-2.0",
+        "forward_model": "op_level",
+        "measured_backend_version": "source-1.0",
+    }
+    if served_kernel:
+        expected_config["moe_kernel_source"] = served_kernel
+        if not mtp:
+            assert row["aic_error"] == "the legacy estimate adapter cannot select the served MoE kernel"
     if mtp:
         expected_config.update(mtp_depth=2, mtp_accepted_draft_tokens=1.25, mtp_acceptance_source="observed_counters")
     assert row["configuration"] == expected_config

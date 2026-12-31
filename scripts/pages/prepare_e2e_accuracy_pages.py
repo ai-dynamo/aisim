@@ -237,6 +237,8 @@ def public_contract(summary):
                             point.get("configuration", {}),
                             {
                                 "backend_version",
+                                "measured_backend_version",
+                                "moe_kernel_source",
                                 "max_num_seqs",
                                 "max_num_batched_tokens",
                                 "enable_prefix_caching",
