@@ -1212,6 +1212,14 @@ def test_a_result_whose_limits_record_is_not_what_its_engine_block_restates_is_r
         stated = stated.format(native=f"engine.native.limits.{native}")
         assert refusals(tmp_path / native) == {_evidence(cell, pod, "limits_restated", rank=0, differences=stated)}
 
+    # The longest prompt of the record has no other name in a result. It is held below the context length.
+    context = result["engine"]["limits"]["context_length"]
+    assert record["max_req_input_len"] < context
+    pod = _collect(tmp_path / "prompt", plan, cell, edit=recording(record | {"max_req_input_len": context}))
+    assert refusals(tmp_path / "prompt") == {
+        _evidence(cell, pod, "prompt_above_context", rank=0, found=context, context=context)
+    }
+
 
 # ---------------------------------------------------------------------------------------------------------------
 # The points of the plan

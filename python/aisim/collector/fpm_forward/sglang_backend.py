@@ -1979,7 +1979,11 @@ class SglangBackend:
           ``RESTATED_LIMITS``). The pod writes both from one record. The fact rules hold the request against
           ``engine.limits`` and the grid is planned from the record, so without this a result could keep the
           cap of running requests of its request in the one and plan a grid with larger batches from the other.
-          ``max_req_input_len`` of the record has no other name in a result and is held to nothing here.
+        - ``max_req_input_len`` of that record, the longest prompt a rank admits, has no other name in a
+          result. It is below ``engine.limits.context_length``, which the fact rules hold to a context length
+          that the request sets: SGLang takes it from the context length and the pool and keeps tokens of the
+          context for itself (runtime/sglbench_recorder.py, ``context_length``). How many it keeps is SGLang's
+          and is not held, so the record plans no prompt beyond the context and is not held to one value.
         - ``grid.inputs`` of every rank result is what the pod plans from (runtime/sglbench_rules.py
           ``grid_inputs``): the phases, the source, the caps and the points file of the request of the cell,
           and the limits record of the rank, in the form the grid function returns them. The host then holds
@@ -2049,9 +2053,15 @@ class SglangBackend:
                     )
 
         for rank, result in enumerate(results):
-            differences = _restated_limit_differences(result["engine"])
+            engine = result["engine"]
+            differences = _restated_limit_differences(engine)
             if differences:
                 raise ValueError(refusal("limits_restated", rank=rank, differences="; ".join(differences)))
+            record, context = engine["native"]["limits"], engine["limits"]["context_length"]
+            if isinstance(record, Mapping) and context is not None and record["max_req_input_len"] >= context:
+                raise ValueError(
+                    refusal("prompt_above_context", rank=rank, found=record["max_req_input_len"], context=context)
+                )
             try:
                 manifest = points["manifest"]
                 if manifest is not None:

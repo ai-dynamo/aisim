@@ -1171,7 +1171,8 @@ def restated_limits(native_limits: Any) -> dict[str, dict[str, Any]]:
     two blocks of a result from it and the host holds them to it (sglang_backend.py ``validate_evidence``), both
     by ``RESTATED_LIMITS``. The other keys of the two blocks restate nothing of the record: the context length
     is read from the engine by itself, and the scope and the resolution are words. Two keys of the record
-    have no other name in a result: ``max_req_input_len`` and ``max_prefill_tokens``.
+    have no other name in a result: ``max_prefill_tokens``, which ``limit_checks`` holds to the token budget
+    of the request, and ``max_req_input_len``, which the host holds to be below the context length.
     """
     record = _mapping(native_limits, "native limits")
     restated: dict[str, dict[str, Any]] = {"limits": {}, "graphs": {}}
