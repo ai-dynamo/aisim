@@ -209,19 +209,20 @@ def test_detailed_coverage_retains_mixed_baseline_and_unsupported_queries(profil
     config["estimator_config"]["fpm_interpolation"]["collect_coverage"] = True
     model = RustForwardPassPerfModel.best_available(config)
     mixed = {"scheduled_requests": {**prefill()["scheduled_requests"], **decode()["scheduled_requests"]}}
-    # The measured 10 ms prefill plus interpolated decode 23 ms minus its
-    # 15 ms interpolated floor is 18 ms. All three native lookups count once.
+    # The 4 prefill and 3 decode tokens interpolate to 13 ms. Decode at 23 ms
+    # minus its 15 ms interpolated floor makes 21 ms. All three native lookups
+    # count once.
     detailed = model.estimate_forward_pass_detailed(mixed)
-    assert detailed["latency_ms"] == 18.0
+    assert detailed["latency_ms"] == 21.0
     assert len(detailed["ranks"][0]["queries"]) == 3
     coverage = model.fpm_query_coverage()
-    assert coverage["queries"] == {"measured": 1, "interpolated": 2, "unsupported": 0}
+    assert coverage["queries"] == {"measured": 0, "interpolated": 3, "unsupported": 0}
     assert coverage["mixed_decode_baseline"] == {"measured": 0, "interpolated": 1, "unsupported": 0}
     with pytest.raises(Exception, match="unsupported|outside"):
         model.estimate_forward_pass_detailed(prefill(20))
     assert model.estimate_forward_pass_detailed({})["latency_ms"] == 0.0
     coverage = model.fpm_query_coverage()
-    assert coverage["queries"] == {"measured": 1, "interpolated": 2, "unsupported": 1}
+    assert coverage["queries"] == {"measured": 0, "interpolated": 3, "unsupported": 1}
     assert coverage["gaps"][0]["coordinates"] == {
         "batch_size": 1.0,
         "total_prefill_tokens": 20.0,
@@ -239,7 +240,9 @@ def test_mixed_baseline_rank_max_correction_and_clamp(profile, evidence_systems)
     rank = detail["ranks"][0]
     assert [
         rank[key] for key in ("prefill_ms", "decode_ms", "decode_baseline_ms", "marginal_decode_ms", "latency_ms")
-    ] == [10, 23, 15, 8, 18]
+    ] == [13, 23, 15, 8, 21]
+    # The prefill lookup covers the pass's 4 prefill and 3 decode tokens.
+    assert rank["queries"][0]["query"]["total_prefill_tokens"] == 7
     baseline = rank["queries"][2]
     assert baseline["decode_baseline"] is True
     assert baseline["query"]["total_kv_read_tokens"] == 12
@@ -259,7 +262,7 @@ def test_mixed_baseline_rank_max_correction_and_clamp(profile, evidence_systems)
     assert detail["ranks"][0]["decode_ms"] == 10
     assert detail["ranks"][0]["decode_baseline_ms"] == 30
     assert detail["ranks"][0]["marginal_decode_ms"] == 0
-    assert detail["ranks"][0]["latency_ms"] == 10
+    assert detail["ranks"][0]["latency_ms"] == 16  # prefill at 4 + 6 tokens
 
 
 def test_uncovered_empty_and_non_fpm_results(profile, evidence_systems):
@@ -498,10 +501,12 @@ def test_replay_prices_a_mixed_rank_as_one_canonical_iteration(profile, batching
     ]
     assert len(mixed) == 1
     (rank,) = mixed[0]["estimate"]["ranks"]
-    # Hand oracle: the 1-token prefill measures 2 ms; the first request's
-    # decode at 2 past KV interpolates to 5 ms over its 3 ms pass baseline.
-    assert (rank["prefill_ms"], rank["decode_ms"], rank["marginal_decode_ms"]) == (2.0, 5.0, 2.0)
-    assert mixed[0]["estimate"]["latency_ms"] == 4.0
+    # Hand oracle: the pass computes a 1-token prefill and one decode token,
+    # and 2 tokens interpolate to 2 + 8/3 ms; the first request's decode at 2
+    # past KV interpolates to 5 ms over its 3 ms pass baseline.
+    assert rank["prefill_ms"] == pytest.approx(2 + 8 / 3)
+    assert (rank["decode_ms"], rank["marginal_decode_ms"]) == (5.0, 2.0)
+    assert mixed[0]["estimate"]["latency_ms"] == pytest.approx(4 + 8 / 3)
 
 
 def test_powered_direct_replay_exports_energy_and_source(profile, evidence_systems):

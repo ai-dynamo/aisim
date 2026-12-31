@@ -71,7 +71,15 @@ def validate_afd_worker(worker):
             raise ValueError("AFD kv_cache.block_size supports only 1")
         if cache.bytes_per_token != "auto":
             raise ValueError("AFD kv_cache.bytes_per_token requires auto")
-        for name in ("host_offload", "hicache", "g3_offload", "kvcr", "state_cache", "prefix_match_unit"):
+        for name in (
+            "host_offload",
+            "hicache",
+            "g3_offload",
+            "kvcr",
+            "state_cache",
+            "mamba_cache",
+            "prefix_match_unit",
+        ):
             if getattr(cache, name, None) is not None:
                 raise ValueError(f"AFD kv_cache.{name} is unsupported")
         if cache.decode_radix_cache:

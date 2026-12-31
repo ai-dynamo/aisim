@@ -87,7 +87,8 @@ def configure_scenario_interpolation(request: Any, artifact: Any, prepared: Any)
     identity = measured_fpm_identity(artifact)
     for field, column in _IDENTITY.items():
         requested = getattr(request, field)
-        if field == "cp_size" and requested is None:
+        # An unnamed context or expert width is the unsharded value of one.
+        if field in ("cp_size", "moe_tp_size", "moe_ep_size") and requested is None:
             requested = 1
         if requested != identity[column]:
             raise ConfigurationError(f"Recorded FPM {column} differs from the requested {field}.")

@@ -1490,11 +1490,18 @@ def _worker_engine_args(
     # After the host arguments, which replace the `sglang` entry.
     swa_prefix_tails = _swa_prefix_tails(engine, worker, role)
     if swa_prefix_tails is not None:
+        if cache.mamba_cache is not None:
+            raise ValueError(
+                f"workers.{role}.kv_cache.mamba_cache does not support swa_prefix_tails; "
+                "set kv_cache.swa_prefix_tails to null to disable automatic SWA tails"
+            )
         sglang = payload.setdefault("sglang", {})
         assert isinstance(sglang, dict)
         sglang["swa_prefix_tails"] = swa_prefix_tails
     if cache.hicache is not None:
         payload.setdefault("sglang", {})["hicache"] = cache.hicache.model_dump(mode="json")
+    if cache.mamba_cache is not None:
+        payload.setdefault("sglang", {})["mamba_cache"] = cache.mamba_cache.model_dump(mode="json", exclude_none=True)
     if worker.scheduler.load_balance_method != "round_robin":
         if role not in ("aggregated", "decode"):
             raise ValueError(
