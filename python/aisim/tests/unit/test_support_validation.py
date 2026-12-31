@@ -76,6 +76,10 @@ def validation_case(tmp_path, monkeypatch, request):
         ],
     }
     topology = getattr(request, "param", "tp")
+    plan_root = tmp_path
+    if topology == "partitioned-tp":
+        topology = "tp"
+        plan_root = tmp_path / "tp=2"
     parallel = {"tensor_parallel": 2, "context_length": 512}
     if topology in {"dep", "tep"}:
         profile["num_experts"] = 4
@@ -102,7 +106,7 @@ def validation_case(tmp_path, monkeypatch, request):
             "fpm_profile": profile,
         }
     )
-    plan = tmp_path / "collection"
+    plan = plan_root / "collection"
     create_plan(request, plan)
     deployment = request.profile_deployment().model_dump(mode="json", exclude={"resources"})
     rows = []
@@ -188,6 +192,179 @@ def validation_case(tmp_path, monkeypatch, request):
     monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", json.dumps(budget))
     monkeypatch.setattr(supervision, "main", cli.main)
     return args, request, plan, trace, output
+
+
+@pytest.mark.parametrize("validation_case", ["tp"], indirect=True)
+def test_onboard_validation_writes_the_report_when_the_timing_table_is_truncated(validation_case, capsys):
+    args, _request, plan, _trace, output = validation_case
+    table = plan / "systems/data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
+    table.write_bytes(table.read_bytes()[:64])
+
+    try:
+        status = cli.main(args)
+    except SystemExit as error:
+        status = error.code
+    validation = json.loads((output / "validation.json").read_text())
+
+    assert status != 0
+    assert validation["status"] != "covered"
+    assert validation["prediction_exit_code"] != 0
+    assert "replay has not completed" not in validation["issues"]
+    assert any("replay coverage is incomplete" in issue for issue in validation["issues"])
+    assert validation["context_extent"]["unavailable"].startswith("the published FPM rows could not be read: ")
+    assert "FPM context extent: the context extent is unavailable" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("validation_case", ["partitioned-tp"], indirect=True)
+def test_onboard_validation_reads_timing_table_under_partition_like_path(validation_case):
+    args, _request, _plan, _trace, output = validation_case
+
+    assert cli.main(args) == 0
+    validation = json.loads((output / "validation.json").read_text())
+    assert validation["status"] == "covered"
+    assert validation["context_extent"]["decode"]["max_request_context_tokens"] == 1024
+
+
+@pytest.mark.parametrize("matching_digest", [True, False], ids=["matching_digest", "stale_digest"])
+def test_onboard_validation_checks_timing_table_digest(validation_case, matching_digest):
+    args, _request, plan, _trace, output = validation_case
+    if not matching_digest:
+        sidecar_path = plan / "systems/data/h200_sxm/vllm/0.25.1/fpm_forward_perf.metadata.json"
+        sidecar = json.loads(sidecar_path.read_text())
+        sidecar["parquet_sha256"] = "0" * 64
+        sidecar_path.write_text(json.dumps(sidecar))
+
+    status = cli.main(args)
+    validation = json.loads((output / "validation.json").read_text())
+    extent = validation["context_extent"]
+    if matching_digest:
+        assert status == 0
+        assert extent["decode"]["max_request_context_tokens"] == 1024
+    else:
+        assert status != 0
+        assert validation["prediction_exit_code"] != 0
+        assert extent["unavailable"] == "the published FPM timing table does not match its sidecar digest"
+        assert extent["decode"]["max_request_context_tokens"] is None
+
+
+def test_onboard_validation_rejects_non_native_coordinate_type(validation_case):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    args, _request, plan, _trace, output = validation_case
+    path = plan / "systems/data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
+    table = pq.ParquetFile(path).read()
+    index = table.schema.get_field_index("batch_size")
+    table = table.set_column(index, "batch_size", table[index].cast(pa.int32()))
+    pq.write_table(table, path)
+    metadata_path = path.with_suffix(".metadata.json")
+    metadata = json.loads(metadata_path.read_text())
+    metadata["parquet_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    metadata_path.write_text(json.dumps(metadata))
+
+    assert cli.main(args) != 0
+    validation = json.loads((output / "validation.json").read_text())
+    assert validation["status"] == "incomplete"
+    assert (
+        validation["context_extent"]["unavailable"] == "the published FPM timing table has an invalid batch_size column"
+    )
+
+
+@pytest.mark.parametrize(
+    ("variant", "missing_power_column"),
+    [
+        ("missing", None),
+        ("execution_profile", None),
+        ("model_path", None),
+        ("workload_kind", None),
+        ("null_digest", None),
+        ("power_window", None),
+        ("power_window", "power_w"),
+        ("power_window", "measurement_policy"),
+        ("wrong_backend_policy", None),
+        ("settled_tgp", None),
+        ("orphan_tgp", None),
+    ],
+)
+def test_onboard_validation_uses_timing_table_schema(validation_case, variant, missing_power_column):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from collector.fpm_forward.database import POWER_WINDOW_MEASUREMENT_POLICY, TGP_MEASUREMENT_POLICY
+
+    args, _request, plan, _trace, output = validation_case
+    path = plan / "systems/data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
+    metadata_path = path.with_suffix(".metadata.json")
+    metadata = json.loads(metadata_path.read_text())
+    cap_aware = variant in ("settled_tgp", "orphan_tgp")
+    powered = cap_aware or variant in ("power_window", "wrong_backend_policy")
+    metadata["schema_version"] = 8 if powered else 7
+    if variant != "missing":
+        table = pq.ParquetFile(path).read()
+        profile = pa.array(["full"] * table.num_rows)
+        digest = pa.nulls(table.num_rows) if variant == "null_digest" else pa.array([""] * table.num_rows)
+        for name, column in (
+            ("model_config_sha256", digest),
+            ("execution_profile", profile),
+            ("engram_residency", pa.array(["none"] * table.num_rows)),
+            ("input_modality", pa.array(["text"] * table.num_rows)),
+        ):
+            table = table.append_column(name, column)
+        if powered:
+            policy = {
+                "wrong_backend_policy": "sglbench_single_sample_power_window_v1",
+                "settled_tgp": TGP_MEASUREMENT_POLICY,
+                "orphan_tgp": TGP_MEASUREMENT_POLICY,
+            }.get(variant, POWER_WINDOW_MEASUREMENT_POLICY)
+            metadata["measurement_policy"] = policy
+            table = table.append_column("measurement_policy", pa.array([policy] * table.num_rows))
+            power = [250.0 if phase == "decode" else None for phase in table["workload_kind"].to_pylist()]
+            table = table.append_column("power_w", pa.array(power, type=pa.float64()))
+            if cap_aware:
+                metadata["tgp_limits"] = {
+                    "default_mw": 700_000,
+                    "min_mw": 475_000,
+                    "max_mw": 700_000,
+                    "increment_mw": 1_000,
+                }
+                for name in ("enforced_tgp_cap_mw", "nominal_tier_bps"):
+                    table = table.append_column(name, pa.nulls(table.num_rows, type=pa.int32()))
+                capped = table.slice(table.num_rows - 1).to_pylist()[0]
+                capped.update(enforced_tgp_cap_mw=475_000, model_config_sha256=None)
+                if variant == "orphan_tgp":
+                    capped.update(batch_size=1, total_kv_read_tokens=4096)
+                table = pa.concat_tables([table, pa.Table.from_pylist([capped], schema=table.schema)])
+                metadata["row_count"] = table.num_rows
+            if missing_power_column is not None:
+                table = table.drop([missing_power_column])
+        elif variant != "null_digest":
+            index = table.schema.get_field_index(variant)
+            table = table.set_column(index, variant, table[index].dictionary_encode())
+        pq.write_table(table, path)
+        metadata["parquet_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    metadata_path.write_text(json.dumps(metadata))
+
+    status = cli.main(args)
+    validation = json.loads((output / "validation.json").read_text())
+    assert "replay has not completed" not in validation["issues"]
+    invalid_column = {
+        "missing": "model_config_sha256",
+        "wrong_backend_policy": "measurement_policy",
+    }.get(variant, missing_power_column)
+    if variant == "orphan_tgp":
+        assert status != 0
+        assert validation["prediction_exit_code"] != 0
+        assert "matching baseline rows" in validation["context_extent"]["unavailable"]
+    elif invalid_column is not None:
+        assert status != 0
+        assert validation["prediction_exit_code"] != 0
+        assert validation["context_extent"]["unavailable"] == (
+            f"the published FPM timing table has an invalid {invalid_column} column"
+        )
+    else:
+        assert validation["context_extent"]["prefill"]["max_request_context_tokens"] == 768
+        assert validation["context_extent"]["decode"]["max_request_context_tokens"] == 1024
+        assert status == 0
+        assert validation["status"] == "covered"
 
 
 @pytest.mark.parametrize("validation_case", ["tp", "dep", "tep"], indirect=True)

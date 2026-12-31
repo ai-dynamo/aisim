@@ -1315,6 +1315,15 @@ def test_v8_power_library_validates_with_null_power(v8_entry):
     assert check_fpm_entry(v8_entry, MANIFEST) == []
 
 
+def test_stage_v8_power_library_preserves_timing_pair(v8_entry, tmp_path):
+    parquet, sidecar = _stage_args(v8_entry)
+    staged = stage_fpm_library(parquet, sidecar, output_dir=tmp_path / "staged", **KWARGS)
+
+    assert staged.parquet_path.resolve() == parquet.resolve()
+    assert read_library_metadata(staged.metadata_path)["schema_version"] == 8
+    assert pq.ParquetFile(staged.parquet_path).read(columns=["power_w"])["power_w"].null_count == 1
+
+
 def test_v8_power_row_model_and_snapshot(v8_entry):
     schema_id = "aic_fpm_forward_perf/v8"
     model = SCHEMA_MODELS[schema_id]

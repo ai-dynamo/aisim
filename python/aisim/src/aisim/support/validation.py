@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import warnings
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,267 @@ def _fpm_artifacts(plan: Path) -> list[dict[str, Any]]:
     return [
         _file_identity(path) for path in sorted((plan / "systems/data").rglob("fpm_forward_perf.*")) if path.is_file()
     ]
+
+
+def _selects_row(row: dict[str, Any], requested: tuple[str, ...], use_execution_columns: bool) -> bool:
+    """Mirror ``select_cell`` in the native ``perf_database/fpm_forward.rs`` (onboarding carries no DCP)."""
+
+    from aisim_core.fpm_profile import FPM_PROFILE_MATCH_COLUMNS
+    from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
+
+    identity = tuple("" if row[name] is None else str(row[name]) for name in FPM_PROFILE_MATCH_COLUMNS)
+    # The native loader ignores execution columns in schema 6.
+    identity += (
+        tuple(row[name] or "" for name in EXECUTION_COLUMNS) if use_execution_columns else LEGACY_EXECUTION_IDENTITY
+    )
+    if row.get("dcp") is not None:
+        identity += (str(row["dcp"]),)
+    legacy = len(requested) == len(FPM_PROFILE_MATCH_COLUMNS) and identity == requested + LEGACY_EXECUTION_IDENTITY
+    return identity == requested or legacy
+
+
+def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
+    """Longest one-request context the published rows of the replayed cell measure, per phase.
+
+    Direct-FPM interpolation never extrapolates, so a trace request longer than the measured extent cannot be
+    covered. Only the cell that replay selects counts: the profile deployment's system, backend and version
+    directory, and the native cell identity of that deployment. Like direct replay, it skips ``fake_fallback`` rows.
+    Without a profile deployment, the extent is unavailable. One-request rows give the context directly: prefill
+    reads ``total_kv_read_tokens`` and adds ``total_prefill_tokens``; decode reads ``total_kv_read_tokens``.
+    """
+
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    from aisim_core.data.fpm_library import LIBRARY_SCHEMA_NAME, MAX_WORKLOAD_COORDINATE
+    from aisim_core.fpm_profile import FPM_PROFILE_MATCH_COLUMNS
+    from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS
+
+    phases = ("prefill", "decode")
+    extent: dict[str, Any] = {"context_length": request.search.context_length}
+    for phase in phases:
+        extent[phase] = {"max_request_context_tokens": None, "max_total_kv_read_tokens": None}
+    deployment = request.profile_deployment()
+    if deployment is None:
+        extent["unavailable"] = "no FPM profile deployment identifies the replayed cell"
+        return extent
+    requested = tuple(deployment.match_identity())
+    if deployment.execution_profile is not None:
+        requested += tuple(deployment.execution_identity(request.fpm_profile.model_revision))
+    path = plan.joinpath(
+        "systems/data", deployment.system, deployment.backend, deployment.backend_version, "fpm_forward_perf.parquet"
+    )
+    if not path.is_file():
+        extent["unavailable"] = "the published FPM timing table is missing"
+        return extent
+    topology_columns = ("tp", "pp", "dp", "moe_tp", "moe_ep", "cp")
+    backend_columns = ("moe_backend", "attention_backend")
+    required_text = ("model_path", "workload_kind", *backend_columns)
+    required_types = {
+        "enable_wideep": pa.types.is_boolean,
+        "enable_eplb": pa.types.is_boolean,
+        "batch_size": pa.types.is_int64,
+        "total_kv_read_tokens": pa.types.is_int64,
+        "total_prefill_tokens": pa.types.is_int64,
+        "latency_ms": pa.types.is_float64,
+    }
+    nullable_text = tuple(
+        name
+        for name in FPM_PROFILE_MATCH_COLUMNS
+        if name not in topology_columns and name not in required_text and name not in required_types
+    )
+    try:
+        # This local pair uses the native replay schemas, including schema 8 for power measurements.
+        metadata = json.loads(path.with_suffix(".metadata.json").read_text(encoding="utf-8"))
+        if (
+            not isinstance(metadata, dict)
+            or metadata.get("schema_name") != LIBRARY_SCHEMA_NAME
+            or metadata.get("schema_version") not in (6, 7, 8)
+        ):
+            extent["unavailable"] = "the published FPM timing table has an unsupported schema"
+            return extent
+        use_execution_columns = metadata["schema_version"] >= 7
+        power_schema = metadata["schema_version"] == 8
+        policy_columns = ("measurement_policy",) if power_schema else ()
+        # Hash and read the same file handle, without Hive partition discovery.
+        with path.open("rb") as stream:
+            parquet = pq.ParquetFile(stream)
+            stream.seek(0)
+            if metadata.get("parquet_sha256") != hashlib.file_digest(stream, "sha256").hexdigest():
+                extent["unavailable"] = "the published FPM timing table does not match its sidecar digest"
+                return extent
+            stream.seek(0)
+            table = parquet.read()
+            parquet_schema = parquet.schema
+        if power_schema:
+            index = table.schema.get_field_index("power_w")
+            if index < 0 or not pa.types.is_float64(table.schema.field(index).type):
+                extent["unavailable"] = "the published FPM timing table has an invalid power_w column"
+                return extent
+        # Native replay uses the Parquet string type, even when Arrow restores a dictionary.
+        text_columns = {column.path for column in parquet_schema if column.logical_type.type == "STRING"}
+        if use_execution_columns:
+            nullable_text += EXECUTION_COLUMNS
+        # Preserve identity strings that the native reader retypes from legacy Parquet annotations.
+        identity_text = (*nullable_text, *backend_columns, *policy_columns)
+        for column in parquet_schema:
+            name = column.path
+            if name in identity_text and column.converted_type in ("ENUM", "JSON"):
+                index = table.schema.get_field_index(name)
+                if index >= 0:
+                    table = table.set_column(index, name, table[index].cast(pa.string()))
+                    text_columns.add(name)
+        # Native replay requires the columns but treats null identity values as empty.
+        for name in (*nullable_text, *topology_columns):
+            index = table.schema.get_field_index(name)
+            if index < 0:
+                extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
+                return extent
+            column = table[index]
+            if column.null_count == table.num_rows:
+                continue
+            if name in topology_columns:
+                valid = pa.types.is_int64(column.type)
+                if valid:
+                    bounds = pc.min_max(column).as_py()
+                    valid = bounds["min"] >= 0 and bounds["max"] <= MAX_WORKLOAD_COORDINATE
+            else:
+                valid = name in text_columns
+            if not valid:
+                extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
+                return extent
+        for name in (*required_text, *policy_columns):
+            index = table.schema.get_field_index(name)
+            if (
+                index < 0
+                or name not in text_columns
+                or table[index].null_count
+                or (name in backend_columns and "" in table[index].unique().to_pylist())
+            ):
+                extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
+                return extent
+        for name, check_type in required_types.items():
+            index = table.schema.get_field_index(name)
+            if index < 0 or not check_type(table.schema.field(index).type) or table[index].null_count:
+                extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
+                return extent
+        if not set(table["workload_kind"].unique().to_pylist()).issubset(phases):
+            extent["unavailable"] = "the published FPM timing table has an invalid workload_kind column"
+            return extent
+        rows = table.to_pylist()
+    except (OSError, ValueError, pa.ArrowException) as error:
+        # The extent is a diagnostic: a read failure must not hide the completed replay evidence.
+        extent["unavailable"] = f"the published FPM rows could not be read: {error}"
+        return extent
+    if any(not math.isfinite(row["latency_ms"]) or row["latency_ms"] <= 0 for row in rows):
+        extent["unavailable"] = "latency_ms must contain finite values greater than 0"
+        return extent
+    cap_aware = False
+    if power_schema:
+        from collector.fpm_forward.database import (
+            TGP_MEASUREMENT_POLICY,
+            _validate_cap_aware_measurement_rows,
+            _validate_power_schema,
+            _validate_tgp_rows,
+            power_measurement_policy,
+        )
+
+        cap_aware = metadata.get("measurement_policy") == TGP_MEASUREMENT_POLICY
+        policy = TGP_MEASUREMENT_POLICY if cap_aware else power_measurement_policy(deployment.backend)
+        if (
+            policy is None
+            or metadata.get("backend") != deployment.backend
+            or metadata.get("measurement_policy") != policy
+            or any(row["measurement_policy"] != policy for row in rows)
+        ):
+            extent["unavailable"] = "the published FPM timing table has an invalid measurement_policy column"
+            return extent
+        for row in rows:
+            value = row["power_w"]
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                extent["unavailable"] = "power_w must contain null or finite values greater than 0"
+                return extent
+        if cap_aware:
+            try:
+                _validate_power_schema(metadata, table.schema)
+                _validate_cap_aware_measurement_rows(rows)
+                # Native replay compares null and empty string identities as equal.
+                nullable_identity = (*nullable_text, "cell_id", "weight_quantization")
+                for row in rows:
+                    for name in nullable_identity:
+                        if row[name] is None:
+                            row[name] = ""
+                _validate_tgp_rows(rows, metadata["tgp_limits"], require_baselines=True)
+            except (KeyError, TypeError, ValueError) as error:
+                extent["unavailable"] = f"the published cap-aware FPM timing table is invalid: {error}"
+                return extent
+    # Match the coordinate domains enforced by the native timing-table loader.
+    if any(
+        not 1 <= row["batch_size"] <= MAX_WORKLOAD_COORDINATE
+        or not 0 <= row["total_kv_read_tokens"] <= MAX_WORKLOAD_COORDINATE
+        or not 0 <= row["total_prefill_tokens"] <= MAX_WORKLOAD_COORDINATE
+        or (row["workload_kind"] == "prefill" and row["total_prefill_tokens"] == 0)
+        or (row["workload_kind"] == "decode" and row["total_prefill_tokens"] != 0)
+        for row in rows
+    ):
+        extent["unavailable"] = "the published FPM timing table has invalid workload coordinates"
+        return extent
+    for row in rows:
+        if cap_aware and row["enforced_tgp_cap_mw"] is not None:
+            # Default-power replay uses only baseline rows from a cap-aware table.
+            continue
+        phase_name = row["workload_kind"]
+        if row["model_path"] != request.identity.model or not _selects_row(row, requested, use_execution_columns):
+            continue
+        if row.get("kv_seed_regime") == "fake_fallback":
+            # Direct replay omits fabricated-KV rows from both timing indexes (load_pair in fpm_forward.rs).
+            continue
+        phase = extent[phase_name]
+        total = row["total_kv_read_tokens"]
+        phase["max_total_kv_read_tokens"] = max(phase["max_total_kv_read_tokens"] or 0, total)
+        if row["batch_size"] == 1:
+            context = total + (row["total_prefill_tokens"] if phase_name == "prefill" else 0)
+            phase["max_request_context_tokens"] = max(phase["max_request_context_tokens"] or 0, context)
+    return extent
+
+
+def _mark_extent(request: SupportRequest, extent: dict[str, Any]) -> list[str]:
+    """Mark each phase's context extent and explain any unknown result or shortfall.
+
+    The replay coverage report remains the pass criterion because the trace determines which contexts are queried.
+    """
+
+    if "unavailable" in extent:
+        return [f"the context extent is unavailable: {extent['unavailable']}"]
+    target = request.search.context_length
+    deployment = request.profile_deployment()
+    memory = deployment.resources.runtime_memory if deployment is not None else None
+    hash_block = memory.hash_block_size_tokens if memory is not None else None
+    # Dynamo reserves one token in prefill and two in decode. Prefill also aligns the prefix.
+    prefill_gap = hash_block if hash_block is not None and hash_block < target else 1
+    notes = []
+    for phase in request.collection_phases:
+        value = extent[phase]["max_request_context_tokens"]
+        if value is None:
+            extent[phase]["reaches_context"] = None
+            notes.append(f"No one-request context was measured for {phase}.")
+            continue
+        gap = prefill_gap if phase == "prefill" else 2
+        threshold = max(1, target - gap)
+        if phase == "prefill" and hash_block is None and value < threshold:
+            extent[phase]["reaches_context"] = None
+            notes.append(
+                "The prefill context threshold is unknown because the profile does not record the hash block size."
+            )
+            continue
+        extent[phase]["reaches_context"] = value >= threshold
+        if not extent[phase]["reaches_context"]:
+            notes.append(
+                f"{phase} rows reach a one-request context of {value} tokens, short of the reviewed "
+                f"{target}-token context. Longer one-request contexts cannot be interpolated."
+            )
+    return notes
 
 
 def _prediction_config(request: SupportRequest, plan: Path, trace: Path) -> dict[str, Any]:
@@ -230,6 +492,10 @@ def run_validation(args: argparse.Namespace) -> int:
         report["agentic_model_projection"] = replay.get("agentic_model_projection")
     else:
         issues.append("no completed prediction report was produced")
+    extent = _context_extent(request, plan)
+    report["context_extent"] = extent
+    for note in _mark_extent(request, extent):
+        print(f"FPM context extent: {note}")
     if not coverage or coverage.get("status") != "covered":
         issues.append(
             "native direct-FPM query coverage did not pass; inspect the coverage report for missing coordinates"
