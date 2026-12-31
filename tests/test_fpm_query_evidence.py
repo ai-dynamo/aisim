@@ -592,9 +592,17 @@ def test_powered_direct_replay_exports_energy_and_source(profile, evidence_syste
                 enforced_tgp_cap_mw=None,
                 nominal_tier_bps=None,
             )
+            # Unequal endpoint latencies make weighted energy differ from
+            # blended power times blended latency (725 versus 750 W·ms per
+            # baseline millisecond at equal cap weights).
             capped_rows.extend(
-                {**row, "enforced_tgp_cap_mw": cap_mw, "power_w": draw}
-                for cap_mw, draw in ((475_000, 450.0), (550_000, 550.0))
+                {
+                    **row,
+                    "enforced_tgp_cap_mw": cap_mw,
+                    "power_w": draw,
+                    "latency_ms": row["latency_ms"] * scale,
+                }
+                for cap_mw, draw, scale in ((475_000, 450.0, 2.0), (550_000, 550.0, 1.0))
             )
             row["latency_ms"] *= 0.9
             row["power_w"] = 650.0
@@ -636,7 +644,21 @@ def test_powered_direct_replay_exports_energy_and_source(profile, evidence_syste
     finally:
         runner.close()
     assert report.metrics["completed_requests"] == 3
-    assert report.metrics["power_w"] == pytest.approx(500.0)
+    # Each request contributes 2 ms of prefill and decode passes of 4 ms and
+    # 5 ms on the baseline grid. At 512.5 W the cap endpoints are equal weight.
+    per_request_ms = 2 + 4 + 5
+    if cap_w is None:
+        expected_power = 500.0
+        expected_energy = 3 * per_request_ms * expected_power
+    else:
+        endpoint_energy_per_ms = 0.5 * 2.0 * 450.0 + 0.5 * 1.0 * 550.0
+        latency_scale = 0.5 * 2.0 + 0.5 * 1.0
+        blended_power_times_latency = latency_scale * (0.5 * 450.0 + 0.5 * 550.0)
+        assert endpoint_energy_per_ms == 725.0
+        assert blended_power_times_latency == 750.0
+        expected_energy = 3 * per_request_ms * endpoint_energy_per_ms
+        expected_power = endpoint_energy_per_ms / latency_scale
+    assert report.metrics["power_w"] == pytest.approx(expected_power)
     assert report.metrics["power_coverage"] == 1.0
     details = build_prediction_details(report.metadata["native_report"], ["energy", "source", "time"])
     schema = json.loads(
@@ -644,10 +666,7 @@ def test_powered_direct_replay_exports_energy_and_source(profile, evidence_syste
     )
     jsonschema.validate(details, schema)
     energy = details["sections"]["energy"]["diagnostics"]
-    # Each request contributes 2 ms of prefill and two decode passes of 4/5 ms.
-    # 512.5 W lies halfway between the 475 and 550 W settings. At equal endpoint
-    # latency, the measured draws of 450 and 550 W blend to 500 W.
-    assert energy["energy_wms"] == pytest.approx(3 * (2 + 4 + 5) * 500)
+    assert energy["energy_wms"] == pytest.approx(expected_energy)
     assert details["sections"]["source"]["status"] == "available"
     for section in (
         details["sections"]["source"],
