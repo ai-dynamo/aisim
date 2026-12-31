@@ -881,6 +881,7 @@ pub(crate) struct VllmCore {
     pub(super) kv_manager: G1Manager,
     kvcm_v2: Option<TrtllmKvcmV2>,
     speculative_sampler: Option<AcceptanceSampler>,
+    /// Whether this rank prepared a forward, or the group ran one after scheduling.
     forward_in_pass: bool,
     /// Native MTP lookahead depth, fixed by the worker configuration.
     native_mtp_depth: Option<usize>,
@@ -1926,6 +1927,7 @@ impl VllmCore {
 
     /// Idle ranks count their peers' forwards too.
     pub(crate) fn finish_group_pass(&mut self, any_rank_ran_model: bool) {
+        self.forward_in_pass = any_rank_ran_model;
         if let Some(sampler) = &mut self.speculative_sampler {
             sampler.finish_group_pass(any_rank_ran_model);
         }
@@ -3337,9 +3339,11 @@ impl VllmCore {
     }
 
     pub(crate) fn complete_engine_boundary(&mut self, now_ms: f64) {
+        let ran_model = std::mem::take(&mut self.forward_in_pass);
         self.last_pass_end_ms = std::mem::take(&mut self.pass_ran_work).then_some(now_ms);
         if let Some(adapter) = self.native_host_offload.as_mut() {
-            let progress = adapter.complete_engine_boundary(&mut self.kv_manager, now_ms);
+            let progress =
+                adapter.complete_engine_boundary(&mut self.kv_manager, now_ms, ran_model);
             self.apply_host_progress(progress);
             self.settle_loads_in_empty_steps(now_ms);
         }
@@ -3364,6 +3368,13 @@ impl VllmCore {
         }
     }
 
+    fn wake_connector_deadline_waiters(&mut self) {
+        self.state.wake_connector_deadline_waiters();
+        if let Some(adapter) = &mut self.native_host_offload {
+            adapter.clear_g3_relookup();
+        }
+    }
+
     fn apply_host_progress(&mut self, progress: HostTransferProgress) {
         if let Some(kvcm) = &mut self.kvcm_v2 {
             for hash in progress.completed_kvcm_snapshots {
@@ -3372,7 +3383,7 @@ impl VllmCore {
         }
         self.activate_completed_loads(progress.completed_loads);
         if progress.completed_any {
-            self.state.wake_connector_deadline_waiters();
+            self.wake_connector_deadline_waiters();
             // A completed D2H may have released a deferred destination's
             // capacity; the next pass boundary retries the reservation.
             if !self.pending_destinations.is_empty() {
@@ -3722,7 +3733,7 @@ impl VllmCore {
             });
         if !due.is_empty() {
             self.activate_loads_now(due);
-            self.state.wake_connector_deadline_waiters();
+            self.wake_connector_deadline_waiters();
         }
     }
 
@@ -3739,7 +3750,7 @@ impl VllmCore {
             });
         if !due.is_empty() {
             self.activate_loads_now(due);
-            self.state.wake_connector_deadline_waiters();
+            self.wake_connector_deadline_waiters();
         }
     }
 
@@ -5359,7 +5370,7 @@ impl VllmCore {
             }
         }
         if cancelled_host_load {
-            self.state.wake_connector_deadline_waiters();
+            self.wake_connector_deadline_waiters();
         }
         let Some(request) = self.state.requests.get(&uuid) else {
             return;
@@ -8669,13 +8680,15 @@ mod shared_g2_hold_tests {
 #[cfg(test)]
 mod g3_rank_progress_tests {
     //! A thrashing G3 restore counts rounds only while its rank schedules no
-    //! work and emits no output.
+    //! work and emits no output. A promotion that evicts G2 blocks repeats the
+    //! rank's waiting lookups at vLLM's next step.
 
     use super::*;
     use crate::engine::common::sequence::RequestSequence;
     use crate::engine::g3_offload::{Direction, G3Tier, SharedG3Tier};
     use crate::engine::host_offload::HostBlockKey;
     use crate::engine::{G3OffloadConfig, G3Scope, NativeHostOffloadConfig};
+    use std::sync::Arc;
 
     const BLOCK: usize = 4;
     const THRASHER: u128 = 1;
@@ -8686,6 +8699,10 @@ mod g3_rank_progress_tests {
     }
 
     fn core() -> (VllmCore, SharedG3Tier) {
+        core_reading_at(1.0)
+    }
+
+    fn core_reading_at(read_bandwidth_gbps: f64) -> (VllmCore, SharedG3Tier) {
         let args = MockEngineArgs::builder()
             .num_gpu_blocks(512)
             .block_size(BLOCK)
@@ -8701,7 +8718,7 @@ mod g3_rank_progress_tests {
                 scope: G3Scope::WorkerLocal,
                 num_g3_blocks: 64,
                 latency_to_first_byte_ms: 0.0,
-                read_bandwidth_gbps: 1.0,
+                read_bandwidth_gbps,
                 write_bandwidth_gbps: 1.0,
                 shared_read_bandwidth_gbps: 0.0,
                 shared_write_bandwidth_gbps: 0.0,
@@ -8842,5 +8859,254 @@ mod g3_rank_progress_tests {
         );
         assert_eq!(admitted, [(thrasher, 8.781_124_999_999_797)]);
         assert_eq!(g3_stats(&registry), (1, 1199 + 1024));
+    }
+
+    #[test]
+    fn an_empty_step_repeats_the_lookups_a_promotion_evicted_under() {
+        // A block takes 10 ms to read, ten of vLLM's empty steps.
+        let (mut core, registry) = core_reading_at(1e-4);
+        let thrasher = submit(&mut core, THRASHER, thrash_prompt(), 1);
+        let (_, admitted) = drive(&mut core, 1.0, |_| {}, |core| !waiting(core, thrasher));
+        // Later promotions evict blocks of the prompt. The one staged
+        // at 62 ms takes the first block: a step later the lookup finds it
+        // gone and G2 full of promotions in flight, which is a miss in vLLM
+        // too, and the request is scheduled without waiting for a read.
+        assert_eq!(admitted, [(thrasher, 63.0)]);
+        assert_eq!(g3_stats(&registry), (0, 4));
+    }
+
+    #[test]
+    fn the_next_pass_repeats_the_lookups_a_promotion_evicted_under() {
+        let (mut core, registry) = core_reading_at(1e-4);
+        // The decode is scheduled in every pass, so no step is empty.
+        let decode = submit(&mut core, 2, (1000..1004).collect(), 1300);
+        let thrasher = submit(&mut core, THRASHER, thrash_prompt(), 1);
+        let (_, admitted) = drive(&mut core, 1.0, |_| {}, |core| !waiting(core, thrasher));
+        // The pass at 41.2 ms stages a promotion that evicts the first blocks
+        // and lands at 71.2 ms. The pass after it repeats the lookup: the
+        // first block is gone and G2 has no room to promote it.
+        assert_eq!(admitted, [(decode, 1.0), (thrasher, 47.183_618)]);
+        assert_eq!(g3_stats(&registry), (0, 2));
+    }
+
+    #[test]
+    fn a_sub_millisecond_pass_repeats_the_lookups_when_the_pass_ends() {
+        use crate::engine::TimingModelConfig;
+        use crate::engine::common::perf_model::PerfModel;
+
+        // Eight full prompt blocks (32 tokens + 3 tail) vs four-block G2.
+        let prompt: Vec<u32> = (0..35).collect();
+        let timing = crate::engine::timing::built_in_timing_model(&TimingModelConfig::Fixed {
+            prefill_ms: 0.5,
+            decode_ms: 0.5,
+        })
+        .unwrap();
+        let args = MockEngineArgs::builder()
+            .num_gpu_blocks(512)
+            .block_size(BLOCK)
+            .max_num_batched_tokens(Some(64))
+            .max_num_seqs(Some(4))
+            .kv_cache_bytes_per_token(Some(250))
+            .native_host_offload(Some(NativeHostOffloadConfig::new(4)))
+            .perf_model(Arc::new(PerfModel::External { timing }))
+            .build()
+            .unwrap();
+        let mut core = VllmCore::new_with_worker_rank(args, 0, 0, 0, false, None).unwrap();
+        let registry = G3Tier::new(
+            G3OffloadConfig {
+                scope: G3Scope::WorkerLocal,
+                num_g3_blocks: 64,
+                latency_to_first_byte_ms: 0.0,
+                read_bandwidth_gbps: 1e-4,
+                write_bandwidth_gbps: 1.0,
+                shared_read_bandwidth_gbps: 0.0,
+                shared_write_bandwidth_gbps: 0.0,
+            },
+            1,
+            BLOCK * 250,
+        )
+        .unwrap();
+        let (_, identities) = RequestSequence::new(
+            Uuid::nil(),
+            prompt.clone(),
+            1,
+            1,
+            BLOCK,
+            true,
+            false,
+            false,
+            None,
+        );
+        let keys = identities
+            .iter()
+            .filter_map(|identity| identity.sequence_hash)
+            .map(HostBlockKey::new)
+            .collect::<Vec<_>>();
+        assert_eq!(keys.len(), 8);
+        {
+            let mut g3 = registry.lock().unwrap();
+            g3.submit(0, Direction::Write, &keys, 0.0).unwrap();
+            g3.take_completed(0, 1.0);
+        }
+        core.set_g3_offload(registry.clone(), 0);
+
+        // Decode runs 0.5 ms passes from 1.0 through 41.5 ms (prefill + 80 decodes).
+        // At 1.0 ms thrasher promotes blocks 0..4 (40 ms -> lands at 41.0 ms).
+        // At 41.0 ms thrasher sees blocks 0..4 hit and promotes blocks 4..8,
+        // evicting all four earlier blocks during the 41.0..41.5 ms decode pass.
+        // The repeat fires when that 0.5 ms pass ends at 41.5 ms (not 42.0 ms).
+        let decode = submit(&mut core, 2, (1000..1004).collect(), 81);
+        let thrasher = submit(&mut core, THRASHER, prompt, 1);
+        let (_, admitted) = drive(&mut core, 1.0, |_| {}, |core| !waiting(core, thrasher));
+        assert_eq!(admitted, [(decode, 1.0), (thrasher, 41.5)]);
+        assert_eq!(g3_stats(&registry), (0, 2));
+    }
+
+    #[test]
+    fn a_g2_completion_clears_a_pending_relookup() {
+        use crate::engine::TimingModelConfig;
+        use crate::engine::common::perf_model::PerfModel;
+
+        // 1,000 B block: G2 D2H at 2.5e-3 GB/s takes 0.4 ms; G3 read/write at
+        // 1e-4 GB/s takes 10 ms.
+        let timing = crate::engine::timing::built_in_timing_model(&TimingModelConfig::Fixed {
+            prefill_ms: 0.2,
+            decode_ms: 0.2,
+        })
+        .unwrap();
+        let args = MockEngineArgs::builder()
+            .num_gpu_blocks(512)
+            .block_size(BLOCK)
+            .max_num_batched_tokens(Some(64))
+            .max_num_seqs(Some(4))
+            .kv_cache_bytes_per_token(Some(250))
+            .native_host_offload(Some(
+                NativeHostOffloadConfig::new(4).with_bandwidths(2.5e-3, 2.5e-3),
+            ))
+            .perf_model(Arc::new(PerfModel::External { timing }))
+            .build()
+            .unwrap();
+        let mut core = VllmCore::new_with_worker_rank(args, 0, 0, 0, false, None).unwrap();
+        let registry = G3Tier::new(
+            G3OffloadConfig {
+                scope: G3Scope::WorkerLocal,
+                num_g3_blocks: 64,
+                latency_to_first_byte_ms: 0.0,
+                read_bandwidth_gbps: 1e-4,
+                write_bandwidth_gbps: 1e-4,
+                shared_read_bandwidth_gbps: 0.0,
+                shared_write_bandwidth_gbps: 0.0,
+            },
+            1,
+            BLOCK * 250,
+        )
+        .unwrap();
+        // Seed all four blocks in G3, then promote only the first three into
+        // G2 (leaving G1 empty so `extended` looks them up in G2).
+        let prefix: Vec<u32> = (0..12).collect();
+        let extended: Vec<u32> = (0..16).collect();
+        let (_, identities) = RequestSequence::new(
+            Uuid::nil(),
+            extended.clone(),
+            1,
+            1,
+            BLOCK,
+            true,
+            false,
+            false,
+            None,
+        );
+        let keys = identities
+            .iter()
+            .filter_map(|identity| identity.sequence_hash)
+            .map(HostBlockKey::new)
+            .collect::<Vec<_>>();
+        assert_eq!(keys.len(), 4);
+        {
+            let mut g3 = registry.lock().unwrap();
+            g3.submit(0, Direction::Write, &keys, 0.0).unwrap();
+            g3.take_completed(0, 40.0);
+        }
+        core.set_g3_offload(registry.clone(), 0);
+
+        // Promote keys[0..3] into G2 (40.0 -> lands at 70.0), then drop the
+        // requester before it loads into G1 so keys[0..3] sit resident in G2.
+        let seeder = submit(&mut core, 10, prefix, 1);
+        let pass = core.execute_pass(&mut TraceCollector::default(), 40.0);
+        assert!((pass.end_ms - 40.0).abs() < 1e-9);
+        core.complete_engine_boundary(pass.end_ms);
+        assert!((core.next_internal_deadline_ms().unwrap() - 70.0).abs() < 1e-9);
+        core.process_internal_work(70.0);
+        core.drop_request_at(seeder, Some(70.0), Some(70.0));
+
+        // At 80.0 ms, a 1-block request runs (80.0..80.2) and submits a 0.4 ms
+        // D2H occupying the 4th G2 slot (lands at 80.6 ms).
+        submit(&mut core, 11, (2000..2004).collect(), 1);
+        let pass = core.execute_pass(&mut TraceCollector::default(), 80.0);
+        assert!((pass.end_ms - 80.2).abs() < 1e-9);
+        core.complete_engine_boundary(pass.end_ms);
+
+        // At 80.2 ms (empty step), `extended` hits keys[0..3] in G2 and promotes
+        // keys[3] from G3 (lands at 90.2 ms), evicting keys[0] and arming
+        // relookup_at = 81.2 ms.
+        let extended_id = submit(&mut core, 12, extended.clone(), 1);
+        let pass = core.execute_pass(&mut TraceCollector::default(), 80.2);
+        assert!((pass.end_ms - 80.2).abs() < 1e-9);
+        core.complete_engine_boundary(pass.end_ms);
+        assert!(waiting(&core, extended_id));
+        let d2h_deadline = core.next_internal_deadline_ms().unwrap();
+        assert!((d2h_deadline - 80.6).abs() < 1e-9);
+
+        // At 80.6 ms the G2 D2H finishes, waking waiting lookups and clearing
+        // the pending 81.2 ms relookup; the next deadline is the 90.2 ms G3 read.
+        core.process_internal_work(d2h_deadline);
+        assert!(core.is_ready());
+        assert!((core.next_internal_deadline_ms().unwrap() - 90.2).abs() < 1e-9);
+
+        // Dropping a request with a pending relookup clears the repeat timer too.
+        let pass = core.execute_pass(&mut TraceCollector::default(), d2h_deadline);
+        assert!((pass.end_ms - d2h_deadline).abs() < 1e-9);
+        core.complete_engine_boundary(pass.end_ms);
+        // `extended` re-promoted keys[0] (evicting keys[1]) and armed a 1 ms
+        // repeat at `d2h_deadline + 1.0` (~81.6 ms).
+        assert!((core.next_internal_deadline_ms().unwrap() - (d2h_deadline + 1.0)).abs() < 1e-9);
+        core.drop_request_at(extended_id, Some(d2h_deadline), Some(d2h_deadline));
+        // The 1 ms repeat is gone; the earliest remaining work is the G3 write
+        // of request 11's block (`d2h_deadline + 10.0` = 90.6 ms; the two G3
+        // reads share bandwidth and finish at 99.8 ms).
+        assert!((core.next_internal_deadline_ms().unwrap() - (d2h_deadline + 10.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_idle_dp_sibling_fires_relookup_when_a_sub_millisecond_group_pass_ends() {
+        let (mut core, _registry) = core_reading_at(1e-4);
+
+        // Stage blocks 0..4 (1.0 -> 41.0), then at 41.0 take an empty step that
+        // stages blocks 4..7 (evicting 0..3 and arming relookup_at = 42.0).
+        let thrasher = submit(&mut core, THRASHER, thrash_prompt(), 1);
+        let pass = core.execute_pass(&mut TraceCollector::default(), 1.0);
+        assert_eq!(pass.end_ms, 1.0);
+        core.complete_engine_boundary(1.0);
+        core.process_internal_work(41.0);
+
+        core.prepare_group_pass(1, 2);
+        let pass = core.execute_pass(&mut TraceCollector::default(), 41.0);
+        assert_eq!(pass.end_ms, 41.0);
+        assert!(!core.model_work_in_pass());
+        // Group ran no model work: relookup stays armed at 42.0 ms.
+        core.finish_group_pass(false);
+        core.complete_engine_boundary(41.0);
+        assert!(!core.is_ready());
+        assert_eq!(core.next_internal_deadline_ms(), Some(42.0));
+
+        // While this rank is idle, a sibling attention-DP rank runs a 0.5 ms
+        // pass (41.0..41.5): the shared boundary fires relookup at 41.5 ms.
+        core.prepare_group_pass(2, 2);
+        assert!(!core.model_work_in_pass());
+        core.finish_group_pass(true);
+        core.complete_engine_boundary(41.5);
+        assert!(core.is_ready());
+        assert!(waiting(&core, thrasher));
+        assert_eq!(core.next_internal_deadline_ms(), Some(71.0));
     }
 }
