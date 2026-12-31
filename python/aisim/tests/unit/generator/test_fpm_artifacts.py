@@ -2093,6 +2093,12 @@ def test_fpm_single_node_validates_clique_label_without_adding_affinity():
         (["--data-parallel-rank", "0"], "--data-parallel-rank"),
         (["--data-parallel-external-lb"], "--data-parallel-external-lb"),
         (["-dpn", "0"], "--data-parallel-rank"),
+        (["-dpr", "0"], "--data-parallel-start-rank"),
+        (["-dpl", "1"], "--data-parallel-size-local"),
+        (["-dpa", "leader.example"], "--data-parallel-address"),
+        (["-dpp", "29510"], "--data-parallel-rpc-port"),
+        (["-dph"], "--data-parallel-hybrid-lb"),
+        (["-dpe"], "--data-parallel-external-lb"),
         # argparse prefix abbreviations that vLLM's parser resolves (allow_abbrev).
         (["--data-parallel-ran=0"], "--data-parallel-rank"),
         (["--data_parallel_ext"], "--data-parallel-external-lb"),
@@ -2104,6 +2110,7 @@ def test_fpm_single_node_validates_clique_label_without_adding_affinity():
         (["-tp", "4"], "--tensor-parallel-size"),
         (["--tensor-parallel", "4"], "--tensor-parallel-size"),
         (["-pp", "2"], "--pipeline-parallel-size"),
+        (["-pcp", "2"], "--prefill-context-parallel-size"),
         (["-pc", "2"], "--prefill-context-parallel-size"),
         # Attached short-alias values.
         (["-n4"], "--nnodes"),
@@ -2111,6 +2118,7 @@ def test_fpm_single_node_validates_clique_label_without_adding_affinity():
         (["-dp2"], "--data-parallel-size"),
         (["-tp4"], "--tensor-parallel-size"),
         (["-dpn0"], "--data-parallel-rank"),
+        (["-dpl1"], "--data-parallel-size-local"),
         # A vLLM config file can set any owned option.
         (["--config", "engine.yaml"], "--config"),
         (["--config=engine.yaml"], "--config"),

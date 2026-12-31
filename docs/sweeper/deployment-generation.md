@@ -623,10 +623,10 @@ arguments. Callers must not pass Generator-owned orchestration options such as
 `--data-parallel-rank`, or the topology sizes `--tensor-parallel-size`,
 `--pipeline-parallel-size`, `--data-parallel-size` and
 `--prefill-context-parallel-size`, in `extra_cli_args`. The Generator rejects
-every spelling that vLLM accepts for them: short aliases such as `-dp`, attached
-values such as `-n4`, dotted JSON fields such as `--master-addr.host=...`,
-underscores, and argparse prefix abbreviations such as `--data-parallel-ran`. It also rejects `--config`, because a vLLM config file
-can set any of these options.
+their short aliases, such as `-dp` and `-dpl`, and attached numeric values,
+such as `-n4`. It also rejects underscore spellings, dotted JSON fields such as
+`--master-addr.host=...`, and prefix abbreviations such as `--data-parallel-ran`.
+It rejects `--config` because a vLLM configuration file can set these options.
 On multinode runs, leave `DYN_FPM_WORKER_ID` unset so the
 script derives `<FPM_RUN_ID>-node<N>`, unless the collector supplies a distinct
 value to each process.
