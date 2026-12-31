@@ -1646,3 +1646,17 @@ def test_model_config_init_names_the_warmup_flag_of_a_negative_count(tmp_path, c
         cli.main(_config_args(tmp_path / "request.yaml", source, resources, warmup_iterations=-1))
     assert error.value.code == 2
     assert "  --warmup-iterations: Input should be greater than or equal to 0" in capsys.readouterr().err.splitlines()
+
+
+def test_onboard_reports_data_that_cannot_be_loaded(monkeypatch, capsys):
+    from aisim import main as cli
+    from aisim_core.data.fetch import TransferError
+
+    def unreachable(args):
+        raise TransferError("catalog/dataset.json: no route")
+
+    monkeypatch.setattr(cli, "run_support_command", unreachable)
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["onboard", "resume", "--checkpoint", "checkpoint.json"])
+    assert caught.value.code == 2
+    assert "catalog/dataset.json: no route" in capsys.readouterr().err

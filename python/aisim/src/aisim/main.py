@@ -422,9 +422,11 @@ def _main(argv: Sequence[str] | None = None, *, _prepared_config: dict[str, Any]
         except KeyboardInterrupt:
             return 130
     if args.command == "onboard":
+        from aisim_core.data.fetch import DataFetchError
+
         try:
             return run_support_command(args)
-        except (ValidationError, ValueError, OSError) as exc:
+        except (ValidationError, ValueError, OSError, DataFetchError) as exc:
             parser.error(str(exc))
         except KeyboardInterrupt:
             return 130

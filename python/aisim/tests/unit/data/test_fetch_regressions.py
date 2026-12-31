@@ -15,6 +15,7 @@ from aisim_core.data.fetch import (
     Cache,
     HfTransport,
     IntegrityError,
+    RevisionError,
     TransferError,
     fetch,
     fetch_support,
@@ -224,6 +225,38 @@ def test_the_hub_transport_reports_file_sizes_from_repository_metadata(monkeypat
     assert (REPO, ("catalog/dataset.json",), "dataset", SHA) in calls and ("token", False) in calls
     assert transport.file_size(REPO, SHA, "folder") is None  # no size reported
     assert transport.file_size(REPO, SHA, "broken") is None  # a failed probe loses only the early check
+
+
+@pytest.mark.parametrize("client_error", ["connection", "cache"])
+def test_an_unreachable_hub_is_a_data_fetch_error(monkeypatch, client_error):
+    import huggingface_hub
+    from huggingface_hub.errors import HTTPError, LocalEntryNotFoundError
+
+    error = {"connection": HTTPError, "cache": LocalEntryNotFoundError}[client_error]("no route")
+
+    def unreachable(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(huggingface_hub.HfApi, "repo_info", unreachable)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", unreachable)
+    transport = HfTransport(token=False)
+    with pytest.raises(RevisionError, match=f"{REPO}@main: .*no route") as caught:
+        transport.resolve_revision(REPO, "main")
+    assert caught.value.__cause__ is error
+    with pytest.raises(TransferError, match="catalog/dataset.json: .*no route") as caught:
+        list(transport.open_file(REPO, SHA, "catalog/dataset.json"))
+    assert caught.value.__cause__ is error
+
+
+def test_the_hub_transport_leaves_other_errors_alone(monkeypatch):
+    import huggingface_hub
+
+    def invalid(*args, **kwargs):
+        raise ValueError("invalid repository id")
+
+    monkeypatch.setattr(huggingface_hub.HfApi, "repo_info", invalid)
+    with pytest.raises(ValueError, match="invalid repository id"):
+        HfTransport(token=False).resolve_revision(REPO, "main")
 
 
 def test_the_successor_alias_probes_the_physical_path(tmp_path):

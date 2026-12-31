@@ -96,7 +96,7 @@ from aisim_core.sdk.config_builders import apply_nextn, build_model_config, vali
 from aisim_core.sdk.errors import ModelBuildRefusal
 from aisim_core.sdk.fpm_model_metadata import attach_quantization_sidecar, inherit_decoder_precision
 from aisim_core.sdk.fpm_profile import FpmModelProfile, _load_fpm_timing_profile
-from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError, ModelFiles
+from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError, ModelFiles, offline_requested
 from aisim_core.sdk.memory.vllm_registry import (
     default_causal_lm,
     has_remote_model,
@@ -768,6 +768,8 @@ def _config_only_backend_version(
             return slots["current"]
         return perf_database.get_latest_database_version(system, backend, systems_paths=roots)
     except MissingDataError:
+        if not offline_requested():
+            raise  # a failed download must not pass for a platform without data
         return None
 
 
@@ -784,6 +786,8 @@ def _config_only_system_spec(
             else {}
         )
     except MissingDataError:
+        if not offline_requested():
+            raise  # a failed download must not pass for a platform without data
         return {}
 
 

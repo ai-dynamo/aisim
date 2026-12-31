@@ -737,6 +737,8 @@ def _gate_failure(exc: Exception) -> dict[str, Any]:
 
 
 def validate_serving(args: argparse.Namespace) -> int:
+    from aisim_core.data.fetch import DataFetchError
+
     from .serving_validation import (
         prepare_serving_validation,
         run_serving_benchmark,
@@ -804,7 +806,7 @@ def validate_serving(args: argparse.Namespace) -> int:
         combined["gates"]["replay"] = replay
         active_gate = "collection"
         expected = _serving_expected(original, plan, frozen)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, DataFetchError) as exc:
         combined["gates"][active_gate] = _gate_failure(exc)
     else:
         try:
@@ -861,7 +863,7 @@ def validate_serving(args: argparse.Namespace) -> int:
                     "missing_evidence": serving["missing_evidence"],
                     "failures": serving["failures"],
                 }
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, DataFetchError) as exc:
             combined["gates"]["serving"] = _gate_failure(exc)
     combined["status"] = _status(combined["gates"])
     if combined["status"] == "passed":
