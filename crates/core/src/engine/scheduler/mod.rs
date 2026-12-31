@@ -291,8 +291,17 @@ pub struct AdmissionEvent {
 #[non_exhaustive]
 pub struct EnginePassResult {
     pub(crate) forward_time: ForwardTime,
-    /// Requests the pass committed work for.
+    /// Requests the pass committed work for. A supplied scheduler lists every
+    /// request its forward runs, with or without an output: a request
+    /// cancelled while the pass is in flight stays accounted to the engine
+    /// until the pass ends only if it is listed; see
+    /// [`Scheduler::resolve_pass`].
     pub committed_requests: Vec<Uuid>,
+    /// Requests that the forward this pass observes ran or kept KV for,
+    /// where `committed_requests` does not say so: under the SGLang host loop
+    /// those of the previous launch, and under vLLM, whose pass observes its
+    /// own forward, the recomputed chunks that sample nothing.
+    pub(crate) observed_requests: Vec<Uuid>,
     /// When the pass's forward ends.
     pub end_ms: f64,
     /// Modeled pass boundary with serial batch selection excluded, when charged.
@@ -363,6 +372,7 @@ impl EnginePassResult {
         Self {
             forward_time: ForwardTime::default(),
             committed_requests: Vec::new(),
+            observed_requests: Vec::new(),
             end_ms,
             end_without_selection_ms: None,
             same_timestamp_retry: SameTimestampRetry::NotApplicable,
@@ -607,6 +617,13 @@ impl EngineCore {
             Self::Vllm(core) => Scheduler::is_drained(core),
             Self::Custom(core) => core.is_drained(),
             Self::Sglang(core) => core.is_drained(),
+        }
+    }
+
+    pub(crate) fn has_deferred_cancellation(&self, request_id: Uuid) -> bool {
+        match self {
+            Self::Vllm(_) | Self::Custom(_) => false,
+            Self::Sglang(core) => core.has_deferred_cancellation(request_id),
         }
     }
 

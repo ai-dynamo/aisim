@@ -215,6 +215,10 @@ impl DisaggActionQueues {
     }
 
     fn remove(&mut self, uuid: Uuid) {
+        // A request usually retires with nothing queued; skip the scans then.
+        if !self.queued_by_uuid.contains_key(&uuid) {
+            return;
+        }
         self.pending.retain(|(action_uuid, _)| *action_uuid != uuid);
         self.waiting_prefill
             .retain(|(action_uuid, _)| *action_uuid != uuid);
@@ -296,6 +300,9 @@ struct DisaggFlowState {
     /// Shared links for bandwidth-priced transfers; `None` keeps fixed delays.
     links: Option<TransferLinks>,
     conformance_capture: Option<HandoffConformanceCapture>,
+    /// An external workload source drives the run. Its cancellation ends a
+    /// request at once, before the handoff has cleaned up.
+    external_source: bool,
 }
 
 enum PrefillSignalDisposition {
@@ -454,7 +461,21 @@ impl DisaggFlowState {
             stale_transfer_events: 0,
             links,
             conformance_capture: capture_conformance.then(HandoffConformanceCapture::default),
+            external_source: false,
         }
+    }
+
+    /// Whether an external source has cancelled `uuid`, whose handoff may
+    /// still be cleaning up. Its workers go on until they learn of it: a
+    /// worker inside a pass when the pass ends, and a handoff action issued
+    /// earlier when it is applied. What they report for the request from
+    /// then on is dropped: it reaches no router and no client, and stamps
+    /// nothing on the request's record.
+    fn cancelled_by_source(&self, uuid: Uuid) -> bool {
+        self.external_source
+            && self.requests.get(&uuid).is_some_and(|state| {
+                state.terminal_status() == Some(ReplayTerminalStatus::Canceled)
+            })
     }
 
     #[inline(never)]
@@ -690,6 +711,12 @@ impl DisaggFlowState {
         _stats: &mut DisaggRuntimeStats,
     ) -> Result<()> {
         for event in events {
+            let (LifecycleEvent::SourceHeld { request_id, .. }
+            | LifecycleEvent::DestinationReserved { request_id, .. }
+            | LifecycleEvent::TtftMilestone { request_id, .. }) = event;
+            if self.cancelled_by_source(request_id) {
+                continue;
+            }
             match event {
                 LifecycleEvent::SourceHeld {
                     handoff_id,
@@ -923,7 +950,9 @@ impl DisaggFlowState {
                 .push(NormalizedHandoffEvent::DestinationActivated);
         }
         self.state_mut(uuid)?.ready_decode();
-        collector.on_destination_activated(uuid, now_ms);
+        if !self.cancelled_by_source(uuid) {
+            collector.on_destination_activated(uuid, now_ms);
+        }
         #[cfg(test)]
         stats
             .transition_log
@@ -963,7 +992,9 @@ impl DisaggFlowState {
         collector: &mut TraceCollector,
         stats: &mut DisaggRuntimeStats,
     ) -> Result<()> {
-        collector.on_source_released(uuid, now_ms);
+        if !self.cancelled_by_source(uuid) {
+            collector.on_source_released(uuid, now_ms);
+        }
         self.acknowledge_action(uuid, action, outcome, now_ms, collector)?;
         self.process_lifecycle_events(lifecycle_events, now_ms, collector, stats)
     }
@@ -1094,6 +1125,17 @@ pub(crate) type RoundRobinDisaggRuntime =
 /// A placed prefill waiting for tokenization: id, worker, handoff action and resolved KV hint.
 type TokenizingPrefill = (Uuid, usize, IssuedHandoffAction, Option<KvHintSource>);
 
+/// A request whose `CancelSource` reached a prefill worker that still
+/// accounts for it: a host-loop forward that ran it is not observed yet.
+/// Quiescence waits until that worker lets go of the request and the handoff
+/// has retired. A decode rank runs no host loop and takes its handoff
+/// cancellation between passes, so it never holds a request this way.
+struct DeferredPrefillQuiescence {
+    uuid: Uuid,
+    prefill_worker: usize,
+    retired: bool,
+}
+
 pub(crate) struct DisaggRuntimeImpl<PlacementPolicyImpl, Observation, Metadata>
 where
     Observation: ReplayEngineObservation,
@@ -1149,6 +1191,11 @@ where
     profile_observers_started: bool,
     profile_cancel_started: bool,
     profile_canceled_requests: usize,
+    /// Requests an external source cancelled inside a decode pass that runs
+    /// them, with their scheduler. Each finishes when that pass completes.
+    canceled_in_pass: Vec<(usize, Uuid)>,
+    /// Requests cancelled on a prefill worker that still accounts for them.
+    deferred_prefill_quiescence: Vec<DeferredPrefillQuiescence>,
 }
 
 #[cfg(test)]
@@ -1260,6 +1307,13 @@ where
         // report can express GPU-hours from the mocker's own config.
         let mut collector = TraceCollector::default();
         collector.set_gpus_per_worker(prefill_gpus, decode_gpus);
+        let mut flow = DisaggFlowState::new(
+            handoff_order,
+            config.handoff_latency_ms(),
+            TransferLinks::new(prefill_bandwidth, decode_bandwidth),
+            capture_conformance,
+        );
+        flow.external_source = admission.is_external();
 
         Ok(Self {
             now_ms: 0.0,
@@ -1270,12 +1324,7 @@ where
             decode_engine,
             prefill_placement,
             decode_placement,
-            flow: DisaggFlowState::new(
-                handoff_order,
-                config.handoff_latency_ms(),
-                TransferLinks::new(prefill_bandwidth, decode_bandwidth),
-                capture_conformance,
-            ),
+            flow,
             collector,
             evidence: ReplayEvidenceCollector::default(),
             events: BinaryHeap::new(),
@@ -1301,6 +1350,8 @@ where
             profile_observers_started: false,
             profile_cancel_started: false,
             profile_canceled_requests: 0,
+            canceled_in_pass: Vec::new(),
+            deferred_prefill_quiescence: Vec::new(),
             encoder: None,
         })
     }
@@ -1327,6 +1378,8 @@ where
             self.collector
                 .set_encoder_gpus(spec.instances * spec.gpus_per_instance);
             self.encoder = Some(EncoderPool::new(spec, timing));
+            // The pool cannot release a request it is encoding.
+            self.admission.refuse_source_cancellations();
         }
         self
     }
@@ -1553,6 +1606,14 @@ where
     }
 
     fn notify_quiescent(&mut self, uuid: Uuid) -> Result<()> {
+        if let Some(entry) = self
+            .deferred_prefill_quiescence
+            .iter_mut()
+            .find(|entry| entry.uuid == uuid)
+        {
+            entry.retired = true;
+            return Ok(());
+        }
         match self.awaiting_receipt.get_mut(&uuid) {
             // Released right after the client receives the request.
             Some(quiescent) => *quiescent = true,
@@ -2094,6 +2155,21 @@ where
                     Command::CancelSource { handoff_id },
                     self.now_ms,
                 )?;
+                if self
+                    .prefill_engine
+                    .request_holds_engine_state(worker_idx, uuid)?
+                    && !self
+                        .deferred_prefill_quiescence
+                        .iter()
+                        .any(|entry| entry.uuid == uuid)
+                {
+                    self.deferred_prefill_quiescence
+                        .push(DeferredPrefillQuiescence {
+                            uuid,
+                            prefill_worker: worker_idx,
+                            retired: false,
+                        });
+                }
                 let outcome = command_cleanup_outcome(effects.result)?;
                 self.apply_prefill_observations(
                     effects.engine_events,
@@ -2561,15 +2637,29 @@ where
         Ok(())
     }
 
+    /// Drop from a finished pass the outputs of the requests an external
+    /// source has cancelled. A worker inside a pass learns of a cancelled
+    /// handoff when the pass ends: `CancelSource` and `CancelDestination` wait
+    /// for it. Until then the pass still carries those requests' outputs,
+    /// which an aggregated rank drops at the cancellation. The request's
+    /// prefill is then not reported as completed, its decode output is not
+    /// client-visible and it does not complete; the cancelled handoff frees
+    /// its routes and retires it. The pass's lifecycle events for it are
+    /// dropped where they are processed.
+    fn drop_source_cancelled(&self, output_signals: &mut Vec<OutputSignal>) {
+        output_signals.retain(|signal| !self.flow.cancelled_by_source(signal.uuid));
+    }
+
     /// Apply the side effects of a finished prefill pass.
     fn process_prefill_pass(
         &mut self,
         _worker_idx: usize,
         _completed_requests: usize,
-        output_signals: Vec<OutputSignal>,
+        mut output_signals: Vec<OutputSignal>,
         lifecycle_events: Vec<LifecycleEvent>,
         engine_events: Observation::Batch,
     ) -> Result<()> {
+        self.drop_source_cancelled(&mut output_signals);
         self.apply_prefill_observations(engine_events, KvIngestBoundary::PassEnd)?;
         for signal in output_signals {
             self.process_prefill_signal(signal)?;
@@ -2582,12 +2672,13 @@ where
     fn process_decode_pass(
         &mut self,
         rank_id: usize,
-        output_signals: Vec<OutputSignal>,
+        mut output_signals: Vec<OutputSignal>,
         lifecycle_events: Vec<LifecycleEvent>,
         engine_events: Observation::Batch,
         accept_length_output_tokens: usize,
         accept_length_decode_forwards: usize,
     ) -> Result<()> {
+        self.drop_source_cancelled(&mut output_signals);
         if let Some(capture) = self.flow.conformance_capture.as_mut() {
             capture.record_after_activation(&Observation::stored_hashes(&engine_events));
         }
@@ -3206,6 +3297,7 @@ where
             let completed = self.apply_worker_completions()?;
             changed |= completed;
             if completed {
+                changed |= self.settle_canceled_in_pass()?;
                 // Pass completion can expose another deadline at this timestamp.
                 changed |= settle(self)?;
             }
@@ -3223,6 +3315,7 @@ where
             }
             changed |= self.release_encoded_arrivals()?;
             changed |= self.release_ready_arrivals()?;
+            changed |= self.cancel_source_requests()?;
             changed |= self.release_tokenized()?;
             // Submit arrivals released at this boundary before a worker commits
             // its next pass. The engine still enforces async batch eligibility.
@@ -3231,6 +3324,9 @@ where
                 continue;
             }
             changed |= self.drive_prefill_workers()?;
+            // A pass that completes at once schedules no completion, so a
+            // cancelled request it released is settled here.
+            changed |= self.settle_canceled_in_pass()?;
             // Prefill reactions must reach placement before decode starts.
             if self.admission.holds_passes() {
                 continue;
@@ -3507,6 +3603,128 @@ where
         // their actual wakeup. Client completion does not fabricate settlement.
         self.drive_pending_actions()?;
         Ok(true)
+    }
+
+    /// Apply the cancellations an external source asked for in its steps at
+    /// this instant, as the timed profile cancels its pending requests. A
+    /// request no longer live, or already at its terminal, got there first.
+    fn cancel_source_requests(&mut self) -> Result<bool> {
+        let canceled = self.admission.take_source_cancellations();
+        if canceled.is_empty() {
+            return Ok(false);
+        }
+        if self.encoder.is_some() {
+            return Err(crate::replay::ReplayError::WorkloadSource(
+                "cancelled a request in a run with an encoder pool, which cannot release a \
+                 request it is encoding"
+                    .to_string(),
+            )
+            .into());
+        }
+        let mut changed = false;
+        for uuid in canceled {
+            let Some(state) = self.flow.requests.get(&uuid) else {
+                continue;
+            };
+            if state.terminal_status().is_some() {
+                continue;
+            }
+            if state.coordinator.is_complete() {
+                self.cancel_on_decode_worker(uuid)?;
+            } else {
+                let handoff_id = state.handoff_id;
+                self.apply_handoff_fact(uuid, HandoffFact::Canceled { handoff_id })?;
+            }
+            changed = true;
+        }
+        // Cleanup behind a committed batch keeps that batch's wakeup; the
+        // handoff's completion then reports quiescence.
+        self.drive_pending_actions()?;
+        Ok(changed)
+    }
+
+    /// End a request whose handoff has completed, so that only its decode
+    /// worker holds it. A pass in flight that runs it keeps it until
+    /// that pass ends; a decode rank runs no host loop.
+    fn cancel_on_decode_worker(&mut self, uuid: Uuid) -> Result<()> {
+        let scheduler_id = self
+            .state(uuid)?
+            .decode_worker_idx()
+            .ok_or_else(|| anyhow!("cancelled decode request {uuid} has no worker"))?;
+        let effects = self.decode_engine.apply_command(
+            scheduler_id,
+            Command::CancelRequest {
+                request_id: uuid,
+                discard_pending_output: true,
+            },
+            self.now_ms,
+        )?;
+        let busy = self
+            .decode_engine
+            .request_holds_engine_state(scheduler_id, uuid)?;
+        self.apply_auxiliary_decode_observations(
+            effects.engine_events,
+            KvIngestBoundary::SchedulerCommand,
+        )?;
+        self.collector
+            .on_terminal(uuid, self.now_ms, ReplayTerminalStatus::Canceled);
+        self.state_mut(uuid)?
+            .set_terminal_status(ReplayTerminalStatus::Canceled);
+        self.notify_causal_terminal(uuid)?;
+        let placements = self.decode_placement.request_terminal(uuid, self.now_ms)?;
+        self.state_mut(uuid)?.destination_routed = false;
+        self.record_router_pending();
+        if busy {
+            self.canceled_in_pass.push((scheduler_id, uuid));
+        } else {
+            self.finish_logical_request(uuid, false)?;
+        }
+        self.dispatch_decode_placements(placements)?;
+        // The freed KV may let the worker reserve a waiting destination.
+        self.process_lifecycle_events(effects.lifecycle_events)
+    }
+
+    /// Finish the requests cancelled inside a decode pass which has now
+    /// completed, and those a prefill worker's host-loop forward kept until
+    /// its observation, telling the workload they hold no engine state.
+    /// Returns whether any did.
+    fn settle_canceled_in_pass(&mut self) -> Result<bool> {
+        if self.canceled_in_pass.is_empty() && self.deferred_prefill_quiescence.is_empty() {
+            return Ok(false);
+        }
+        let mut settled = false;
+        let mut still_committed = Vec::new();
+        for (scheduler_id, uuid) in std::mem::take(&mut self.canceled_in_pass) {
+            if self
+                .decode_engine
+                .request_holds_engine_state(scheduler_id, uuid)?
+            {
+                still_committed.push((scheduler_id, uuid));
+            } else {
+                self.finish_logical_request(uuid, false)?;
+                settled = true;
+            }
+        }
+        self.canceled_in_pass = still_committed;
+
+        let mut still_held = Vec::new();
+        let mut released = Vec::new();
+        for entry in std::mem::take(&mut self.deferred_prefill_quiescence) {
+            if self
+                .prefill_engine
+                .request_holds_engine_state(entry.prefill_worker, entry.uuid)?
+            {
+                still_held.push(entry);
+            } else if entry.retired {
+                released.push(entry.uuid);
+            }
+        }
+        self.deferred_prefill_quiescence = still_held;
+        for uuid in released {
+            self.notify_quiescent(uuid)?;
+            settled = true;
+        }
+        Ok(settled)
     }
 
     fn finish_agentic_preparation(&mut self) -> Result<bool> {

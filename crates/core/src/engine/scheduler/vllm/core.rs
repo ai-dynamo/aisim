@@ -267,6 +267,8 @@ struct ScheduledWork {
     decode_query: bool,
     /// Whether this request contributes a row to the timing provider’s prefill query.
     price_prefill: bool,
+    /// Whether the work ends before the request's last known token, so it samples nothing.
+    ends_before_known: bool,
     /// Full prompt length, captured at schedule time for FPM variance calculation.
     prompt_len: usize,
     /// Total sequence length (prompt + generated) at schedule time, used for
@@ -5110,6 +5112,9 @@ impl VllmCore {
         // scheduling. Keep already executed prefill, but only count surviving
         // decode work that actually produced an output token.
         let mut committed_requests = Vec::with_capacity(scheduled.len());
+        // A resumed request's chunk of earlier outputs that samples nothing is not
+        // committed work, but the forward runs it.
+        let mut observed_requests = Vec::new();
         let mut sampled_prompt_tokens = 0;
         for (&uuid, work) in &scheduled {
             if work.prompt_tokens > 0 {
@@ -5119,6 +5124,8 @@ impl VllmCore {
                     // outputs that have become context for this sampled query.
                     sampled_prompt_tokens += (work.total_tokens - work.draft_tokens) as u64;
                 }
+            } else if work.ends_before_known {
+                observed_requests.push(uuid);
             }
         }
         self.sampled_prompt_tokens = sampled_prompt_tokens;
@@ -5201,6 +5208,7 @@ impl VllmCore {
         let result = EnginePassResult {
             forward_time: ForwardTime::default(),
             committed_requests,
+            observed_requests,
             // The forward's end and the retry it implies are set when it is
             // priced; `now_ms` holds their place.
             end_ms: now_ms,
@@ -6112,6 +6120,7 @@ impl VllmCore {
                 terminal_after_schedule,
                 decode_query,
                 price_prefill,
+                ends_before_known: actual_computed_after < sequence_len,
                 prompt_len,
                 sequence_len,
             },

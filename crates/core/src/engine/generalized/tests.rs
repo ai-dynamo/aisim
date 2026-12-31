@@ -372,6 +372,19 @@ impl RankEngine for CancellationRank {
     fn is_drained(&self) -> bool {
         self.drained
     }
+
+    /// Holds what its pass in flight still carries.
+    fn holds_cancelled_request(
+        &self,
+        pending_pass: Option<&Self::PendingPass>,
+        request_id: uuid::Uuid,
+    ) -> bool {
+        pending_pass.is_some_and(|pending| {
+            pending
+                .iter()
+                .any(|output| u128::from(*output) == request_id.as_u128())
+        })
+    }
 }
 
 fn config(
@@ -716,6 +729,47 @@ fn attention_dp_cancellation_mutates_only_the_target_ranks_retained_pass() -> Re
             .collect::<Vec<_>>(),
         vec![(0, vec![201]), (1, vec![300])]
     );
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_request_is_held_by_its_own_rank_while_that_ranks_pass_is_in_flight() -> Result<()> {
+    let request = |id: u64| uuid::Uuid::from_u128(u128::from(id));
+    let mut engine = GeneralizedMockerEngine::<CancellationRank>::new(
+        EngineIdentity::new(23),
+        GeneralizedEngineConfig::attention_dp(
+            NonZeroU32::new(2).unwrap(),
+            CancellationConfig {
+                outputs_by_rank: vec![vec![200], vec![300]],
+                pass_durations_ms: vec![5.0, 10.0],
+            },
+        ),
+    )?;
+    // No pass is in flight, so no rank has a pass to answer for.
+    assert!(!engine.holds_cancelled_request(0, request(200)));
+
+    let started = engine.execute_pass(0.0)?.expect("both ranks are ready");
+    // Each rank answers for its own share of the group pass, and a rank the
+    // engine does not have holds nothing.
+    assert!(engine.holds_cancelled_request(0, request(200)));
+    assert!(engine.holds_cancelled_request(1, request(300)));
+    assert!(!engine.holds_cancelled_request(1, request(200)));
+    assert!(!engine.holds_cancelled_request(2, request(200)));
+
+    engine.complete_pass(started.pass_id, started.end_ms)?;
+    assert!(!engine.holds_cancelled_request(0, request(200)));
+    assert!(!engine.holds_cancelled_request(1, request(300)));
+
+    // A rank engine that does not override the query holds nothing, with or
+    // without a pass in flight.
+    let (rank, _) = config(vec![true], vec![10.0], vec![None]);
+    let mut plain = GeneralizedMockerEngine::<FakeRank>::new(
+        EngineIdentity::new(24),
+        GeneralizedEngineConfig::single_rank(rank),
+    )?;
+    assert!(!plain.holds_cancelled_request(0, request(200)));
+    plain.execute_pass(0.0)?.expect("rank is ready");
+    assert!(!plain.holds_cancelled_request(0, request(200)));
     Ok(())
 }
 
