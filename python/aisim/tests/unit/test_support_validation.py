@@ -260,18 +260,21 @@ def test_onboard_validation_rejects_non_native_coordinate_type(validation_case):
         ("power_window", "power_w"),
         ("power_window", "measurement_policy"),
         ("wrong_backend_policy", None),
+        ("settled_tgp", None),
+        ("orphan_tgp", None),
     ],
 )
 def test_onboard_validation_uses_timing_table_schema(validation_case, variant, missing_power_column):
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from collector.fpm_forward.database import POWER_WINDOW_MEASUREMENT_POLICY
+    from collector.fpm_forward.database import POWER_WINDOW_MEASUREMENT_POLICY, TGP_MEASUREMENT_POLICY
 
     args, _request, plan, _trace, output = validation_case
     path = plan / "systems/data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
     metadata_path = path.with_suffix(".metadata.json")
     metadata = json.loads(metadata_path.read_text())
-    powered = variant in ("power_window", "wrong_backend_policy")
+    cap_aware = variant in ("settled_tgp", "orphan_tgp")
+    powered = cap_aware or variant in ("power_window", "wrong_backend_policy")
     metadata["schema_version"] = 8 if powered else 7
     if variant != "missing":
         table = pq.ParquetFile(path).read()
@@ -285,15 +288,30 @@ def test_onboard_validation_uses_timing_table_schema(validation_case, variant, m
         ):
             table = table.append_column(name, column)
         if powered:
-            policy = (
-                "sglbench_single_sample_power_window_v1"
-                if variant == "wrong_backend_policy"
-                else POWER_WINDOW_MEASUREMENT_POLICY
-            )
+            policy = {
+                "wrong_backend_policy": "sglbench_single_sample_power_window_v1",
+                "settled_tgp": TGP_MEASUREMENT_POLICY,
+                "orphan_tgp": TGP_MEASUREMENT_POLICY,
+            }.get(variant, POWER_WINDOW_MEASUREMENT_POLICY)
             metadata["measurement_policy"] = policy
             table = table.append_column("measurement_policy", pa.array([policy] * table.num_rows))
             power = [250.0 if phase == "decode" else None for phase in table["workload_kind"].to_pylist()]
             table = table.append_column("power_w", pa.array(power, type=pa.float64()))
+            if cap_aware:
+                metadata["tgp_limits"] = {
+                    "default_mw": 700_000,
+                    "min_mw": 475_000,
+                    "max_mw": 700_000,
+                    "increment_mw": 1_000,
+                }
+                for name in ("enforced_tgp_cap_mw", "nominal_tier_bps"):
+                    table = table.append_column(name, pa.nulls(table.num_rows, type=pa.int32()))
+                capped = table.slice(table.num_rows - 1).to_pylist()[0]
+                capped.update(enforced_tgp_cap_mw=475_000, model_config_sha256=None)
+                if variant == "orphan_tgp":
+                    capped.update(batch_size=1, total_kv_read_tokens=4096)
+                table = pa.concat_tables([table, pa.Table.from_pylist([capped], schema=table.schema)])
+                metadata["row_count"] = table.num_rows
             if missing_power_column is not None:
                 table = table.drop([missing_power_column])
         elif variant != "null_digest":
@@ -310,17 +328,21 @@ def test_onboard_validation_uses_timing_table_schema(validation_case, variant, m
         "missing": "model_config_sha256",
         "wrong_backend_policy": "measurement_policy",
     }.get(variant, missing_power_column)
-    if invalid_column is not None:
+    if variant == "orphan_tgp":
+        assert status != 0
+        assert validation["prediction_exit_code"] != 0
+        assert "matching baseline rows" in validation["context_extent"]["unavailable"]
+    elif invalid_column is not None:
         assert status != 0
         assert validation["prediction_exit_code"] != 0
         assert validation["context_extent"]["unavailable"] == (
             f"the published FPM timing table has an invalid {invalid_column} column"
         )
     else:
-        assert status == 0
-        assert validation["status"] == "covered"
         assert validation["context_extent"]["prefill"]["max_request_context_tokens"] == 768
         assert validation["context_extent"]["decode"]["max_request_context_tokens"] == 1024
+        assert status == 0
+        assert validation["status"] == "covered"
 
 
 @pytest.mark.parametrize("validation_case", ["tp", "dep", "tep"], indirect=True)

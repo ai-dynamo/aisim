@@ -1652,6 +1652,7 @@ formal run. Allow about 2 seconds per formal point when measuring power.
 Published FPM library staging supports schema 6 or 7. For the replayed cell, `context_extent` reports the longest
 context measured for one request. That cell has the
 system, backend, version and native identity of the profile deployment, including its execution suffix and DCP.
+For a cap-aware schema-8 table, the extent uses only the baseline rows that default-power replay uses.
 If the profile deployment or its timing table is missing, the report records the extent as `unavailable`. The report
 also uses `unavailable` for an unreadable table, an invalid schema, or invalid latency values. The `reaches_context`
 threshold allows two tokens for Dynamo's decode reserve. For prefill, the threshold allows one token. If the profile

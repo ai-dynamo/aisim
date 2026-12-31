@@ -202,10 +202,18 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
     if any(not math.isfinite(row["latency_ms"]) or row["latency_ms"] <= 0 for row in rows):
         extent["unavailable"] = "latency_ms must contain finite values greater than 0"
         return extent
+    cap_aware = False
     if power_schema:
-        from collector.fpm_forward.database import power_measurement_policy
+        from collector.fpm_forward.database import (
+            TGP_MEASUREMENT_POLICY,
+            _validate_cap_aware_measurement_rows,
+            _validate_power_schema,
+            _validate_tgp_rows,
+            power_measurement_policy,
+        )
 
-        policy = power_measurement_policy(deployment.backend)
+        cap_aware = metadata.get("measurement_policy") == TGP_MEASUREMENT_POLICY
+        policy = TGP_MEASUREMENT_POLICY if cap_aware else power_measurement_policy(deployment.backend)
         if (
             policy is None
             or metadata.get("backend") != deployment.backend
@@ -219,6 +227,20 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
             if value is not None and (not math.isfinite(value) or value <= 0):
                 extent["unavailable"] = "power_w must contain null or finite values greater than 0"
                 return extent
+        if cap_aware:
+            try:
+                _validate_power_schema(metadata, table.schema)
+                _validate_cap_aware_measurement_rows(rows)
+                # Native replay compares null and empty string identities as equal.
+                nullable_identity = (*nullable_text, "cell_id", "weight_quantization")
+                for row in rows:
+                    for name in nullable_identity:
+                        if row[name] is None:
+                            row[name] = ""
+                _validate_tgp_rows(rows, metadata["tgp_limits"], require_baselines=True)
+            except (KeyError, TypeError, ValueError) as error:
+                extent["unavailable"] = f"the published cap-aware FPM timing table is invalid: {error}"
+                return extent
     # Match the coordinate domains enforced by the native timing-table loader.
     if any(
         not 1 <= row["batch_size"] <= MAX_WORKLOAD_COORDINATE
@@ -231,6 +253,9 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
         extent["unavailable"] = "the published FPM timing table has invalid workload coordinates"
         return extent
     for row in rows:
+        if cap_aware and row["enforced_tgp_cap_mw"] is not None:
+            # Default-power replay uses only baseline rows from a cap-aware table.
+            continue
         phase_name = row["workload_kind"]
         if row["model_path"] != request.identity.model or not _selects_row(row, requested, use_execution_columns):
             continue
