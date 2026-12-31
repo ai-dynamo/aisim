@@ -130,6 +130,35 @@ def test_disagg_unroll_materializes_effective_role_hardware():
     assert sample["decode_hardware_sku"] == "example_sku"
 
 
+@pytest.mark.parametrize("reserve", [0, 384])
+def test_mixed_mode_unroll_emits_decode_reserve_only_on_disagg(reserve):
+    space = _space(
+        backend=["sglang"],
+        deployment_mode=["agg", "disagg"],
+        decode_reserved_decode_tokens=reserve,
+    )
+    agg_sample = unroll_sample(
+        search_space=space,
+        selection=_agg_selection(backend="sglang", deployment_mode="agg"),
+        parallel_config=AGG_CONFIG,
+    )
+    disagg_sample = unroll_sample(
+        search_space=space,
+        selection=_agg_selection(
+            backend="sglang",
+            deployment_mode="disagg",
+            prefill_max_num_batched_tokens=16384,
+            prefill_max_num_seqs=4,
+            decode_max_num_batched_tokens=8192,
+            decode_max_num_seqs=512,
+        ),
+        parallel_config=DISAGG_CONFIG,
+    )
+
+    assert "decode_reserved_decode_tokens" not in agg_sample
+    assert disagg_sample["decode_reserved_decode_tokens"] == reserve
+
+
 def test_unroll_folds_only_backend_pinned_values():
     sample = unroll_sample(
         search_space=_space(
