@@ -722,7 +722,7 @@ fn query_context_table(
         // skip_indexer / gemm quant / the op's index_topk.
         DatabaseMode::Sol | DatabaseMode::SolFull => {
             let spec = &db.system_spec;
-            let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
+            let dims = dsa_dims_for_backend(&op.architecture, dsa_backend);
             let flops = dsa_context_sol_flops(spec, op.gemm_quant_mode, op.fmha_quant_mode)?;
             Ok(PerformanceResult::sol(dsa_context_sol(
                 spec,
@@ -776,7 +776,7 @@ fn query_generation_table(
     // full local stripe. Apportion the measured module time with the analytic
     // roofline ratio of the two geometries (the SOL leaf already carries it).
     let spec = &db.system_spec;
-    let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
+    let dims = dsa_dims_for_backend(&op.architecture, dsa_backend);
     let flops = dsa_generation_sol_flops(spec, op.gemm_quant_mode)?;
     let sol = |topk_divisor: i64| {
         dsa_generation_sol_ms(
@@ -834,7 +834,7 @@ fn query_generation_table_raw(
         // full-indexer approximation for generation.
         DatabaseMode::Sol | DatabaseMode::SolFull => {
             let spec = &db.system_spec;
-            let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
+            let dims = dsa_dims_for_backend(&op.architecture, dsa_backend);
             let flops = dsa_generation_sol_flops(spec, op.gemm_quant_mode)?;
             Ok(PerformanceResult::sol(dsa_generation_sol(
                 spec,
@@ -923,7 +923,7 @@ fn context_empirical(
     skip_indexer: bool,
 ) -> Result<f64, AicError> {
     let spec = &db.system_spec;
-    let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
+    let dims = dsa_dims_for_backend(&op.architecture, dsa_backend);
     let topk = op.index_topk as i64;
     let (kv, fmha, gemm) = (op.kv_cache_dtype, op.fmha_quant_mode, op.gemm_quant_mode);
     let flops = dsa_context_sol_flops(spec, gemm, fmha)?;
@@ -1166,7 +1166,7 @@ fn generation_empirical(
     skip_indexer: bool,
 ) -> Result<f64, AicError> {
     let spec = &db.system_spec;
-    let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
+    let dims = dsa_dims_for_backend(&op.architecture, dsa_backend);
     let (kv, gemm) = (op.kv_cache_dtype, op.gemm_quant_mode);
     let flops = dsa_generation_sol_flops(spec, gemm)?;
     // Python's inner `get_sol(b, s, num_heads, kv_cache_dtype)` (the
@@ -2175,5 +2175,45 @@ mod tests {
         op.architecture = "DeepseekV32ForCausalLM".into();
         op.index_topk = 1024;
         assert!(op.validate_kimi_geometry().is_ok());
+    }
+
+    /// `query_context_table` and `query_generation_table_raw` must forward
+    /// their explicit `dsa_backend` argument into `dsa_dims_for_backend` rather
+    /// than re-reading `op.context_table_backend()`.
+    ///
+    /// Hand ledger on B200 (Kimi K3.1, TP8 = 12 heads, FP8 KV, BF16 GEMM/FMHA,
+    /// `op.attention_backend = Some("trtllm_mla")` so `context_table_backend()`
+    /// is `"trtllm"`):
+    /// - Context (b=1, s=1, prefix=4095, effective_kv=2048): `"flashmla_kv"`
+    ///   (656 B) vs `"trtllm"` (576 B) differs by 12 * 2048 * 80 = 1,966,080 B.
+    /// - Generation (b=1, s=4096, effective_kv=2048): `"flashmla_kv"` (656 B)
+    ///   vs `"trtllm"` (576 B) differs by 1 * 2048 * 80 = 163,840 B.
+    #[test]
+    fn dsa_sol_helpers_forward_explicit_dsa_backend() {
+        let db = b200_db("vllm", "0.24.0", DatabaseMode::Sol);
+        let mut op = dsa_op("KimiK31ForConditionalGeneration", 12, KvCacheQuantMode::Fp8);
+        op.attention_backend = Some("trtllm_mla".into());
+        assert_eq!(op.context_table_backend(), "trtllm");
+
+        let ctx_trt = query_context_table(&db, &op, 1, 1, 4095, "trtllm", false).expect("ctx trt");
+        let ctx_fmla =
+            query_context_table(&db, &op, 1, 1, 4095, "flashmla_kv", false).expect("ctx fmla");
+        let expected_ctx_delta_ms = 1_966_080.0 / db.system_spec.gpu.mem_bw * 1000.0;
+        assert!(
+            ((ctx_fmla.latency_ms - ctx_trt.latency_ms) - expected_ctx_delta_ms).abs() < 1e-12,
+            "ctx delta={} expected={expected_ctx_delta_ms}",
+            ctx_fmla.latency_ms - ctx_trt.latency_ms
+        );
+
+        let gen_trt =
+            query_generation_table_raw(&db, &op, 1, 4096, "trtllm", false).expect("gen trt");
+        let gen_fmla =
+            query_generation_table_raw(&db, &op, 1, 4096, "flashmla_kv", false).expect("gen fmla");
+        let expected_gen_delta_ms = 163_840.0 / db.system_spec.gpu.mem_bw * 1000.0;
+        assert!(
+            ((gen_fmla.latency_ms - gen_trt.latency_ms) - expected_gen_delta_ms).abs() < 1e-12,
+            "gen delta={} expected={expected_gen_delta_ms}",
+            gen_fmla.latency_ms - gen_trt.latency_ms
+        );
     }
 }
