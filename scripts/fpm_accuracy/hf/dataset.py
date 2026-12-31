@@ -74,8 +74,8 @@ _SNAPSHOT_STATUSES = frozenset({"current", "historical"})
 _FPM_SCHEMA_NAMES = frozenset({"aic_fpm_forward_perf", "fpm_forward_perf"})
 # Schema 8 adds per-row power_w and keeps the v7 execution identity.
 _FPM_SCHEMA_VERSIONS = frozenset({6, 7, 8})
-# Schema-8 measurement policy of each backend that publishes power, as the collector writes it
-# (collector/fpm_forward/database.py _POWER_POLICIES).
+# Ordinary schema-8 power policies supported by the Gym accuracy dataset.
+# Settled-TGP profiles use cap-aware Replay qualification instead.
 _FPM_POWER_MEASUREMENT_POLICIES = {
     "vllm": "dynamo_native_single_sample_power_window_v1",
     "trtllm": "trtllm_observer_single_sample_power_window_v1",
@@ -896,6 +896,8 @@ class HfDataset:
         ):
             raise DataError(f"FPM sidecar {artifact.metadata_path} declares an unsupported schema")
         has_power = metadata["schema_version"] == 8
+        if has_power and metadata.get("measurement_policy") == "dynamo_native_settled_tgp_window_v1":
+            raise DataError(f"FPM sidecar {artifact.metadata_path} requires cap-aware Replay qualification")
         power_policy = _FPM_POWER_MEASUREMENT_POLICIES.get(configuration.framework)
         if has_power and (
             power_policy is None
@@ -1322,13 +1324,17 @@ def _worker_config_record(configuration_id: str, manifest: Mapping[str, Any]) ->
     moe_ep = _required_positive_int(manifest, "moe_ep", configuration_id) if "moe_ep" in manifest else 1
     moe_tp = _required_positive_int(manifest, "moe_tp", configuration_id) if "moe_tp" in manifest else 1
     dcp = _required_positive_int(manifest, "dcp", configuration_id) if "dcp" in manifest else 1
-    # Dense TP profiles use moe_tp=tp in the native lookup identity too.
+    # The rows of a dense TP configuration carry moe_tp 1 or moe_tp = tp.
     # The collector's strategy distinguishes that identity from expert sharding.
     strategy = manifest.get("parallel_strategy")
     if strategy == "tp":
         model_kind = "dense"
     else:
         model_kind = "moe" if moe_ep > 1 or moe_tp > 1 else None
+    # With both widths at 1 the engine config of a dense TP configuration names neither: without an FPM profile
+    # the SDK refuses two widths whose product is not tp * attention_dp * cp_size, and without the widths it
+    # reads the rows of a dense model under moe_tp 1, the value these rows carry.
+    names_expert_widths = not (strategy == "tp" and moe_tp == 1 and moe_ep == 1)
     engine = {
         "schema_version": 1,
         "model_name": manifest.get("model_id"),
@@ -1338,8 +1344,8 @@ def _worker_config_record(configuration_id: str, manifest: Mapping[str, Any]) ->
         "tp_size": manifest.get("tp"),
         "pp_size": manifest.get("pp"),
         "attention_dp_size": manifest.get("dp"),
-        "moe_tp_size": moe_tp,
-        "moe_ep_size": moe_ep,
+        "moe_tp_size": moe_tp if names_expert_widths else None,
+        "moe_ep_size": moe_ep if names_expert_widths else None,
         "cp_size": manifest.get("cp"),
         "weight_dtype": manifest.get("weight_quantization"),
         "kv_cache_dtype": manifest.get("kv_cache_dtype"),
@@ -1474,6 +1480,8 @@ def _membership_sha256(observations: Sequence[MeasurementObservation]) -> str:
 def _configuration_identity(configuration: ConfigurationSnapshot) -> dict[str, str | int]:
     config = configuration.worker_config_record.config
     embedded = config.aic_engine_config or {}
+    # A dense TP configuration with both expert widths at 1 keeps them out of its engine config.
+    unnamed_width = 1 if configuration.parallel_strategy == "tp" else None
     values: dict[str, Any] = {
         "model_path": configuration.model_id,
         "system": configuration.system,
@@ -1485,8 +1493,8 @@ def _configuration_identity(configuration: ConfigurationSnapshot) -> dict[str, s
         "tp": config.parallelism.tensor_parallel_size,
         "pp": config.parallelism.pipeline_parallel_size,
         "dp": config.parallelism.attention_dp_size,
-        "moe_tp": embedded.get("moe_tp_size"),
-        "moe_ep": embedded.get("moe_ep_size"),
+        "moe_tp": embedded.get("moe_tp_size", unnamed_width),
+        "moe_ep": embedded.get("moe_ep_size", unnamed_width),
         "cp": config.parallelism.context_parallel_size,
         "dcp": config.parallelism.decode_context_parallel_size,
     }

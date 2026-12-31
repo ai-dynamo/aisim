@@ -122,8 +122,7 @@ impl AggregateRegression {
     }
 
     pub(super) fn predict(&self, metrics: &[ForwardPassMetrics]) -> Option<f64> {
-        let prediction = self.fit.as_ref()?.predict(&fpm5_features(metrics))?;
-        Some(prediction.max(MIN_POSITIVE_PREDICTION_MS))
+        serving_prediction_ms(self.fit.as_ref()?.predict(&fpm5_features(metrics))?)
     }
 
     pub(super) fn restore_snapshot(&mut self, fresh: &Self) -> Result<(), String> {

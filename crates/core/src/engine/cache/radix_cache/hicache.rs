@@ -239,6 +239,11 @@ impl RadixCache {
         Some(nodes)
     }
 
+    /// A completed host copy, with no backup in flight.
+    pub(crate) fn host_backup_resident(&self, node: NodeId) -> bool {
+        self.host_backup(node) == Some(HostBackup::Resident)
+    }
+
     pub(crate) fn host_backup(&self, node: NodeId) -> Option<HostBackup> {
         self.hicache.as_ref()?.nodes.get(&node)?.backup
     }
@@ -416,7 +421,15 @@ impl RadixCache {
         self.hicache.as_ref()?.leaves.first().map(|&(_, id)| id)
     }
 
-    fn is_host_candidate(&self, id: NodeId) -> bool {
+    /// A load pins this host edge.
+    pub(super) fn host_locked(&self, id: NodeId) -> bool {
+        self.hicache
+            .as_ref()
+            .and_then(|host| host.nodes.get(&id))
+            .is_some_and(|state| state.locks > 0)
+    }
+
+    pub(crate) fn is_host_candidate(&self, id: NodeId) -> bool {
         let node = &self.nodes[id];
         node.value.is_empty()
             && node.children.is_empty()
@@ -469,6 +482,7 @@ impl RadixCache {
         self.remove_host_candidate(id);
         self.forget_host_duplicate(id);
         self.hicache.as_mut().unwrap().nodes.remove(&id);
+        self.forget_mamba_node(id);
         let node = self.nodes.remove(id).unwrap();
         self.forget_swa_boundary(id);
         let parent = node.parent.unwrap();
@@ -523,9 +537,14 @@ impl RadixCache {
         self.evictable_size -= freed.len() * self.page_size;
         self.page_pool.free_pages(&freed);
         match self.host_backup(victim) {
-            Some(HostBackup::Resident) => self.insert_host_candidate(victim),
+            Some(HostBackup::Resident) => {
+                // Demotion frees the device state; a host copy stays matchable.
+                self.drop_mamba_state(victim);
+                self.insert_host_candidate(victim);
+            }
             Some(HostBackup::Pending(_)) => unreachable!("pending backup owns a device lock"),
             None => {
+                self.forget_mamba_node(victim);
                 self.forget_host_duplicate(victim);
                 let node = self.nodes.remove(victim).unwrap();
                 self.forget_swa_boundary(victim);

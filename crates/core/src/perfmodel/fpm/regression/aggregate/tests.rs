@@ -349,7 +349,7 @@ fn a_ready_store_keeps_serving_when_new_traffic_activates_more_aggregates() {
 }
 
 #[test]
-fn predictions_are_finite_and_floored_for_signed_and_nonnegative_fits() {
+fn only_the_signed_fit_loses_coverage_when_extrapolation_crosses_zero() {
     // Latency falls with batch size, so a signed fit extrapolates below zero.
     let target = |nd: u32, dkv: u32| 50.0 - 0.5 * f64::from(nd) + 1e-4 * f64::from(dkv);
     let far = [rank(0, 0, 0, 4_000, 4_000)];
@@ -373,10 +373,11 @@ fn predictions_are_finite_and_floored_for_signed_and_nonnegative_fits() {
             non_negative,
             "only signed fits may use negative weights"
         );
-        let prediction = store.predict(&far).unwrap();
-        assert!(prediction.is_finite() && prediction >= MIN_POSITIVE_PREDICTION_MS);
-        if !non_negative {
-            assert_eq!(prediction, MIN_POSITIVE_PREDICTION_MS);
+        if non_negative {
+            let prediction = store.predict(&far).unwrap();
+            assert!(prediction.is_finite() && prediction > 0.0);
+        } else {
+            assert_eq!(store.predict(&far), None);
         }
     }
 }

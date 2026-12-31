@@ -122,10 +122,11 @@ flowchart TD
 ```
 
 The prior uses existing whole-forward rank composition. For direct interpolation,
-the mixed-rank construction combines prefill and decode timing while removing
-the decode-zero baseline already represented in both phases. A synthetic
-2 ms prefill, 3 ms decode and 1 ms decode-zero table therefore gives a 4 ms
-mixed estimate. The configured method owns its supported coordinates and
+the mixed-rank construction looks prefill up at the rank's prefill tokens plus
+one token per decode request, then adds decode timing while removing the
+smallest-KV decode baseline that lookup already represents. A synthetic 2 ms
+prefill at those tokens, 3 ms decode and 1 ms baseline table therefore gives a
+4 ms mixed estimate. The configured method owns its supported coordinates and
 analytical alternatives; this policy adds no new latency formula to it.
 
 The fallback requires complete, unique attention-DP rank groups when it actually

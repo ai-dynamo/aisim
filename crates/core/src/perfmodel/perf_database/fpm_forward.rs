@@ -70,6 +70,7 @@ pub const FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY: &str = "vllm_native_ar_model_st
 /// The vLLM schema-8 power-window policy. SGLang and TRT-LLM have their own policies.
 pub const FPM_FORWARD_POWER_MEASUREMENT_POLICY: &str =
     "dynamo_native_single_sample_power_window_v1";
+pub const FPM_TGP_MEASUREMENT_POLICY: &str = "dynamo_native_settled_tgp_window_v1";
 const SGLBENCH_POWER_MEASUREMENT_POLICY: &str = "sglbench_single_sample_power_window_v1";
 const TRTLLM_POWER_MEASUREMENT_POLICY: &str = "trtllm_observer_single_sample_power_window_v1";
 const FPM_ROW_MEASUREMENT_POLICY: &str = "per_row_single_sample_or_median_of_3";
@@ -209,6 +210,32 @@ pub const FPM_PREFILL_AXES: [&str; 3] =
     ["batch_size", "total_prefill_tokens", "total_kv_read_tokens"];
 pub const FPM_DECODE_AXES: [&str; 2] = ["batch_size", "total_kv_read_tokens"];
 
+/// Verified settings common to all participating GPUs, in integer milliwatts.
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FpmTgpLimits {
+    pub default_mw: u32,
+    pub min_mw: u32,
+    pub max_mw: u32,
+    pub increment_mw: u32,
+}
+
+impl FpmTgpLimits {
+    fn supports(self, cap_mw: u32) -> bool {
+        (self.min_mw..=self.default_mw).contains(&cap_mw)
+            && (cap_mw - self.min_mw) % self.increment_mw == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FpmTgpSample {
+    pub nominal_tier_bps: Option<u32>,
+    pub latency_ms: f64,
+    pub power_w: Option<f64>,
+}
+
+pub type FpmTgpCurves = BTreeMap<[u32; 3], BTreeMap<u32, FpmTgpSample>>;
+
 /// One collected cell: the tables and domains for a single
 /// `(model_path, identity)` tuple (schema v6 added backend knobs; schema v7 adds execution identity).
 #[derive(Debug)]
@@ -216,6 +243,11 @@ pub struct FpmForwardCell {
     pub model_path: String,
     pub match_identity: Vec<String>,
     pub cell_ids: Vec<String>,
+    pub tgp_limits: Option<FpmTgpLimits>,
+    // Coordinates are batch, total prefill tokens, and total KV read tokens.
+    // Baseline observations stay in the ordinary workload tables.
+    pub capped_prefill: FpmTgpCurves,
+    pub capped_decode: FpmTgpCurves,
     pub prefill: Node,
     pub decode: Node,
     /// Per-axis `(min, max)` over ALL collected prefill points; `None` when
@@ -569,6 +601,7 @@ struct SidecarContract {
     row_count: Option<u64>,
     measurement_policy: MeasurementPolicy,
     selector_dcp: Option<Option<u32>>,
+    tgp_limits: Option<FpmTgpLimits>,
 }
 fn validate_sidecar(
     metadata_path: &Path,
@@ -643,6 +676,9 @@ fn validate_sidecar(
             Some(FPM_FORWARD_POWER_SCHEMA_VERSION),
             "vllm",
         ) => MeasurementPolicy::SingleSamplePowerWindow(FPM_FORWARD_POWER_MEASUREMENT_POLICY),
+        (Some(FPM_TGP_MEASUREMENT_POLICY), Some(FPM_FORWARD_POWER_SCHEMA_VERSION), "vllm") => {
+            MeasurementPolicy::SingleSamplePowerWindow(FPM_TGP_MEASUREMENT_POLICY)
+        }
         (
             Some(TRTLLM_POWER_MEASUREMENT_POLICY),
             Some(FPM_FORWARD_POWER_SCHEMA_VERSION),
@@ -741,11 +777,48 @@ fn validate_sidecar(
                 .transpose()
         })
         .transpose()?;
+    let tgp_limits = match (measurement_policy.name(), metadata.get("tgp_limits")) {
+        (FPM_TGP_MEASUREMENT_POLICY, Some(value)) => {
+            // Python `_validate_tgp_limits` accepts only a named object.
+            // `serde_json::from_value` also accepts a positional array.
+            if !value.is_object() {
+                return Err(structural(
+                    "invalid FPM tgp_limits: expected an object with named fields".into(),
+                ));
+            }
+            let limits: FpmTgpLimits = serde_json::from_value(value.clone())
+                .map_err(|err| structural(format!("invalid FPM tgp_limits: {err}")))?;
+            if limits.min_mw == 0
+                || limits.increment_mw == 0
+                || limits.max_mw > i32::MAX as u32
+                || limits.increment_mw > i32::MAX as u32
+                || limits.default_mw > limits.max_mw
+                || !limits.supports(limits.default_mw)
+            {
+                return Err(structural(
+                    "invalid FPM tgp_limits bounds or increment".into(),
+                ));
+            }
+            Some(limits)
+        }
+        (FPM_TGP_MEASUREMENT_POLICY, None) => {
+            return Err(structural(
+                "cap-aware FPM sidecar requires tgp_limits".into(),
+            ));
+        }
+        (_, Some(_)) => {
+            return Err(structural(
+                "FPM tgp_limits requires the cap-aware measurement policy".into(),
+            ));
+        }
+        (_, None) => None,
+    };
     Ok(SidecarContract {
         schema_version: schema_version.unwrap(),
         row_count: json_uint(metadata.get("row_count")),
         measurement_policy,
         selector_dcp,
+        tgp_limits,
     })
 }
 
@@ -775,6 +848,8 @@ struct FpmRow {
     latency_ms: f64,
     /// Schema-8 `power_w` (W per GPU); `None` for a null cell and for v6/v7.
     power_w: Option<f64>,
+    enforced_tgp_cap_mw: Option<u32>,
+    nominal_tier_bps: Option<u32>,
     /// `kv_seed_regime == "fake_fallback"`: latency is a fabricated-seed
     /// measurement, healed by the replacement pass.
     fake_fallback: bool,
@@ -871,6 +946,29 @@ fn load_pair(
             )));
         }
     }
+    let cap_columns = ["enforced_tgp_cap_mw", "nominal_tier_bps"];
+    let [cap_col, tier_col] = if sidecar.tgp_limits.is_some() {
+        let columns = [reader.col(cap_columns[0])?, reader.col(cap_columns[1])?];
+        for (name, col) in cap_columns.into_iter().zip(columns) {
+            let decoded = reader.decoded_type(col);
+            if *decoded != arrow_schema::DataType::Int32 {
+                return Err(structural(format!(
+                    "FPM {name} column must be signed INT32, got {decoded}"
+                )));
+            }
+        }
+        columns.map(Some)
+    } else {
+        if cap_columns
+            .iter()
+            .any(|name| reader.col_optional(name).is_some())
+        {
+            return Err(structural(
+                "FPM cap columns require the cap-aware measurement policy".into(),
+            ));
+        }
+        [None, None]
+    };
     // KV-seed provenance column (additive; absent in pairs that predate it).
     // Resolved once here; per-row reads treat null the same as absence.
     let kv_seed_col = reader.col_optional("kv_seed_regime");
@@ -1234,6 +1332,28 @@ fn load_pair(
 
         row_key.push(dcp.map(|value| value.to_string()).unwrap_or_default());
 
+        let enforced_tgp_cap_mw = row.u32_from_i32_optional(cap_col)?;
+        let nominal_tier_bps = row.u32_from_i32_optional(tier_col)?;
+        if let Some(limits) = sidecar.tgp_limits {
+            if enforced_tgp_cap_mw.is_some_and(|cap| !limits.supports(cap)) {
+                return Err(structural(format!(
+                    "FPM row {index} has unsupported enforced TGP cap {enforced_tgp_cap_mw:?}"
+                )));
+            }
+            if nominal_tier_bps
+                .is_some_and(|tier| enforced_tgp_cap_mw.is_none() || !(1..=10_000).contains(&tier))
+            {
+                return Err(structural(format!(
+                    "FPM row {index} has invalid nominal_tier_bps"
+                )));
+            }
+            row_key.push(
+                enforced_tgp_cap_mw
+                    .map(|cap| cap.to_string())
+                    .unwrap_or_default(),
+            );
+        }
+
         // Seed provenance: fake-fallback rows stay in the row set (their
         // coordinates, the grid, and the domain gate are untouched); only
         // their latency value is healed by the replacement pass below, after
@@ -1249,6 +1369,14 @@ fn load_pair(
         }
         let fake_fallback = kv_seed_regime == FPM_KV_SEED_FAKE_FALLBACK;
         let real_kv_anchor = kv_seed_regime == FPM_KV_SEED_REAL_KV;
+        if sidecar.tgp_limits.is_some()
+            && (fake_fallback
+                || ((workload_kind == "decode" || total_kv_read_tokens > 0) && !real_kv_anchor))
+        {
+            return Err(structural(format!(
+                "cap-aware FPM row {index} requires measured KV provenance"
+            )));
+        }
 
         rows.push(FpmRow {
             cell_id: get_str("cell_id")?,
@@ -1261,6 +1389,8 @@ fn load_pair(
             total_kv_read_tokens,
             latency_ms,
             power_w,
+            enforced_tgp_cap_mw,
+            nominal_tier_bps,
             fake_fallback,
             real_kv_anchor,
         });
@@ -1292,8 +1422,7 @@ fn load_pair(
     // collector's bug to prevent (aggregate_cell dedups; the formal writer
     // keeps per-cell identities disjoint) — but a hand-merged pair must fail
     // loudly here instead of silently last-winning.
-    let mut seen_coords: std::collections::BTreeSet<(Vec<String>, &str, u32, u32, u32)> =
-        std::collections::BTreeSet::new();
+    let mut seen_coords = BTreeSet::new();
     for (index, row) in rows.iter().enumerate() {
         if !seen_coords.insert((
             row.cell_key(),
@@ -1301,6 +1430,7 @@ fn load_pair(
             row.batch_size,
             row.total_prefill_tokens,
             row.total_kv_read_tokens,
+            row.enforced_tgp_cap_mw,
         )) {
             return Err(structural(format!(
                 "FPM row {index} collides with an earlier row at the same cell coordinates \
@@ -1311,6 +1441,31 @@ fn load_pair(
                 row.total_prefill_tokens,
                 row.total_kv_read_tokens
             )));
+        }
+    }
+
+    // `seen_coords` stays the lookup-slot collision check. Baseline membership
+    // uses the physical row key with the cap cleared, the same identity as
+    // Python `_tgp_row_key`. A capped row cannot borrow a baseline that
+    // differs in `cell_id` or `weight_quantization`.
+    if sidecar.tgp_limits.is_some() {
+        let mut baseline_identities: BTreeSet<&[String]> = BTreeSet::new();
+        for row in &rows {
+            if row.enforced_tgp_cap_mw.is_none() {
+                baseline_identities.insert(&row.row_key[..row.row_key.len() - 1]);
+            }
+        }
+        for row in &rows {
+            let identity = &row.row_key[..row.row_key.len() - 1];
+            if row.enforced_tgp_cap_mw.is_some() && !baseline_identities.contains(identity) {
+                return Err(structural(format!(
+                    "FPM capped {} row at ({}, {}, {}) has no matching baseline",
+                    row.workload_kind,
+                    row.batch_size,
+                    row.total_prefill_tokens,
+                    row.total_kv_read_tokens
+                )));
+            }
         }
     }
 
@@ -1418,6 +1573,9 @@ fn load_pair(
                 model_path: row.model_path.clone(),
                 match_identity: row.match_identity.clone(),
                 cell_ids: Vec::new(),
+                tgp_limits: sidecar.tgp_limits,
+                capped_prefill: BTreeMap::new(),
+                capped_decode: BTreeMap::new(),
                 prefill: Node::branch(),
                 decode: Node::branch(),
                 prefill_domain: None,
@@ -1439,6 +1597,29 @@ fn load_pair(
         });
         if !building.cell.cell_ids.contains(&row.cell_id) {
             building.cell.cell_ids.push(row.cell_id.clone());
+        }
+        if let Some(cap) = row.enforced_tgp_cap_mw {
+            let curves = if row.workload_kind == "prefill" {
+                &mut building.cell.capped_prefill
+            } else {
+                &mut building.cell.capped_decode
+            };
+            curves
+                .entry([
+                    row.batch_size,
+                    row.total_prefill_tokens,
+                    row.total_kv_read_tokens,
+                ])
+                .or_default()
+                .insert(
+                    cap,
+                    FpmTgpSample {
+                        nominal_tier_bps: row.nominal_tier_bps,
+                        latency_ms: row.latency_ms,
+                        power_w: row.power_w,
+                    },
+                );
+            continue;
         }
         // v8 rows always carry power: NaN means "measured latency, unknown
         // power". Never `latency_only` there, whose 0.0 power would blend into
@@ -1706,6 +1887,7 @@ pub(crate) mod tests {
         ("decode", 16, 0, 65536, 12.0),
     ];
 
+    #[derive(Clone)]
     pub(crate) struct RowSpec {
         pub workload_kind: &'static str,
         pub batch_size: u32,
@@ -1739,6 +1921,8 @@ pub(crate) mod tests {
         /// null), forces the execution columns, and writes a schema-8 power
         /// sidecar.
         pub power_w: Option<PowerCell>,
+        pub enforced_tgp_cap_mw: Option<i32>,
+        pub nominal_tier_bps: Option<i32>,
     }
 
     /// Typed `power_w` cell. Every row that sets one must use the same
@@ -1751,6 +1935,7 @@ pub(crate) mod tests {
         Utf8(&'static str),
     }
 
+    #[derive(Clone)]
     pub(crate) struct NativeCudaSampleSpec {
         pub policy: &'static str,
         pub scope: &'static str,
@@ -1758,6 +1943,7 @@ pub(crate) mod tests {
         pub source_sample_count: u32,
     }
 
+    #[derive(Clone)]
     pub(crate) struct MeasurementSpec {
         pub policy: &'static str,
         pub global: i64,
@@ -1794,6 +1980,8 @@ pub(crate) mod tests {
                 median: None,
                 native_cuda: None,
                 power_w: None,
+                enforced_tgp_cap_mw: None,
+                nominal_tier_bps: None,
             }
         }
     }
@@ -1849,7 +2037,9 @@ pub(crate) mod tests {
         rows: &[RowSpec],
         mutate_sidecar: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
     ) -> PathBuf {
-        use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, Int64Type};
+        use parquet::data_type::{
+            BoolType, ByteArray, ByteArrayType, DoubleType, Int32Type, Int64Type,
+        };
         use parquet::file::properties::WriterProperties;
         use parquet::file::writer::SerializedFileWriter;
         use parquet::schema::parser::parse_message_type;
@@ -1861,6 +2051,10 @@ pub(crate) mod tests {
         let has_dcp = rows.iter().any(|r| r.dcp.is_some());
         let has_measurement = rows.iter().any(|r| r.measurement.is_some());
         let power_kind = rows.iter().find_map(|r| r.power_w);
+        let cap_aware = rows.iter().any(|r| {
+            r.measurement
+                .is_some_and(|(policy, _)| policy == FPM_TGP_MEASUREMENT_POLICY)
+        });
         // Schema 8 carries the schema-7 execution identity.
         let has_execution = rows.iter().any(|r| r.execution.is_some()) || power_kind.is_some();
         let has_median = rows.iter().any(|r| r.median.is_some());
@@ -1955,6 +2149,14 @@ pub(crate) mod tests {
                 };
                 schema.replace('}', &format!("{column}\n}}"))
             }
+        };
+        let schema = if cap_aware {
+            schema.replace(
+                '}',
+                "OPTIONAL INT32 enforced_tgp_cap_mw; OPTIONAL INT32 nominal_tier_bps; }",
+            )
+        } else {
+            schema
         };
         let schema = Arc::new(parse_message_type(&schema).expect("schema must parse"));
         let file = std::fs::File::create(&parquet_path).expect("create parquet");
@@ -2240,6 +2442,25 @@ pub(crate) mod tests {
             }
             col.close().unwrap();
         }
+        if cap_aware {
+            for values in [
+                rows.iter()
+                    .map(|r| r.enforced_tgp_cap_mw)
+                    .collect::<Vec<_>>(),
+                rows.iter().map(|r| r.nominal_tier_bps).collect::<Vec<_>>(),
+            ] {
+                let levels: Vec<i16> = values
+                    .iter()
+                    .map(|value| i16::from(value.is_some()))
+                    .collect();
+                let values: Vec<i32> = values.into_iter().flatten().collect();
+                let mut col = rg.next_column().unwrap().unwrap();
+                col.typed::<Int32Type>()
+                    .write_batch(&values, Some(&levels), None)
+                    .unwrap();
+                col.close().unwrap();
+            }
+        }
         rg.close().expect("close row group");
         writer.close().expect("close writer");
 
@@ -2278,6 +2499,21 @@ pub(crate) mod tests {
             sidecar.insert(
                 "measurement_policy".into(),
                 FPM_FORWARD_POWER_MEASUREMENT_POLICY.into(),
+            );
+        }
+        if cap_aware {
+            sidecar.insert(
+                "measurement_policy".into(),
+                FPM_TGP_MEASUREMENT_POLICY.into(),
+            );
+            sidecar.insert(
+                "tgp_limits".into(),
+                serde_json::json!({
+                    "default_mw": 700_000,
+                    "min_mw": 350_000,
+                    "max_mw": 700_000,
+                    "increment_mw": 1_000,
+                }),
             );
         }
         if has_native_cuda {
@@ -3868,6 +4104,283 @@ pub(crate) mod tests {
                 ..row
             })
             .collect()
+    }
+
+    /// Two adjacent prefill anchors with asymmetric cap support. The colder
+    /// anchor omits a floor point, and the hot anchor has missing floor watts.
+    pub(crate) fn cap_aware_rows() -> Vec<RowSpec> {
+        let mut rows = powered_rows();
+        for row in &mut rows {
+            row.measurement = Some((FPM_TGP_MEASUREMENT_POLICY, 1));
+            if row.workload_kind == "decode" || row.total_kv_read_tokens > 0 {
+                row.kv_seed_regime = Some(FPM_KV_SEED_REAL_KV);
+            }
+        }
+        rows[0].power_w = Some(PowerCell::Double(Some(590.0)));
+        rows[1].power_w = Some(PowerCell::Double(Some(650.0)));
+        rows[2].power_w = Some(PowerCell::Double(Some(705.0)));
+        rows.extend([
+            RowSpec {
+                enforced_tgp_cap_mw: Some(472_000),
+                nominal_tier_bps: Some(8000),
+                latency_ms: 14.0,
+                power_w: Some(PowerCell::Double(Some(467.0))),
+                ..rows[0].clone()
+            },
+            RowSpec {
+                enforced_tgp_cap_mw: Some(520_000),
+                nominal_tier_bps: Some(8000),
+                latency_ms: 17.0,
+                power_w: Some(PowerCell::Double(Some(511.0))),
+                ..rows[1].clone()
+            },
+            RowSpec {
+                enforced_tgp_cap_mw: Some(475_000),
+                latency_ms: 19.0,
+                power_w: Some(PowerCell::Double(None)),
+                ..rows[1].clone()
+            },
+        ]);
+        rows
+    }
+
+    #[test]
+    fn schema_eight_tgp_keeps_baseline_and_capped_indexes_separate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rows = cap_aware_rows();
+        write_pair(tmp.path(), &rows);
+        let table = loaded_table(tmp.path());
+        let cell = table
+            .select_cell(&default_identity(4), "org/model-a", None)
+            .unwrap();
+        let base = &rows[1];
+        let coords = [
+            base.batch_size,
+            base.total_prefill_tokens,
+            base.total_kv_read_tokens,
+        ];
+        assert_eq!(cell.tgp_limits.unwrap().default_mw, 700_000);
+        let baseline = leaves(&cell.prefill);
+        assert_eq!(baseline[coords.as_slice()].latency, base.latency_ms);
+        let capped = &cell.capped_prefill[&coords];
+        assert_eq!(
+            (capped[&520_000].nominal_tier_bps, capped[&520_000].power_w),
+            (Some(8000), Some(511.0))
+        );
+        assert_eq!(
+            (capped[&475_000].latency_ms, capped[&475_000].power_w),
+            (19.0, None)
+        );
+        assert!(cell.capped_decode.is_empty());
+    }
+
+    #[test]
+    fn schema_eight_tgp_keeps_each_dcp_decode_curve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let baseline = cap_aware_rows()
+            .into_iter()
+            .find(|row| row.workload_kind == "decode")
+            .unwrap();
+        let coordinates = [baseline.batch_size, 0, baseline.total_kv_read_tokens];
+        let samples = [
+            (1, 475_000, 6500, 8.0, Some(460.0)),
+            (2, 525_000, 7500, 6.0, None),
+        ];
+        let mut rows = Vec::new();
+        for (dcp, cap, tier, latency, power) in samples {
+            let base = RowSpec {
+                dcp: Some(dcp),
+                ..baseline.clone()
+            };
+            rows.push(RowSpec {
+                enforced_tgp_cap_mw: Some(cap),
+                nominal_tier_bps: Some(tier),
+                latency_ms: latency,
+                power_w: Some(PowerCell::Double(power)),
+                ..base.clone()
+            });
+            rows.push(base);
+        }
+        write_pair(tmp.path(), &rows);
+
+        let table = loaded_table(tmp.path());
+        assert_eq!(table.cells().unwrap().len(), 2);
+        for (dcp, cap, tier, latency, power) in samples {
+            let cell = table
+                .select_cell(&default_identity(baseline.tp), "org/model-a", Some(dcp))
+                .unwrap();
+            assert!(cell.capped_prefill.is_empty());
+            assert_eq!(cell.capped_decode.len(), 1);
+            let curve = &cell.capped_decode[&coordinates];
+            assert_eq!(curve.len(), 1);
+            let sample = &curve[&(cap as u32)];
+            assert_eq!(sample.nominal_tier_bps, Some(tier as u32));
+            assert_eq!(sample.latency_ms, latency);
+            assert_eq!(sample.power_w, power);
+        }
+    }
+
+    #[test]
+    fn schema_eight_tgp_rejects_caps_outside_the_setting_grid() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (cap, message) in [
+            (-1, "does not fit in u32"),
+            (349_000, "unsupported enforced TGP cap"),
+            (701_000, "unsupported enforced TGP cap"),
+            (475_500, "unsupported enforced TGP cap"),
+        ] {
+            let mut rows = cap_aware_rows();
+            rows.last_mut().unwrap().enforced_tgp_cap_mw = Some(cap);
+            write_pair(tmp.path(), &rows);
+            let error = loaded_table(tmp.path()).cells().unwrap_err().to_string();
+            assert!(error.contains(message), "cap {cap}: {error}");
+        }
+    }
+
+    #[test]
+    fn schema_eight_tgp_rejects_duplicate_caps_and_legacy_discriminator() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rows = cap_aware_rows();
+        rows.push(rows.last().unwrap().clone());
+        write_pair(tmp.path(), &rows);
+        let err = loaded_table(tmp.path()).cells().unwrap_err().to_string();
+        assert!(err.contains("duplicate physical row key"), "{err}");
+
+        rows.pop();
+        write_pair_with(tmp.path(), &rows, |metadata| {
+            metadata.remove("tgp_limits");
+            metadata.insert(
+                "measurement_policy".into(),
+                FPM_FORWARD_POWER_MEASUREMENT_POLICY.into(),
+            );
+        });
+        let err = loaded_table(tmp.path()).cells().unwrap_err().to_string();
+        assert!(err.contains("cap columns require"), "{err}");
+    }
+
+    #[test]
+    fn schema_eight_tgp_rejects_invalid_rows() {
+        let cases: [(&str, fn(&mut Vec<RowSpec>)); 6] = [
+            ("no matching baseline", |rows| {
+                rows.remove(1);
+            }),
+            ("no matching baseline", |rows| {
+                rows.iter_mut()
+                    .find(|row| row.enforced_tgp_cap_mw.is_some())
+                    .unwrap()
+                    .cell_id = Some("other-corpus");
+            }),
+            ("requires measured KV provenance", |rows| {
+                rows.iter_mut()
+                    .find(|row| row.workload_kind == "decode")
+                    .unwrap()
+                    .kv_seed_regime = None;
+            }),
+            ("requires measured KV provenance", |rows| {
+                rows.iter_mut()
+                    .find(|row| row.workload_kind == "prefill" && row.total_kv_read_tokens > 0)
+                    .unwrap()
+                    .kv_seed_regime = Some(FPM_KV_SEED_FAKE_FALLBACK);
+            }),
+            ("invalid nominal_tier_bps", |rows| {
+                rows[0].nominal_tier_bps = Some(10_000);
+            }),
+            ("invalid nominal_tier_bps", |rows| {
+                rows.last_mut().unwrap().nominal_tier_bps = Some(10_001);
+            }),
+        ];
+        for (message, edit) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut rows = cap_aware_rows();
+            edit(&mut rows);
+            write_pair(tmp.path(), &rows);
+            let err = loaded_table(tmp.path()).cells().unwrap_err().to_string();
+            assert!(err.contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn schema_eight_tgp_requires_matching_policy_and_limits() {
+        type Metadata = serde_json::Map<String, serde_json::Value>;
+        let cases: [(&str, fn(&mut Metadata)); 4] = [
+            ("invalid FPM tgp_limits bounds or increment", |metadata| {
+                metadata.get_mut("tgp_limits").unwrap()["increment_mw"] = 3_000.into();
+            }),
+            ("invalid FPM tgp_limits", |metadata| {
+                metadata.insert(
+                    "tgp_limits".into(),
+                    serde_json::json!([700_000, 350_000, 700_000, 1_000]),
+                );
+            }),
+            ("cap-aware FPM sidecar requires tgp_limits", |metadata| {
+                metadata.remove("tgp_limits");
+            }),
+            (
+                "FPM tgp_limits requires the cap-aware measurement policy",
+                |metadata| {
+                    metadata.insert(
+                        "measurement_policy".into(),
+                        FPM_FORWARD_POWER_MEASUREMENT_POLICY.into(),
+                    );
+                },
+            ),
+        ];
+        for (message, edit) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            write_pair_with(tmp.path(), &cap_aware_rows(), edit);
+            let err = loaded_table(tmp.path()).cells().unwrap_err().to_string();
+            assert!(err.contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn schema_eight_tgp_requires_int32_columns() {
+        use arrow_schema::DataType;
+        use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
+
+        let mut rows = cap_aware_rows();
+        for row in &mut rows {
+            row.nominal_tier_bps = None;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        write_pair(tmp.path(), &rows);
+        assert_eq!(loaded_table(tmp.path()).cells().unwrap().len(), 1);
+
+        for column in ["enforced_tgp_cap_mw", "nominal_tier_bps"] {
+            for data_type in [DataType::Int64, DataType::Null, DataType::Date32] {
+                let path = write_pair(tmp.path(), &rows);
+                let batch =
+                    ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path).unwrap())
+                        .unwrap()
+                        .build()
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap();
+                let index = batch.schema().index_of(column).unwrap();
+                let mut columns = batch.columns().to_vec();
+                columns[index] = arrow_array::new_null_array(&data_type, batch.num_rows());
+                let mut fields = batch.schema().fields().to_vec();
+                fields[index] = Arc::new(arrow_schema::Field::new(column, data_type, true));
+                let schema = Arc::new(arrow_schema::Schema::new(fields));
+                let malformed = arrow_array::RecordBatch::try_new(schema.clone(), columns).unwrap();
+                let mut writer =
+                    ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema, None)
+                        .unwrap();
+                writer.write(&malformed).unwrap();
+                writer.close().unwrap();
+                let metadata_path = path.with_extension("metadata.json");
+                let mut metadata: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&metadata_path).unwrap()).unwrap();
+                metadata["parquet_sha256"] = sha256_file(&path).unwrap().into();
+                std::fs::write(metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+                let err = loaded_table(tmp.path()).cells().unwrap_err().to_string();
+                assert!(
+                    err.contains(&format!("{column} column must be signed INT32")),
+                    "{err}"
+                );
+            }
+        }
     }
 
     #[test]

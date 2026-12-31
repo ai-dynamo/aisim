@@ -176,6 +176,39 @@ def test_regression_rejects_native_seed_target_normalization_without_mutation(ki
         model.close()
 
 
+@pytest.mark.parametrize(
+    "fit",
+    [
+        pytest.param({"kind": "linear"}, id="linear"),
+        pytest.param({"linear": {"feature_axes": ["attention"]}}, id="selected"),
+        pytest.param({"linear": {"feature_set": "fpm5"}}, id="fpm5"),
+        pytest.param({"kind": "spline"}, id="spline"),
+    ],
+)
+def test_ready_regression_can_abstain_on_one_query(fit):
+    model = RustForwardPassPerfModel.best_available(_config(fit))
+
+    def iteration(kv, ms=0.0):
+        return {
+            "version": 1,
+            "wall_time": ms / 1000,
+            "scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": kv},
+        }
+
+    # The training line is T(K) = K - 5 ms. K=1 extrapolates to -4 ms,
+    # while K=8 still has a usable 3 ms prediction in the same ready store.
+    try:
+        for kv in range(6, 16):
+            model.tune_with_fpms(iteration(kv, kv - 5))
+        assert model.regression_store_diagnostics()[0]["ready"]
+        assert model.estimate_forward_pass_time_ms(iteration(1)) is None
+        assert model.estimate_forward_pass_detailed(iteration(1))["latency_ms"] is None
+        assert model.estimate_forward_pass_time_ms({"version": 1, "scheduled_requests": {}}) == 0.0
+        assert model.estimate_forward_pass_time_ms(iteration(8)) == pytest.approx(3.0)
+    finally:
+        model.close()
+
+
 def test_spline_component_cannot_make_store_ready_without_linear_fit():
     model = RustForwardPassPerfModel.best_available(
         _config(

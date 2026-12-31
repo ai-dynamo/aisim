@@ -53,6 +53,10 @@ def mixed_seed(tmp_path, phase_roots):
     baseline = deepcopy(next(row for row in table if row["workload_kind"] == "decode"))
     baseline.update(total_kv_read_tokens=0, latency_ms=1.0, cell_id="synthetic-decode-zero")
     table.append(baseline)
+    # The mixed query runs one prefill token and one decode token in the same pass.
+    mixed_prefill = deepcopy(next(row for row in table if row["workload_kind"] == "prefill"))
+    mixed_prefill.update(total_prefill_tokens=2, cell_id="synthetic-prefill-two-tokens")
+    table.append(mixed_prefill)
     pq.write_table(pa.Table.from_pylist(table), parquet)
     sidecar = parquet.with_suffix(".metadata.json")
     metadata = json.loads(sidecar.read_text())

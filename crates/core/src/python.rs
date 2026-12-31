@@ -2600,19 +2600,23 @@ impl TimingModel for AicTimingModel {
         total_kv_tokens: usize,
     ) -> Result<Option<MixedPassMs>> {
         self.require_phase_pricing()?;
-        // Whole-model FPM prices a mixed pass as one forward: the prefill it
-        // computes plus the latency its decode requests add, which does not
-        // depend on that prefill. A tuned model corrects that forward as the
-        // mixed iteration it is. Operation graphs keep separate passes here.
+        // Whole-model FPM prices a mixed pass as one forward: a prefill lookup
+        // at every token the pass computes (its prefill plus one per decode
+        // request) plus the latency those requests' KV reads add. A tuned model
+        // corrects that forward as the mixed iteration it is. Operation graphs
+        // keep separate passes here.
         if !self.use_fpm_decode_totals {
             return Ok(None);
         }
         let total_past_kv_tokens =
             total_past_kv_tokens(batch_size, active_kv_tokens, total_kv_tokens)?;
         let prefill_batch = checked_u32(prefill.batch_size, "prefill batch size")?;
-        let prefill_tokens = checked_u32(prefill.new_tokens, "total prefill tokens")?;
         let prefill_kv_tokens = checked_u32(prefill.prefix_tokens, "total prefill KV tokens")?;
         let decode_batch = checked_u32(batch_size, "decode batch size")?;
+        let pass_tokens = checked_u32(
+            prefill.new_tokens.saturating_add(batch_size),
+            "total mixed-pass tokens",
+        )?;
         let decode_kv_tokens = checked_u32(total_past_kv_tokens, "total past KV tokens")?;
         // The decode share comes first: an engine without the composition
         // returns `None` before any lookup, so the scheduler's separate
@@ -2624,7 +2628,7 @@ impl TimingModel for AicTimingModel {
             };
             let prefill_estimate = model.static_prefill_detailed_total(
                 prefill_batch,
-                prefill_tokens,
+                pass_tokens,
                 prefill_kv_tokens,
             )?;
             let correction = self.mixed_correction(prefill, batch_size, total_past_kv_tokens)?;
@@ -2633,7 +2637,7 @@ impl TimingModel for AicTimingModel {
                     (
                         FpmEvidencePhase::Prefill,
                         prefill_batch,
-                        prefill_tokens,
+                        pass_tokens,
                         prefill_kv_tokens,
                     ),
                     corrected_estimate(prefill_estimate, correction),
@@ -2659,7 +2663,7 @@ impl TimingModel for AicTimingModel {
             return Ok(None);
         };
         let prefill_ms = model
-            .predict_prefill_latency_total(prefill_batch, prefill_tokens, prefill_kv_tokens)
+            .predict_prefill_latency_total(prefill_batch, pass_tokens, prefill_kv_tokens)
             .context("AIC prefill prediction failed")?;
         let correction = self.mixed_correction(prefill, batch_size, total_past_kv_tokens)?;
         Ok(Some(MixedPassMs {
@@ -10770,11 +10774,12 @@ mod tests {
         }
     }
 
-    /// A native FPM model whose prefill row prices 8 new tokens at 10 ms and
-    /// whose one-request decode rows price 4 and 12 past KV tokens at 2 and
-    /// 4 ms. Decode at 8 past KV lies halfway between them (3 ms); the
+    /// A native FPM model whose prefill rows price 8 and 9 new tokens at 10
+    /// and 12 ms and whose one-request decode rows price 4 and 12 past KV
+    /// tokens at 2 and 4 ms. Decode at 8 past KV lies halfway between them (3 ms); the
     /// one-request pass baseline is the smallest-KV row (2 ms), so a decoder
-    /// at 8 past KV adds 1 ms to a pass that computes that prefill.
+    /// at 8 past KV adds 1 ms to a pass that computes 9 tokens: that prefill
+    /// and the decoder's own.
     fn mixed_fpm_model(dir: &std::path::Path) -> ForwardPassPerfModel {
         use crate::perf_database::fpm_forward::tests::RowSpec;
         use crate::perfmodel::engine::runtime::tests::build_fpm_engine_with_rows;
@@ -10792,6 +10797,7 @@ mod tests {
             };
         let rows = [
             row("prefill", 1, 8, 0, 10.0),
+            row("prefill", 1, 9, 0, 12.0),
             row("decode", 1, 0, 4, 2.0),
             row("decode", 1, 0, 12, 4.0),
         ];
@@ -10846,12 +10852,12 @@ mod tests {
             .predict_mixed_pass_ms(prefill, 1, 9, 9, 1024)
             .unwrap()
             .unwrap();
-        // See `mixed_fpm_model`: 10 ms of prefill, a 3 ms decode pass, and a
-        // decoder that adds 1 ms to the prefill's pass.
+        // See `mixed_fpm_model`: 10 ms of prefill alone, a 3 ms decode pass,
+        // and a mixed pass of 12 ms for its 9 tokens plus 1 ms of KV reads.
         assert!(close(prefill_ms, 10.0), "{prefill_ms}");
         assert!(close(decode_ms, 3.0), "{decode_ms}");
-        assert!(close(one_pass, 11.0), "{one_pass}");
-        assert_eq!(pass.prefill_ms, prefill_ms);
+        assert!(close(one_pass, 13.0), "{one_pass}");
+        assert!(close(pass.prefill_ms, 12.0), "{pass:?}");
         assert!(close(pass.decode_ms, 1.0), "{pass:?}");
         assert_eq!(pass.prefill_ms + pass.decode_ms, one_pass);
 
@@ -10877,7 +10883,7 @@ mod tests {
                 .predict_mixed_pass_ms(prefill, 1, 5, 5, 1024)
                 .unwrap(),
             Some(MixedPassMs {
-                prefill_ms,
+                prefill_ms: pass.prefill_ms,
                 decode_ms: 0.0
             })
         );
@@ -10894,9 +10900,9 @@ mod tests {
             ),
             (Some(2.0), Some(2.0), Some(0.0))
         );
-        // Both mixed passes computed the same prefill.
+        // Both mixed passes computed the same 9 tokens.
         assert_eq!(
-            history[&(FpmEvidencePhase::Prefill, 1, 8, 0, uncorrected)].count,
+            history[&(FpmEvidencePhase::Prefill, 1, 9, 0, uncorrected)].count,
             2
         );
         drop(history);
@@ -10918,7 +10924,7 @@ mod tests {
         let mut model = mixed_fpm_model(tmp.path());
         let (prefill_only, mixed) = mixed_fpm_iterations();
         // The prefill alone runs at 1.5x its native 10 ms and the mixed
-        // iteration at 1.25x its native one-pass 11 ms.
+        // iteration at 1.25x its native one-pass 13 ms.
         let observed = |scheduled_requests, latency_ms: f64| {
             vec![crate::ForwardPassMetrics {
                 wall_time: latency_ms / 1000.0,
@@ -10930,7 +10936,7 @@ mod tests {
             .flat_map(|_| {
                 [
                     observed(prefill_only.clone(), 15.0),
-                    observed(mixed.clone(), 13.75),
+                    observed(mixed.clone(), 16.25),
                 ]
             })
             .collect();
@@ -10940,7 +10946,7 @@ mod tests {
         let prefill_alone = corrected_estimate_ms(&model, prefill_only);
         let one_pass = corrected_estimate_ms(&model, mixed);
         assert!(close(prefill_alone, 15.0), "{prefill_alone}");
-        assert!(close(one_pass, 13.75), "{one_pass}");
+        assert!(close(one_pass, 16.25), "{one_pass}");
 
         let engine = Python::attach(|py| Py::new(py, DecodeCoordinateProbe).unwrap().into_any());
         let mut timing = python_timing_model(engine, true);
@@ -10948,13 +10954,13 @@ mod tests {
         timing.corrections = Some(Arc::clone(&model));
         let check = |timing: &AicTimingModel| {
             // The pass costs the model's estimate of the mixed iteration: both
-            // native parts (10 ms and 1 ms) take its 1.25x correction, not the
+            // native parts (12 ms and 1 ms) take its 1.25x correction, not the
             // 1.5x of the prefill alone.
             let pass = timing
                 .predict_mixed_pass_ms(MIXED_FPM_PREFILL, 1, 9, 9, 1024)
                 .unwrap()
                 .unwrap();
-            assert!(close(pass.prefill_ms, 12.5), "{pass:?}");
+            assert!(close(pass.prefill_ms, 15.0), "{pass:?}");
             assert!(close(pass.decode_ms, 1.25), "{pass:?}");
             assert!(
                 close(pass.prefill_ms + pass.decode_ms, one_pass),
@@ -10970,7 +10976,8 @@ mod tests {
         let pass = check(&timing);
         timing.diagnostic_model = Some(Arc::clone(&model));
         assert_eq!(check(&timing), pass);
-        // Capture keeps the two corrections of the same prefill totals apart.
+        // Capture keeps the prefill alone and the mixed pass, each under its own
+        // correction, apart.
         let evidence = timing.fpm_evidence_summary().unwrap();
         assert!(
             close(evidence.prefill.latency_ms, pass.prefill_ms + prefill_alone),
@@ -11606,7 +11613,8 @@ mod tests {
             }
         };
         let rows = [
-            row("prefill", 256, 128, 13.0, 300.0),
+            // The mixed rank's 256 prefill tokens and one decode token.
+            row("prefill", 257, 128, 13.0, 300.0),
             row("decode", 0, 4, 3.0, 200.0),
             row("decode", 0, 4096, 7.0, 400.0),
         ];
@@ -11865,10 +11873,10 @@ mod tests {
             prefill_work(0, 1, 8, 0),
             decode_work(0, 1, 9, 1024),
         )];
-        // See `mixed_fpm_model`: 10 ms of prefill plus the 1 ms the decoder
-        // adds to that forward.
+        // See `mixed_fpm_model`: 12 ms for the forward's 9 tokens plus the
+        // 1 ms of the decoder's KV reads.
         let iteration = iteration_ms(&timing, &mixed);
-        assert!(close(iteration, 11.0), "{iteration}");
+        assert!(close(iteration, 13.0), "{iteration}");
         assert_eq!(iteration, canonical_ms(&model, &[[1, 8, 0, 1, 8]]));
         assert_eq!(iteration_ms(&timing, &mixed), iteration);
         // The rank is one record, reported with decode, for each of the two
@@ -11882,7 +11890,7 @@ mod tests {
         let rank = &records[0].estimate.ranks[0];
         assert_eq!(
             (rank.prefill_ms, rank.decode_ms, rank.marginal_decode_ms),
-            (Some(10.0), Some(3.0), Some(1.0))
+            (Some(12.0), Some(3.0), Some(1.0))
         );
     }
 
@@ -11906,7 +11914,7 @@ mod tests {
             .flat_map(|_| {
                 [
                     observed(prefill_only.clone(), 15.0),
-                    observed(mixed.clone(), 13.75),
+                    observed(mixed.clone(), 16.25),
                 ]
             })
             .collect();
@@ -11981,7 +11989,7 @@ mod tests {
             .flat_map(|_| {
                 [
                     observed(prefill_only.clone(), 15.0),
-                    observed(mixed.clone(), 13.75),
+                    observed(mixed.clone(), 16.25),
                 ]
             })
             .collect();

@@ -93,11 +93,11 @@ to that linear prediction. If the linear prediction is unavailable, neither
 path serves a prediction, including inside retained bounds. The store's `ready`
 flag requires a usable linear fit; `spline.ready` describes only the spline
 component and can be true while the store is unready. Neither path borrows
-another workload store's training data. Both paths retain the positive latency
-floor. Per-store diagnostics expose spline initialization, readiness, accepted
-count, knot searches, last search count, numerical rebuilds, and batch fallbacks;
-the linear-only diagnostic shape is unchanged. Configuration serialization
-records controls, not trained state.
+another workload store's training data. Both paths reject predictions at or
+below the 1 ns numerical floor. Per-store diagnostics expose spline
+initialization, readiness, accepted count, knot searches, last search count,
+numerical rebuilds, and batch fallbacks. The linear-only diagnostic shape is
+unchanged. Configuration serialization records controls, not trained state.
 
 ## What one store learns
 
@@ -378,12 +378,14 @@ A store can still lose readiness after an eviction if another fit requirement
 fails, such as having no varying features.
 
 For a valid nonempty query, a ready store transforms features using its fit
-snapshot. If transformation and evaluation are finite, it returns the prediction
-floored at $`10^{-6}`$ ms; otherwise it returns no prediction. The floor
-is applied after fitting; training SSE uses raw predictions. A valid iteration
-with no scheduled work returns zero through the outer model and adds no
-observation. A cold workload store returns no prediction even if another store
-is ready.
+snapshot. It returns a prediction only if the transformation and evaluation
+are finite and the predicted duration exceeds $`10^{-6}`$ ms (1 ns).
+An extrapolation at or below this floor returns `None` for that query. Clamping
+it to 1 ns would give callers an artificially high throughput when they divide
+by the duration. The fit stays ready and training SSE uses raw predictions.
+A valid iteration with no scheduled work returns zero through the outer
+model and adds no observation. A cold workload store returns no prediction
+even if another store is ready.
 
 ## Lazy coefficient updates
 
@@ -726,7 +728,7 @@ configuration requires `sampling.max_observations >= 18`. As for the other
 linear fits, a candidate with all slopes zero keeps the previous serving
 snapshot. A refit that cannot fit, because newly varying aggregates outnumber
 the retained rows, also keeps the previous serving fit, so a ready store stays
-ready. Predictions are floored at $`10^{-6}`$ ms.
+ready. Predictions at or below $`10^{-6}`$ ms return `None`.
 
 Retention still buckets rows by `sampling.axes`, and `update_policy` gates
 publication exactly as described above. `rebuild_interval` must stay `null`,
