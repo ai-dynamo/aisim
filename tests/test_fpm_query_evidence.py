@@ -509,11 +509,69 @@ def test_replay_prices_a_mixed_rank_as_one_canonical_iteration(profile, batching
     assert mixed[0]["estimate"]["latency_ms"] == pytest.approx(4 + 8 / 3)
 
 
-def test_powered_direct_replay_exports_energy_and_source(profile, evidence_systems):
+@pytest.mark.parametrize("cap_w", [None, 512.5])
+def test_direct_engine_spec_preserves_optional_tgp_cap(profile, cap_w):
+    from aisim_core.sdk.engine import _direct_fpm_spec_json
+    from aisim_core.sdk.fpm_profile import FpmModelProfile
+
+    typed_profile = FpmModelProfile.model_validate(profile)
+    options = {"tgp_cap_w": cap_w} if cap_w is not None else {}
+    spec = json.loads(
+        _direct_fpm_spec_json(
+            typed_profile,
+            typed_profile.deployments[0],
+            kv_block_size=None,
+            systems_path=None,
+            database_mode="SILICON",
+            shared_layer=None,
+            transfer_policy=None,
+            strict_provenance=None,
+            fpm_options=options,
+        )
+    )
+    controls = json.loads(spec["engine"]["extra"]["estimator_config"])["fpm_interpolation"]
+    assert controls.get("tgp_cap_w") == cap_w
+    for phase_ops in ("context_ops", "generation_ops"):
+        assert spec[phase_ops][0]["FpmForward"]["tgp_cap_w"] == cap_w
+
+
+@pytest.mark.parametrize("cap_w", [0.0, -1.0])
+def test_ad_hoc_direct_operation_rejects_invalid_cap_at_lookup(profile, evidence_systems, cap_w):
+    from aisim_core.sdk.engine import EngineHandle, _direct_fpm_spec_json
+    from aisim_core.sdk.fpm_profile import FpmModelProfile
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    typed_profile = FpmModelProfile.model_validate(profile)
+    deployment = typed_profile.deployments[0]
+    spec = json.loads(
+        _direct_fpm_spec_json(
+            typed_profile,
+            deployment,
+            kv_block_size=None,
+            systems_path=evidence_systems,
+            database_mode="SILICON",
+            shared_layer=None,
+            transfer_policy=None,
+            strict_provenance=None,
+            fpm_options={"tgp_cap_w": cap_w},
+        )
+    )
+    database = PerfDatabase(
+        deployment.system, deployment.backend, deployment.backend_version, systems_root=evidence_systems
+    )
+    handle = EngineHandle.for_database(database, systems_path=evidence_systems)
+    with pytest.raises(ValueError, match="tgp_cap_w requires direct interpolation and a finite positive value"):
+        handle.evaluate_ops_json(json.dumps(spec["context_ops"]), is_context=True, batch_size=1, s=4)
+
+
+@pytest.mark.parametrize("cap_w", [None, 512.5])
+def test_powered_direct_replay_exports_energy_and_source(profile, evidence_systems, cap_w):
     import jsonschema
 
     table = Path(evidence_systems) / "data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
     policy = "dynamo_native_single_sample_power_window_v1"
+    if cap_w is not None:
+        policy = "dynamo_native_settled_tgp_window_v1"
     rows = pq.read_table(table).to_pylist()
     for row in rows:
         row.update(
@@ -525,15 +583,58 @@ def test_powered_direct_replay_exports_energy_and_source(profile, evidence_syste
             measurement_repeats=1,
             power_w=500.0,
         )
-    pq.write_table(pa.Table.from_pylist(rows), table)
+    metadata_updates = {"schema_version": 8, "measurement_policy": policy}
+    if cap_w is not None:
+        capped_rows = []
+        for row in rows:
+            row.update(
+                kv_seed_regime="real_kv",
+                enforced_tgp_cap_mw=None,
+                nominal_tier_bps=None,
+            )
+            # Unequal endpoint latencies make weighted energy differ from
+            # blended power times blended latency (725 versus 750 W·ms per
+            # baseline millisecond at equal cap weights).
+            capped_rows.extend(
+                {
+                    **row,
+                    "enforced_tgp_cap_mw": cap_mw,
+                    "power_w": draw,
+                    "latency_ms": row["latency_ms"] * scale,
+                }
+                for cap_mw, draw, scale in ((475_000, 450.0, 2.0), (550_000, 550.0, 1.0))
+            )
+            row["latency_ms"] *= 0.9
+            row["power_w"] = 650.0
+        rows.extend(capped_rows)
+        metadata_updates.update(
+            tgp_limits={
+                "default_mw": 700_000,
+                "min_mw": 200_000,
+                "max_mw": 700_000,
+                "increment_mw": 1_000,
+            }
+        )
+    arrow = pa.Table.from_pylist(rows)
+    if cap_w is not None:
+        for field in ("enforced_tgp_cap_mw", "nominal_tier_bps"):
+            index = arrow.schema.get_field_index(field)
+            arrow = arrow.set_column(index, field, arrow[field].cast(pa.int32()))
+    pq.write_table(arrow, table)
     metadata_path = table.with_suffix(".metadata.json")
     metadata = json.loads(metadata_path.read_text())
     metadata.update(
-        schema_version=8, measurement_policy=policy, parquet_sha256=hashlib.sha256(table.read_bytes()).hexdigest()
+        metadata_updates,
+        row_count=len(rows),
+        parquet_sha256=hashlib.sha256(table.read_bytes()).hexdigest(),
     )
     metadata_path.write_text(json.dumps(metadata))
 
-    config = CorePredictionConfig.model_validate(prediction(profile, evidence_systems))
+    raw = prediction(profile, evidence_systems)
+    if cap_w is not None:
+        timing = raw["engine"]["workers"]["aggregated"]["timing"]
+        timing["estimator_config"]["fpm_interpolation"]["tgp_cap_w"] = cap_w
+    config = CorePredictionConfig.model_validate(raw)
     runner = EngineReplayRunnerFactory().create(0)
     try:
         report = runner.run(
@@ -543,7 +644,21 @@ def test_powered_direct_replay_exports_energy_and_source(profile, evidence_syste
     finally:
         runner.close()
     assert report.metrics["completed_requests"] == 3
-    assert report.metrics["power_w"] == pytest.approx(500.0)
+    # Each request contributes 2 ms of prefill and decode passes of 4 ms and
+    # 5 ms on the baseline grid. At 512.5 W the cap endpoints are equal weight.
+    per_request_ms = 2 + 4 + 5
+    if cap_w is None:
+        expected_power = 500.0
+        expected_energy = 3 * per_request_ms * expected_power
+    else:
+        endpoint_energy_per_ms = 0.5 * 2.0 * 450.0 + 0.5 * 1.0 * 550.0
+        latency_scale = 0.5 * 2.0 + 0.5 * 1.0
+        blended_power_times_latency = latency_scale * (0.5 * 450.0 + 0.5 * 550.0)
+        assert endpoint_energy_per_ms == 725.0
+        assert blended_power_times_latency == 750.0
+        expected_energy = 3 * per_request_ms * endpoint_energy_per_ms
+        expected_power = endpoint_energy_per_ms / latency_scale
+    assert report.metrics["power_w"] == pytest.approx(expected_power)
     assert report.metrics["power_coverage"] == 1.0
     details = build_prediction_details(report.metadata["native_report"], ["energy", "source", "time"])
     schema = json.loads(
@@ -551,9 +666,38 @@ def test_powered_direct_replay_exports_energy_and_source(profile, evidence_syste
     )
     jsonschema.validate(details, schema)
     energy = details["sections"]["energy"]["diagnostics"]
-    # Each request contributes 2 ms of prefill and two decode passes of 4/5 ms.
-    assert energy["energy_wms"] == pytest.approx(3 * (2 + 4 + 5) * 500)
+    assert energy["energy_wms"] == pytest.approx(expected_energy)
     assert details["sections"]["source"]["status"] == "available"
+    for section in (
+        details["sections"]["source"],
+        details["sections"]["time"]["diagnostics"],
+    ):
+        queries = [
+            query
+            for phase in section["phases"]
+            for operation in phase["operations"]
+            for record in operation.get("fpm_estimates", [])
+            for rank in record["estimate"]["ranks"]
+            for query in rank["queries"]
+        ]
+        assert queries
+        if cap_w is None:
+            assert all("requested_tgp_cap_w" not in query for query in queries)
+            assert all("enforced_tgp_cap_w" not in point for query in queries for point in query["support"])
+        else:
+            assert {query["requested_tgp_cap_w"] for query in queries} == {cap_w}
+            assert {query["resolution"] for query in queries} == {
+                "tgp_interpolation",
+                "within_curve_interpolation",
+            }
+            for query in queries:
+                weights_by_cap = {
+                    cap: sum(point["weight"] for point in query["support"] if point["enforced_tgp_cap_w"] == cap)
+                    for cap in (475.0, 550.0)
+                }
+                assert weights_by_cap == {475.0: 0.5, 550.0: 0.5}
+                if query["resolution"] == "tgp_interpolation":
+                    assert len(query["support"]) == 2
 
 
 def test_prediction_cli_saves_direct_query_evidence(profile, evidence_systems, tmp_path, capsys):
@@ -622,6 +766,11 @@ def native_prediction_report(profile, evidence_systems):
         (("estimate", "ranks", 0, "queries", 0, "query", "total_prefill_tokens"), -1),
         (("estimate", "ranks", 0, "queries", 0, "query", "total_kv_read_tokens"), float("inf")),
         (("estimate", "ranks", 0, "queries", 0, "resolution"), "nearest"),
+        *[
+            (("estimate", "ranks", 0, "queries", 0, *path), value)
+            for path in (("requested_tgp_cap_w",), ("support", 0, "enforced_tgp_cap_w"))
+            for value in (0, -1, "512.5", True, None, float("inf"), float("nan"))
+        ],
         (("estimate", "ranks", 0, "queries", 0, "latency_ms"), float("nan")),
         (("estimate", "ranks", 0, "queries", 0, "support"), []),
         (("estimate", "ranks", 0, "queries", 0, "support"), {}),

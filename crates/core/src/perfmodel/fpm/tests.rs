@@ -227,6 +227,7 @@ pub(super) fn direct_coverage_model(dir: &std::path::Path) -> ForwardPassPerfMod
     ));
     let op = |phase: FpmPhase| {
         Op::FpmForward(FpmForwardOp {
+            tgp_cap_w: None,
             name: format!("fpm_forward_{}", phase.as_str()),
             phase,
             model_path: "org/model-a".into(),

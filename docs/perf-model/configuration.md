@@ -570,6 +570,11 @@ fields report their nested paths. The supported namespaces are:
   evidence from actual direct-FPM lookups, as described below. It requires
   explicit `estimation_mode: fpm_interpolation`, resolved `method: direct`, and
   `fallback_policy: deny`. It is omitted from normalized serialization when false.
+- `fpm_interpolation.tgp_cap_w`: absent by default. A finite positive
+  requested power cap in W per GPU. Requires explicit direct FPM interpolation
+  with fallback denied and a cap-aware schema-8 profile. The canonical
+  model configuration validates the cap at admission. An ad hoc serialized
+  `FpmForward` operation validates the cap when first evaluated.
 - `temporary_mixed_composition`: absent by default. An explicit learned-model
   policy for original self-benchmark A/A+C workloads. It pins missing mixed
   classes to the configured FPM interpolation method and optionally independent hybrid correction;
@@ -732,6 +737,21 @@ For measured-only timing, pass `estimation_mode="fpm_interpolation"`,
 whole-forward native operations without SOL operations, and never constructs
 an analytical graph. Profile resource estimates and memory planning do not
 require timing data or a native timing model.
+
+Set `tgp_cap_w` under `estimator_config.fpm_interpolation` to price a direct
+FPM iteration at a requested power setting. The direct lookup blends
+latency and energy across measured workload and cap endpoints. Each
+endpoint contributes its weight times latency times draw to energy.
+Mean draw is blended energy divided by blended latency. A request at or
+above verified default TGP uses the baseline. Below default TGP, an exact
+measured cap sample takes precedence at each anchor, including when its
+cap is at or above baseline draw. Other settings need baseline draw and
+either a nonbinding cap or a measured bracket. A supported latency with
+missing endpoint draw has uncovered energy.
+
+Predictions can be less accurate between widely spaced workload or cap
+anchors. Lookup coverage confirms that the resolver found support.
+Accuracy is established separately with measured holdouts.
 
 Direct readiness requires genuine measurements for the request's `worker_type`:
 prefill requires prefill rows, decode requires decode rows, and aggregated

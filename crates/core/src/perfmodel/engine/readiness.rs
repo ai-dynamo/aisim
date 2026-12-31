@@ -60,6 +60,15 @@ pub(super) fn validate_fpm(db: &PerfDatabase, fpm: &FpmForwardOp) -> Result<(), 
         .fpm_forward
         .select_cell(&fpm.match_identity, &fpm.model_path, fpm.dcp_size)?;
     fpm.reject_speculative_on_ar_cell(cell)?;
+    // An invalid cap is a configuration error on the operation, identical for
+    // every root, so it must not be retried as a missing profile.
+    if let Some(cap_w) = fpm.tgp_cap_w {
+        if fpm.interpolation != FpmInterpolation::Direct || !cap_w.is_finite() || cap_w <= 0.0 {
+            return Err(AicError::InvalidEngineConfig(
+                "FPM tgp_cap_w requires direct interpolation and a finite positive value".into(),
+            ));
+        }
+    }
     if fpm.interpolation == FpmInterpolation::Direct
         && match fpm.phase {
             FpmPhase::Prefill => cell.direct_prefill.is_empty(),
@@ -74,6 +83,20 @@ pub(super) fn validate_fpm(db: &PerfDatabase, fpm: &FpmForwardOp) -> Result<(), 
             fpm.model_path,
             db.data_root.display(),
         )));
+    }
+    // Root selection pins the first root that passes this check. A requested
+    // cap needs the sidecar limits, not a particular wattage: bracket coverage
+    // stays query-time. Missing limits is a retryable miss so the next systems
+    // root can supply a cap-aware profile.
+    if let Some(cap_w) = fpm.tgp_cap_w {
+        if cell.tgp_limits.is_none() {
+            return Err(AicError::PerfDatabase(format!(
+                "direct FPM TGP cap {cap_w} W/GPU requires tgp_limits for {:?} at {}. \
+                 Collect a cap-aware profile, or provide a systems root that contains one.",
+                fpm.model_path,
+                db.data_root.display(),
+            )));
+        }
     }
     Ok(())
 }
@@ -1332,6 +1355,149 @@ mod tests {
         }
     }
 
+    /// First root whose readiness error is a missing-data miss is skipped.
+    /// `build_native_candidate` continues on `AicError::is_missing_perf_data`,
+    /// which includes this `PerfDatabase` result, and stops on any other error.
+    fn first_ready<'a>(
+        roots: &[&'a PerfDatabase],
+        op: &FpmForwardOp,
+    ) -> Result<&'a PerfDatabase, AicError> {
+        let mut last = None;
+        for db in roots {
+            let wrapped = Op::FpmForward(op.clone());
+            match validate(db, [&wrapped].into_iter()) {
+                Ok(()) => return Ok(*db),
+                Err(err) if err.is_missing_perf_data() => last = Some(err),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last.expect("at least one root"))
+    }
+
+    fn prefill_row(
+        latency_ms: f64,
+        power_w: f64,
+        policy: &'static str,
+        cap_mw: Option<i32>,
+    ) -> crate::perf_database::fpm_forward::tests::RowSpec {
+        use crate::perf_database::fpm_forward::tests::{PowerCell, RowSpec};
+        RowSpec {
+            workload_kind: "prefill",
+            batch_size: 1,
+            total_prefill_tokens: 1024,
+            total_kv_read_tokens: 0,
+            latency_ms,
+            measurement: Some((policy, 1)),
+            power_w: Some(PowerCell::Double(Some(power_w))),
+            enforced_tgp_cap_mw: cap_mw,
+            ..RowSpec::default()
+        }
+    }
+
+    fn fpm_db(dir: &std::path::Path) -> PerfDatabase {
+        let mut db = PerfDatabase::load(systems().path(), "b200_sxm", "vllm", "0.24.0").unwrap();
+        db.set_fpm_forward_for_test(crate::perf_database::FpmForwardTable::new(
+            dir.to_path_buf(),
+            "b200_sxm",
+            "vllm",
+            "0.25.1",
+        ));
+        db
+    }
+
+    fn direct_prefill(cap_w: Option<f64>) -> FpmForwardOp {
+        use crate::perf_database::fpm_forward::tests::default_identity;
+        FpmForwardOp {
+            tgp_cap_w: cap_w,
+            dcp_size: None,
+            name: "fpm_forward_prefill".into(),
+            phase: FpmPhase::Prefill,
+            model_path: "org/model-a".into(),
+            match_identity: default_identity(4),
+            weight_bytes: 0.0,
+            verify_width: 1,
+            interpolation: FpmInterpolation::Direct,
+            original_fmha_quant_mode: None,
+            sol_ops: vec![],
+        }
+    }
+
+    #[test]
+    fn requested_tgp_cap_skips_a_root_without_tgp_limits() {
+        use crate::perf_database::fpm_forward::{
+            FPM_FORWARD_POWER_MEASUREMENT_POLICY, FPM_TGP_MEASUREMENT_POLICY, tests::write_pair,
+        };
+        // 512.5 W is the equal-weight midpoint of the 475 W and 550 W
+        // endpoints. Both endpoints are 15 ms, so the blend is 15 ms.
+        // Endpoint energy is 0.5*15*450 + 0.5*15*550 = 7500 W·ms.
+        // The ordinary root's only latency is 40 ms, and the cap-aware
+        // baseline is 9 ms at 650 W, so neither can produce 15 ms.
+        let ordinary_dir = tempfile::tempdir().unwrap();
+        write_pair(
+            ordinary_dir.path(),
+            &[prefill_row(
+                40.0,
+                650.0,
+                FPM_FORWARD_POWER_MEASUREMENT_POLICY,
+                None,
+            )],
+        );
+        let cap_dir = tempfile::tempdir().unwrap();
+        write_pair(
+            cap_dir.path(),
+            &[
+                prefill_row(9.0, 650.0, FPM_TGP_MEASUREMENT_POLICY, None),
+                prefill_row(15.0, 450.0, FPM_TGP_MEASUREMENT_POLICY, Some(475_000)),
+                prefill_row(15.0, 550.0, FPM_TGP_MEASUREMENT_POLICY, Some(550_000)),
+            ],
+        );
+        let ordinary = fpm_db(ordinary_dir.path());
+        let cap_aware = fpm_db(cap_dir.path());
+        let capped = direct_prefill(Some(512.5));
+        let coords = [1.0, 1024.0, 0.0];
+
+        for roots in [&[&ordinary, &cap_aware][..], &[&cap_aware, &ordinary][..]] {
+            let selected = first_ready(roots, &capped).unwrap();
+            let result = capped.query_totals(selected, &coords).unwrap();
+            assert_eq!((result.latency_ms, result.energy_wms), (15.0, 7_500.0));
+        }
+
+        let missing = match first_ready(&[&ordinary], &capped) {
+            Err(err) => err,
+            Ok(_) => panic!("ordinary root must not satisfy a requested cap"),
+        };
+        assert!(
+            matches!(missing, AicError::PerfDatabase(ref text) if text.contains("tgp_limits")),
+            "{missing:#}"
+        );
+        assert!(missing.is_missing_perf_data());
+        // A non-positive cap is invalid on every root, so selection stops
+        // instead of treating it as a missing profile.
+        let invalid = match first_ready(&[&ordinary, &cap_aware], &direct_prefill(Some(0.0))) {
+            Err(err) => err,
+            Ok(_) => panic!("a non-positive cap must fail readiness"),
+        };
+        assert!(
+            matches!(invalid, AicError::InvalidEngineConfig(_)),
+            "{invalid:#}"
+        );
+        assert!(!invalid.is_missing_perf_data());
+
+        let uncapped = direct_prefill(None);
+        let selected = first_ready(&[&ordinary, &cap_aware], &uncapped).unwrap();
+        let result = uncapped.query_totals(selected, &coords).unwrap();
+        assert_eq!(result.latency_ms, 40.0);
+
+        // A cap inside the verified range with no measured bracket is still a
+        // query-time miss. Readiness only requires the limits to be present.
+        let below_brackets = direct_prefill(Some(400.0));
+        first_ready(&[&cap_aware], &below_brackets).unwrap();
+        assert!(matches!(
+            below_brackets.query_totals(&cap_aware, &coords),
+            Err(AicError::FpmQueryUnsupported(_))
+        ));
+    }
+
     #[test]
     fn a100_fpm_precision_is_checked_before_table_readiness() {
         use crate::perf_database::fpm_forward::tests::default_identity;
@@ -1350,6 +1516,7 @@ mod tests {
             identity[0] = gemm.into();
             identity[1] = moe.into();
             let op = FpmForwardOp {
+                tgp_cap_w: None,
                 name: "fpm_forward_decode".into(),
                 phase: FpmPhase::Decode,
                 model_path: "org/model-a".into(),
@@ -1573,6 +1740,7 @@ mod tests {
             sparse.kv_cache_dtype = kv;
             let fpm = |phase: FpmPhase, sparse: crate::operators::glm53flash::Glm53AttentionOp| {
                 Op::FpmForward(FpmForwardOp {
+                    tgp_cap_w: None,
                     name: format!("fpm_forward_{}", phase.as_str()),
                     phase,
                     model_path: "org/model-a".into(),
@@ -1914,6 +2082,7 @@ mod tests {
                 let db = PerfDatabase::load(root.path(), "b200_sxm", "vllm", "0.25.1").unwrap();
                 let op = |phase: FpmPhase| {
                     Op::FpmForward(FpmForwardOp {
+                        tgp_cap_w: None,
                         dcp_size: None,
                         name: format!("fpm_forward_{}", phase.as_str()),
                         phase,

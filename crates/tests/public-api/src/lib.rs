@@ -246,7 +246,8 @@ mod tests {
         //     tail-appended SGLang linear_attention_backend lane and the
         //     verify-phase draft_tokens and verify, ReplaySSM and prefill
         //     lane selectors.
-        assert_eq!(ENGINE_SPEC_SCHEMA_VERSION, 34);
+        // v35: FpmForwardOp carries nullable tgp_cap_w.
+        assert_eq!(ENGINE_SPEC_SCHEMA_VERSION, 35);
         assert_eq!(FPM_VERSION, 1);
         assert_eq!(ForwardPassMetrics::default().version, FPM_VERSION);
     }

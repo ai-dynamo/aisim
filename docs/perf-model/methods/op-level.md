@@ -101,7 +101,9 @@ listed in `retained_files`. The compiler reads the tables present in its root
 discovers), so a basis compiled from a fuller collection root does not match
 the consumer's compile from the prepared root, and admission fails naming the
 first differing field. Compiler/schema changes that alter the basis require
-requalification and a new profile pin.
+requalification and a new profile pin. A profile with an engine basis at schema 34
+is rejected by the schema-35 runtime. Recompile and requalify its basis at
+schema 35, then pin the regenerated profile SHA-256.
 
 `MeasuredComposite` represents a measured scope, which may contain multiple
 kernels or operations, as one operation. Its internal operations are not modeled
