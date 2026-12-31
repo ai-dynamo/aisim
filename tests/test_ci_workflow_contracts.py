@@ -3959,6 +3959,157 @@ def test_pages_release_completion_still_executes_main_checkout():
     assert "Nightly CI" in watched_workflows  # Runs started before the main workflow rename.
 
 
+def test_release_retry_uses_trusted_code_only_for_scheduled_qualification():
+    workflow = _workflow("retry-release-nightly.yml")
+    assert workflow["on"] == {
+        "workflow_run": {
+            "workflows": [_workflow("release-nightly-ci.yml")["name"]],
+            "types": ["completed"],
+            "branches": ["main"],
+        }
+    }
+    assert workflow["permissions"] == {}
+    job = workflow["jobs"]["retry"]
+    assert job["permissions"] == {"actions": "write", "checks": "read", "contents": "read"}
+    assert job["runs-on"] == "ubuntu-24.04"
+    assert "github.event.workflow_run.event == 'schedule'" in job["if"]
+    assert "github.event.workflow_run.run_attempt == 1" in job["if"]
+    checkout, retry = job["steps"]
+    assert checkout["with"] == {
+        "ref": "${{ github.workflow_sha }}",
+        "persist-credentials": "false",
+        "sparse-checkout": "scripts/ci",
+    }
+    assert retry["run"] == "python3 -I -S scripts/ci/retry_release_nightly.py"
+    assert retry["env"]["RELEASE_RUN_ID"] == "${{ github.event.workflow_run.id }}"
+    assert retry["env"]["RELEASE_SHA"] == "${{ github.event.workflow_run.head_sha }}"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "interrupted",
+        "retry",
+        "newer",
+        "foreign",
+        "manual",
+        "publish",
+        "wrong_sha",
+        "mixed",
+        "cancelled",
+        "wrong_pool",
+        "missing_page",
+        "stale_job",
+        "probe_error",
+        "no_cleanup",
+        "no_kill",
+        "extra_error",
+        "race",
+    ],
+)
+def test_release_retry_requires_only_interrupted_containers(monkeypatch, case):
+    from scripts.ci import retry_release_nightly as retry
+
+    sha = "a" * 40
+    monkeypatch.setenv("RELEASE_RUN_ID", "42")
+    monkeypatch.setenv("RELEASE_SHA", sha)
+    run = {
+        "id": 42,
+        "event": "schedule",
+        "head_branch": "main",
+        "head_sha": sha,
+        "path": ".github/workflows/release-nightly-ci.yml",
+        "run_attempt": 1,
+        "repository": {"full_name": "ai-dynamo/aisim"},
+        "head_repository": {"full_name": "ai-dynamo/aisim"},
+        "status": "completed",
+        "conclusion": "failure",
+    }
+    run.update(
+        {
+            "retry": {"run_attempt": 2},
+            "newer": {"id": 43},
+            "foreign": {"head_repository": {"full_name": "other/aisim"}},
+            "manual": {"event": "workflow_dispatch"},
+            "publish": {"path": ".github/workflows/nightly-ci.yml"},
+            "wrong_sha": {"head_sha": "b" * 40},
+        }.get(case, {})
+    )
+
+    def job(number, name, step):
+        return {
+            "id": number,
+            "run_id": 42,
+            "run_attempt": 1,
+            "head_sha": sha,
+            "name": f"FPE Support Matrix (release/0.12.0) / {name}",
+            "status": "completed",
+            "conclusion": "failure",
+            "labels": ["prod-aisim-default-amd64-v1"],
+            "check_run_url": f"https://api.github.com/repos/ai-dynamo/aisim/check-runs/{number}",
+            "steps": [
+                {"name": step, "conclusion": "failure"},
+                {"name": "Post Run actions/checkout@abc", "conclusion": "failure"},
+            ],
+        }
+
+    probe = job(101, "Release FPE (h200_sxm, sglang)", "Probe the complete release shard")
+    package = job(201, "Qualify release FPE artifact", "Require complete same-wheel coverage and all required probes")
+    package.update(
+        {
+            "mixed": {"name": "Unrelated failure"},
+            "cancelled": {"conclusion": "cancelled"},
+            "wrong_pool": {"labels": ["ubuntu-24.04"]},
+            "stale_job": {"run_attempt": 2},
+        }.get(case, {})
+    )
+    pages = [{"total_count": 2, "jobs": [j]} for j in (probe, package)]
+    if case == "missing_page":
+        pages.pop()
+    if case == "no_cleanup":
+        package["steps"].pop()
+    if case == "probe_error":
+        probe["steps"][0]["name"] = "Install dependencies"
+
+    def get(path, *, paginate=False):
+        if path == "actions/workflows/release-nightly-ci.yml/runs?branch=main&per_page=1":
+            assert not paginate
+            return {"workflow_runs": [run]}
+        assert paginate
+        if path == "actions/runs/42/attempts/1/jobs?per_page=100":
+            return pages
+        assert path in {f"check-runs/{j}/annotations?per_page=100" for j in (101, 201)}
+        messages = [
+            "Error: failed to run script step: command terminated with non-zero exit code: "
+            "error executing command [sh -e /__w/_temp/abcd-123.sh], exit code 137",
+            "TypeError: Converting circular structure to JSON\n    --> starting at object",
+            "Executing the custom container implementation failed.",
+        ]
+        if "201" in path:
+            if case == "race":
+                run["run_attempt"] = 2
+            if case == "no_kill":
+                messages.pop(0)
+            if case == "extra_error":
+                messages.append("required FPE probe failed")
+        return [[{"annotation_level": "failure", "message": m} for m in messages]]
+
+    with patch.object(retry, "get", get), patch.object(subprocess, "run") as post:
+        if case in {"missing_page", "stale_job", "cancelled"}:
+            with pytest.raises(SystemExit):
+                retry.main()
+        else:
+            retry.main()
+    if case == "interrupted":
+        post.assert_called_once_with(
+            ["gh", "api", "--method", "POST", "repos/ai-dynamo/aisim/actions/runs/42/rerun-failed-jobs"],
+            check=True,
+            timeout=60,
+        )
+    else:
+        post.assert_not_called()
+
+
 def test_release_nightly_discovers_versions_and_bounds_total_concurrency():
     workflow = _workflow("release-nightly-ci.yml")
     trigger = workflow.get("on", workflow.get(True))
