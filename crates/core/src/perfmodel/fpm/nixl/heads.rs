@@ -116,6 +116,37 @@ impl HeadGeometry {
         })
     }
 
+    /// The narrow rank holds `shards` wide-rank slices with the same per-head widths.
+    pub(super) fn shard_mismatch(&self, wide: &Self, shards: u32) -> Option<&'static str> {
+        for (field, a, b) in [
+            ("head_size", self.head_size, wide.head_size),
+            ("kv_cache_head_width", self.content_size, wide.content_size),
+        ] {
+            if a.zip(b).is_some_and(|(a, b)| a != b) {
+                return Some(field);
+            }
+        }
+        let counts_match = |narrow: Option<u64>, wide: Option<u64>| match (narrow, wide) {
+            (Some(n), Some(w)) => u128::from(n) == u128::from(w) * u128::from(shards),
+            (Some(n), None) => n.is_multiple_of(u64::from(shards)),
+            (None, _) => true,
+        };
+        if !counts_match(self.num_kv_heads, wide.num_kv_heads) {
+            return Some("num_kv_heads");
+        }
+        if (self.possible_heads.is_some() || wide.possible_heads.is_some())
+            && !self.choices().any(|(heads, width)| {
+                wide.choices().any(|(peer_heads, peer_width)| {
+                    counts_match(heads, peer_heads)
+                        && width.zip(peer_width).is_none_or(|(a, b)| a == b)
+                })
+            })
+        {
+            return Some("num_kv_heads and head_size");
+        }
+        None
+    }
+
     pub(super) fn merge(&mut self, other: &Self) -> Result<(), AicError> {
         merge_observed(&mut self.num_kv_heads, other.num_kv_heads, "num_kv_heads")?;
         self.constrain_choices(other);

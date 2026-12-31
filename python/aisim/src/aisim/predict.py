@@ -288,6 +288,8 @@ def run_prediction(
                 f"runner prediction_provenance.{role}.notes must be a list of nonempty strings"
             )
     summary["prediction_provenance"] = provenance
+    if "kv_transfer_provenance" in report.metadata:
+        summary["kv_transfer_provenance"] = report.metadata["kv_transfer_provenance"]
     summary.update(normalize_power_summary(report.metrics))
     if encoder is not None:
         # Both tiers' GPUs, reported alike by the analytical overlay and the native pool.
