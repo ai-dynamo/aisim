@@ -260,12 +260,13 @@ fails validation, as does missing transfer evidence for a P/D-only search.
 
 ## Optimizer Controls
 
-Install `aisim[search]` for the default Bayesian optimizer. Random search
-and finite branches that fit in the first batch run with the base install.
+The base install runs the default `pool_gp` optimizer and random search. `optuna` needs
+`aisim[optuna]`; `vizier` needs `aisim[search]`, which includes both optional optimizers.
+Branches that fit in the first batch need neither.
 
 ```yaml
 optimizer:
-  algorithm: bayesian
+  algorithm: pool_gp
   max_trials: 320
   parallelism: 16
   candidate_timeout_seconds: 600
@@ -274,7 +275,7 @@ optimizer:
 
 | Knob | Default | Default Range | Preset | Rules |
 |---|---:|---|---|---|
-| `optimizer.algorithm` | `bayesian` | `x` | `-` | `bayesian` or `random`; finite branches whose size bound fits in the initial batch allocation use sampling without replacement. |
+| `optimizer.algorithm` | `pool_gp` | `x` | `-` | `pool_gp`, `optuna`, `vizier` or `random`. The old name `bayesian` selects `vizier` with a deprecation warning. Finite branches whose size bound fits in the initial batch allocation use sampling without replacement. |
 | `optimizer.max_trials` | `320` | `x` | `-` | Positive total trial budget. |
 | `optimizer.parallelism` | `16` | `x` | `-` | Positive. |
 | `optimizer.candidate_timeout_seconds` | `600` | `x` | `-` | Positive wall-clock limit per candidate. |
@@ -286,10 +287,32 @@ failures and timeouts. The summary separately reports actual evaluations and cac
 `suggesting` means time is being spent in the optimizer, while `evaluating` means candidates
 are being materialized or replayed. Suggestion time is reported at the end.
 
-`bayesian` normally selects the seeded Bayesian sampler. If a conservative bound
-on a finite branch's size fits in its initial batch allocation and trial budget, it
-instead uses the random sampler to visit every legal point without replacement
-and then signals exhaustion. This fallback allows at most one retry per complete
+| Algorithm | Method | Install |
+|---|---|---|
+| `pool_gp` | Gaussian process that scores legal, not yet suggested configurations | base |
+| `optuna` | Optuna's tree-structured Parzen estimator (TPE), restricted to legal, not yet suggested configurations | `aisim[optuna]` |
+| `vizier` | Vizier's GP-UCB-PE over projected parallelism features | `aisim[search]` |
+| `random` | Random legal configurations, topologies first | base |
+
+`pool_gp` and `optuna` number the legal configurations of a branch and pick from that list.
+They never suggest an illegal topology or the same configuration twice, and end a branch when
+every configuration has been tried. A branch starts with random configurations spread over its
+topologies. The model is used from the first batch after 16 results, at least two of them feasible,
+so keep `parallelism` well below `max_trials`. With `strict_sla`, both optimizers also learn how far
+each rejected candidate missed its latency limits. If most candidates miss them, the model starts
+after 6 results and first looks for the smallest miss.
+
+One model covers all conditional knobs of the branch. A float range, or an integer range with more
+than 41 values, is searched on a grid of 41 values that is even on the range's scale (up to 641 in a
+small space). Use `random` or `vizier` if a range must be sampled between grid values. A candidate
+that timed out or was refused by the host is tried once more.
+
+`vizier` maps each suggestion to the nearest legal topology, so suggestions can repeat. It
+recompiles its JAX model for every batch and can take minutes per batch.
+
+If a conservative bound on a finite branch's size fits in its initial batch allocation and trial
+budget, `pool_gp`, `optuna` and `vizier` all use the random sampler to visit every legal point
+without replacement and then signal exhaustion. This fallback allows at most one retry per complete
 configuration after a timeout or host-resource refusal, within the trial budget.
 The bound includes supported backend/topology pairs, integer and adapter choices,
 and expanded conditional arms. The CLI first batch is bounded by
@@ -297,16 +320,16 @@ and expanded conditional arms. The CLI first batch is bounded by
 Sampler selection happens before any branch runs; trials inherited from an exhausted
 branch do not change that selection, even if they make the later branch's first
 ask large enough to cover its finite space. Larger or continuous spaces keep
-adaptive Bayesian search.
+the selected optimizer.
 
 `random` visits shuffled legal backend/topology pairs before returning to their scheduler
 and workload domains. Finite complete configurations are sampled without replacement,
 without materializing the Cartesian product. Exhausting a finite space ends the search
 before `max_trials`; the summary says so.
 
-For `min_gpus`, both algorithms use this coverage order with the smallest legal GPU counts
+For `min_gpus`, every algorithm uses this coverage order with the smallest legal GPU counts
 first, including across prefill-interval and other conditional arms; a larger topology in one
-arm cannot hide a smaller legal preset in another. The Bayesian samplers do not otherwise
+arm cannot hide a smaller legal preset in another. The optimizers do not otherwise
 favor small shapes. Once a candidate qualifies with
 `n` provisioned GPUs (including any encoder pool), backend/topology pairs whose topology alone
 needs more than `n` GPUs are not suggested or retried again, across every conditional arm of the
@@ -314,7 +337,7 @@ branch, and the remaining budget revisits scheduler/workload knobs within that b
 already queued in the same round still run. This guarantees the smallest counts are tried first within a
 small budget, but does not prove global optimality across all scheduler/workload combinations.
 
-Bayesian duplicates reuse cached measurements and still consume the suggestion budget.
+Repeated `vizier` suggestions reuse cached measurements and still consume the suggestion budget.
 Deterministic KV-capacity, SLA and load-constraint failures are also cached. Random search
 interleaves host-resource and timeout retries with new configurations within the same trial
 budget, including continuous domains. Single-slot asks alternate between pending retries and
@@ -324,7 +347,8 @@ match; the complete candidate ledger remains in JSON/CSV.
 
 ## Parallelism search projection
 
-The built-in default follows the existing Sweeper projection algorithm below. It does not expose the
+Every optimizer searches the same pool of legal mappings. `pool_gp`, `optuna` and `random` select a
+complete mapping from it directly. `vizier` uses the projection below. It does not expose the
 six YAML leaves as six independent optimizer parameters.
 
 First, the Sweeper builds the legal configuration pool for each deployment-mode branch. It enumerates
@@ -335,7 +359,7 @@ worker shape, it enumerates positive replica counts that fit the budget. A disag
 prefill/decode pairs whose combined GPU count fits the same budget. Aggregated and disaggregated modes
 use separate optimizer studies; backend remains a categorical parameter within each study.
 
-Second, each complete mapping is encoded into a smaller latent search space:
+Second, for `vizier`, each complete mapping is encoded into a smaller latent search space:
 
 | Deployment | Latent Parameter | Optimizer Type | Encoding |
 |---|---|---|---|
@@ -358,7 +382,7 @@ categorical. Replica count is not sampled directly: together, total GPU ratio an
 targets express the desired replica footprint. Constant latent parameters are omitted from the study
 and injected at their defaults.
 
-Third, every optimizer suggestion is snapped back to one complete mapping from the legal pool:
+Third, every Vizier suggestion is snapped back to one complete mapping from the legal pool:
 
 1. Remove mappings that do not support the suggested backend.
 2. Count categorical mismatches for attention and FFN modes, and retain only mappings with the minimum
@@ -438,7 +462,7 @@ defaults. A setting that no selected backend or mode consumes is rejected.
 
 ## SDK: Sampler Algorithm Override
 
-The experimental `AISIM_SWEEPER_VIZIER_ALGO` environment variable overrides the Vizier algorithm. For example, set it to `RANDOM_SEARCH` to bypass the default GP-bandit designer. The legacy `AISIMULATE_SWEEPER_VIZIER_ALGO` remains a compatibility fallback, followed by the deprecated `SPICA_VIZIER_ALGO`; the canonical AISim variable takes precedence when multiple names are set.
+The experimental `AISIM_SWEEPER_VIZIER_ALGO` environment variable overrides the algorithm of the embedded Vizier studies that the SDK uses without `sweep.max_trials`. For example, set it to `RANDOM_SEARCH` to bypass the default GP-bandit designer. The legacy `AISIMULATE_SWEEPER_VIZIER_ALGO` remains a compatibility fallback, followed by the deprecated `SPICA_VIZIER_ALGO`; the canonical AISim variable takes precedence when multiple names are set.
 
 ## `kv_load_ratio` (candidate-relative concurrency)
 
@@ -468,7 +492,7 @@ concurrency = max(1, floor(kv_load_ratio * capacity_concurrency))
 `kv_load_ratio = 0` therefore maps to the minimum concurrency `1`; `1` means estimated
 100% steady-state KV occupancy. It is an estimate, not a guarantee that replay sees no
 temporary KV pressure or request retraction. Batching combinations that leave no KV budget
-are reported to Vizier as infeasible before replay.
+are reported to the optimizer as infeasible before replay.
 
 Every resulting candidate records `kv_load_ratio`, the derived `concurrency`,
 `kv_load_concurrency_capacity` for traceability. Linear caches also record

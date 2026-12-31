@@ -4,6 +4,7 @@
 """Core Sweeper orchestration parity through the RunnerFactory/ReplaySpec boundary."""
 
 import json
+import math
 from concurrent.futures import Future
 from copy import deepcopy
 from pathlib import Path
@@ -261,7 +262,7 @@ def test_min_gpus_gates_before_optimizer_feedback_and_top_n(monkeypatch, small_r
     assert result.selected_candidates[0].metrics["goodput_request_throughput_rps"] == 5
 
 
-@pytest.mark.parametrize("algorithm", ["bayesian", "random"])
+@pytest.mark.parametrize("algorithm", ["vizier", "random"])
 @pytest.mark.parametrize("backend", ["trtllm", "vllm", "sglang"])
 @pytest.mark.parametrize("batch_size", [1, 2])
 def test_min_gpus_default_sampler_finds_smallest_qualifying_shape(monkeypatch, algorithm, backend, batch_size):
@@ -1836,7 +1837,7 @@ def test_budgeted_bayesian_search_finishes_a_nine_point_space_in_one_round(monke
     _stub(monkeypatch, branch)
     runner = _FakeRunner()
     result = Sweeper(runner_factory=_FakeRunnerFactory(runner), show_progress=False).run(
-        _config(max_trials=320, candidates_per_round=16, max_eval_seconds=None, algorithm="bayesian"),
+        _config(max_trials=320, candidates_per_round=16, max_eval_seconds=None, algorithm="vizier"),
     )
     assert runner.calls == result.counts.feasible == 9
     assert result.counts.cache_hits == 0
@@ -1884,7 +1885,7 @@ def test_finite_bayesian_bounds_persistent_scheduler_timeouts(monkeypatch, max_t
     monkeypatch.setattr(search_mod, "wait", lambda pending, **kwargs: (set(), set(pending)))
     rounds = []
     result = Sweeper(runner_factory=_FakeRunnerFactory(), show_progress=False).run(
-        _config(max_rounds=20, max_trials=max_trials, candidates_per_round=16, parallel_evals=16, algorithm="bayesian"),
+        _config(max_rounds=20, max_trials=max_trials, candidates_per_round=16, parallel_evals=16, algorithm="vizier"),
         on_round=lambda number, candidates: rounds.append(number),
     )
 
@@ -1916,7 +1917,7 @@ def test_budgeted_bayesian_search_finishes_mixed_backend_space_in_one_round(monk
         },
     )
     _stub(monkeypatch, branch)
-    base = _config(max_trials=320, candidates_per_round=16, max_eval_seconds=None, algorithm="bayesian")
+    base = _config(max_trials=320, candidates_per_round=16, max_eval_seconds=None, algorithm="vizier")
     config = SmartSearchConfig(
         search_space={
             **base.search_space.model_dump(),
@@ -1936,7 +1937,7 @@ def test_budgeted_bayesian_search_finishes_mixed_backend_space_in_one_round(monk
     assert [spec.backend_deployment.backend for spec in runner.specs].count("trtllm") == 3
 
 
-@pytest.mark.parametrize("algorithm", ["bayesian", "random"])
+@pytest.mark.parametrize("algorithm", ["vizier", "random"])
 @pytest.mark.parametrize("timed_out", [False, True])
 def test_finite_sampler_retries_transient_failure_before_exhausting_space(monkeypatch, algorithm, timed_out):
     from dataclasses import replace
@@ -2262,3 +2263,90 @@ def test_min_gpus_applies_aiperf_constraints_only_when_strict(monkeypatch, stric
     else:
         assert [candidate.used_gpus for candidate in result.selected_candidates] == [1]
         assert not rejected
+
+
+@pytest.mark.parametrize("algorithm", ["pool_gp", "optuna"])
+def test_strict_sla_search_tells_the_sampler_how_far_each_candidate_missed(monkeypatch, algorithm):
+    from aisim.sweeper.sampler import make_branch_sampler
+
+    shapes = tuple(_pc(tp=tp, replicas=replicas) for tp in (1, 2, 4, 8) for replicas in (1, 2, 3, 4))
+    branch = BranchSpace(
+        deployment_mode="agg",
+        parallel_configs=shapes,
+        supported_backends={shape: frozenset({"trtllm"}) for shape in shapes},
+        knob_choices={
+            "backend": ["trtllm"],
+            "agg_max_num_batched_tokens": [8192],
+            "agg_max_num_seqs": [64, 128, 256, 512],
+        },
+    )
+    _stub(monkeypatch, branch)
+    samplers = []
+
+    def factory(branch, **kwargs):
+        samplers.append(make_branch_sampler(branch, **kwargs))
+        return samplers[-1]
+
+    class Runner(_FakeRunner):
+        def run(self, spec):
+            sequences = float(super().run(spec).metrics["output_throughput_tok_s"])
+            return ReplayReport(
+                metrics={
+                    "completed_requests": 10.0,
+                    "num_e2e_latency_samples": 10.0,
+                    "mean_e2e_latency_ms": sequences,
+                    "output_throughput_tok_s": sequences,
+                    "gpu_hours": 1.0,
+                }
+            )
+
+    config = SmartSearchConfig(
+        search_space=_config().search_space,
+        workload={"isl": 1024, "osl": 128, "request_rate": 10, "num_request_ratio": 2},
+        sweep={
+            "max_trials": 40,
+            "parallel_evals": 1,
+            "candidates_per_round": 8,
+            "max_eval_seconds": None,
+            "algorithm": algorithm,
+        },
+        goal={"target": "throughput", "sla": {"e2e_ms": 200}, "strict_sla": True},
+    )
+    runner = Runner()
+    result = Sweeper(runner_factory=_FakeRunnerFactory(runner), sampler_factory=factory, show_progress=False).run(
+        config
+    )
+
+    (sampler,) = samplers
+    distances = {
+        point: math.log(sampler.pool.suggestion(point).selection["agg_max_num_seqs"] / 200)
+        for point in sampler._observed
+    }
+    assert sampler._excess == pytest.approx(distances)
+    assert result.counts.feasible == sum(distance <= 0 for distance in distances.values()) > 0
+    assert result.counts.infeasible == sum(distance > 0 for distance in distances.values()) > 0
+    assert runner.calls == len(distances) == 40
+    assert result.selected_candidates[0].score == 128.0
+
+
+@pytest.mark.parametrize("algorithm", ["pool_gp", "optuna", "random"])
+def test_integer_load_range_has_no_repeated_candidates(monkeypatch, algorithm):
+    import yaml
+
+    from aisim.config import CoreRecommendationConfig
+    from aisim.recommend import recommendation_to_sweeper
+
+    configs = Path(__file__).parents[1] / "e2e/configs/unified_cli"
+    raw = yaml.safe_load((configs / "recommend/engine/03-preset-off-ttft.yaml").read_text())
+    raw["engine"]["model"] = str(configs / "fixtures/tiny-model")
+    raw["traffic"]["load"]["concurrency"] = {"range": {"min": 1, "max": 6, "scale": "log"}}
+    raw["optimizer"] = {"algorithm": algorithm, "max_trials": 64, "parallelism": 4}
+    raw["optimization"]["target"] = "throughput"
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    config.sweep.parallel_evals, config.sweep.max_eval_seconds = 1, None
+
+    monkeypatch.setattr(search_mod, "resolve_backend_version", lambda hw, be, systems_paths=None: "0.24.0")
+    runner = _FakeRunner()
+    result = Sweeper(runner_factory=_FakeRunnerFactory(runner), show_progress=False).run(config)
+    # Two replica counts, two limits each for tokens and sequences, and six loads.
+    assert (runner.calls, result.counts.cache_hits) == (2 * 2 * 2 * 6, 0)

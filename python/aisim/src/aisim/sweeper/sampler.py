@@ -1,9 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Vizier-backed sampler over a :class:`aisim.sweeper.search_space.BranchSpace`.
+"""Samplers over a :class:`aisim.sweeper.search_space.BranchSpace`.
 
-One Vizier study per branch (per the design). The study's parameters are:
+:func:`make_branch_sampler` selects the optimizer. ``pool_gp`` (:mod:`.pool_gp`) and ``optuna``
+(:mod:`.optuna_sampler`) choose among the legal configurations of the branch; the random and Vizier
+samplers live here.
+
+``vizier`` runs one Vizier study per branch. The study's parameters are:
 
 - structured parallel features projected onto the branch's KV-feasible config
   pool.
@@ -37,6 +41,7 @@ from itertools import product
 from numbers import Real
 from typing import Any, Protocol
 
+from ..config.common import resolve_search_algorithm
 from ._quiet import configure_vizier_runtime
 from .afd_parallel import AFDTopology
 from .parallel_enum import DisaggParallelConfig, ReplicaParallelConfig
@@ -140,6 +145,22 @@ class BranchSampler(Protocol):
     def observe_infeasible(self, suggestion: Suggestion, reason: str) -> None: ...
 
 
+def legal_pairs(branch: BranchSpace) -> list[tuple[str, Any]]:
+    """Every backend/topology pair that the branch allows, in enumeration order."""
+    return list(
+        dict.fromkeys(
+            (backend, config)
+            for config in branch.parallel_configs
+            for backend in branch.knob_choices["backend"]
+            if backend in branch.supported_backends.get(config, frozenset())
+            and (branch.gpu_budget is None or config.total_gpus <= branch.gpu_budget)
+            and matches_parallel_domains(
+                config, branch.parallel_independent_choices, branch.parallel_independent_log_ranges
+            )
+        )
+    )
+
+
 def _bind_scheduler_domain(domains, parallel, selection):
     """Project scheduler coordinates onto the selected deployment's domain."""
     for name, values in domains.get(parallel, {}).items():
@@ -171,8 +192,8 @@ def _add_integer_parameters(root, vz, branch, decoders):
         if not isinstance(bounds, IntegerRangeUnion):
             minimum, maximum = bounds
             values = range(minimum, maximum + 1)
-            scheduler = knob.endswith(("_max_num_batched_tokens", "_max_num_seqs"))
-            if not scheduler or len(values) <= MAX_DISCRETE_SCHEDULER_VALUES:
+            wide = knob.endswith(("_max_num_batched_tokens", "_max_num_seqs", "traffic_load"))
+            if not wide or len(values) <= MAX_DISCRETE_SCHEDULER_VALUES:
                 root.add_int_param(knob, min_value=minimum, max_value=maximum, default_value=minimum, scale_type=scale)
                 continue
             bounds = IntegerRangeUnion((values,))
@@ -216,7 +237,6 @@ class VizierBranchSampler:
         *,
         study_id: str,
         objectives: list[tuple[str, bool]] | None = None,
-        algorithm: str = "bayesian",
         seed: int = 42,
     ):
         del seed  # Vizier's embedded DEFAULT designer owns its internal RNG.
@@ -326,7 +346,7 @@ class VizierBranchSampler:
         # EXPERIMENT (env-gated; default DEFAULT = GP-bandit). The multi-objective GP suggest
         # can spin/hang at low observation counts; RANDOM_SEARCH bypasses the GP (instant
         # suggest, uniform exploration) to cover the curve ends without that stall.
-        study_config.algorithm = "RANDOM_SEARCH" if algorithm == "random" else _vizier_algorithm()
+        study_config.algorithm = _vizier_algorithm()
         self._study = clients.Study.from_study_config(study_config, owner="sweeper", study_id=study_id)
 
     def suggest(self, count: int) -> list[Suggestion]:
@@ -474,18 +494,7 @@ class RandomBranchSampler:
         self._continuous = any(lower != upper for lower, upper in branch.float_ranges.values())
         self._weighted = any(logarithmic and size > 1 for _, _, size, logarithmic in self._domains)
         size = math.prod(size for _, _, size, _ in self._domains)
-        pairs = list(
-            dict.fromkeys(
-                (backend, config)
-                for config in branch.parallel_configs
-                for backend in branch.knob_choices["backend"]
-                if backend in branch.supported_backends.get(config, frozenset())
-                and (branch.gpu_budget is None or config.total_gpus <= branch.gpu_budget)
-                and matches_parallel_domains(
-                    config, branch.parallel_independent_choices, branch.parallel_independent_log_ranges
-                )
-            )
-        )
+        pairs = legal_pairs(branch)
         if not pairs or not size:
             raise ValueError("random search has no feasible configuration in the requested domains")
         self._rng.shuffle(pairs)
@@ -597,7 +606,7 @@ class RandomBranchSampler:
         del suggestion, reason
 
 
-class _FiniteBayesianBranchSampler(RandomBranchSampler):
+class _FiniteBranchSampler(RandomBranchSampler):
     """Exhaust a first-batch finite space with at most one transient retry per point."""
 
     def __init__(self, branch: BranchSpace, *, seed: int) -> None:
@@ -1170,8 +1179,15 @@ def make_branch_sampler(
     seed: int = 42,
     first_batch_size: int | None = None,
 ) -> BranchSampler:
-    """Construct the default (Vizier) sampler for a branch. ``objectives`` (name, maximize)
-    pairs default to a single maximized ``"objective"``; pass >=2 for a Pareto study."""
+    """Construct the sampler for a branch.
+
+    ``algorithm`` is ``pool_gp``, ``optuna``, ``vizier`` or ``random``; ``None`` keeps the embedded Vizier
+    study of the round-based SDK. ``objectives`` (name, maximize) pairs default to a single maximized
+    ``"objective"``; pass >=2 for a Pareto study.
+    """
+    algorithm = resolve_search_algorithm(algorithm)
+    if algorithm not in (None, "pool_gp", "optuna", "vizier", "random"):
+        raise ValueError(f"unknown search algorithm {algorithm!r}")
 
     if branch.prefer_smallest and not branch.prefill_interval_choices:
         return SmallestFirstBranchSampler(branch, seed=seed)
@@ -1182,17 +1198,28 @@ def make_branch_sampler(
     # With every legal point in the first ask, no observation can guide a
     # later choice. The finite sampler visits each point once and signals exhaustion.
     finite_fallback = (
-        algorithm == "bayesian"
+        algorithm not in (None, "random")
         and first_batch_size is not None
         and _fits_in_batch((arm for _, arm in arms) if arms is not None else (branch,), first_batch_size)
     )
+
+    if not branch.prefer_smallest and not finite_fallback:
+        # These cover every conditional arm with one model instead of one study per arm.
+        if algorithm == "pool_gp":
+            from .pool_gp import PoolGPBranchSampler
+
+            return PoolGPBranchSampler(branch, objectives=objectives, seed=seed, batch_size=first_batch_size)
+        if algorithm == "optuna":
+            from .optuna_sampler import OptunaBranchSampler
+
+            return OptunaBranchSampler(branch, objectives=objectives, seed=seed)
 
     def construct(flat_branch: BranchSpace, flat_study_id: str, flat_seed: int) -> BranchSampler:
         if flat_branch.prefer_smallest:
             # min_gpus: ascending GPU-count search, whatever optimizer was requested.
             return SmallestFirstBranchSampler(flat_branch, seed=flat_seed, bound=bound)
         if finite_fallback:
-            return _FiniteBayesianBranchSampler(flat_branch, seed=flat_seed)
+            return _FiniteBranchSampler(flat_branch, seed=flat_seed)
         # A fully pinned interval arm has exactly one trial. Retire it after that trial
         # so the optimizer can spend the remaining budget on arms with choices.
         if algorithm == "random" or (
@@ -1202,7 +1229,7 @@ def make_branch_sampler(
             and all(lo == hi for lo, hi in (*flat_branch.float_ranges.values(), *flat_branch.integer_ranges.values()))
         ):
             return RandomBranchSampler(flat_branch, seed=flat_seed)
-        if algorithm == "bayesian":
+        if algorithm == "vizier":
             return SeededBayesianBranchSampler(
                 flat_branch,
                 objectives=objectives,
@@ -1212,7 +1239,6 @@ def make_branch_sampler(
             flat_branch,
             study_id=flat_study_id,
             objectives=objectives,
-            algorithm="bayesian",
             seed=flat_seed,
         )
 

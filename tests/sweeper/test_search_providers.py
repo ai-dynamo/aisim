@@ -285,7 +285,7 @@ def test_budgeted_bayesian_preserves_log_flagged_adapter_choices(monkeypatch, ch
 
     config = _config()
     config.sweep.max_trials = config.sweep.candidates_per_round = 2 * len(choices)
-    config.sweep.algorithm = "bayesian"
+    config.sweep.algorithm = "vizier"
     config.sweep.max_eval_seconds = None
     factory = _RunnerFactory()
     result = search_module.Sweeper(
@@ -331,7 +331,7 @@ def test_finite_bayesian_deduplicates_adapter_selectors_by_json_identity(monkeyp
 
     config = _config()
     config.sweep.max_trials = config.sweep.candidates_per_round = 2 * len(choices)
-    config.sweep.algorithm = "bayesian"
+    config.sweep.algorithm = "vizier"
     config.sweep.max_eval_seconds = None
     factory = _RunnerFactory()
     result = search_module.Sweeper(
@@ -394,7 +394,7 @@ def test_finite_bayesian_skewed_arms_cover_all_points_before_transient_retry(mon
     monkeypatch.setattr(search_module, "_score_prepared", refuse_first)
     config = _config()
     config.sweep.max_trials = config.sweep.candidates_per_round = 12
-    config.sweep.algorithm = "bayesian"
+    config.sweep.algorithm = "vizier"
     config.sweep.max_eval_seconds = None
     result = search_module.Sweeper(
         runner_factory=factory, providers={"test.feature": Adapter()}, show_progress=False

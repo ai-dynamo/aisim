@@ -5,14 +5,14 @@
 
 """Build the per-branch candidate space the sampler searches over.
 
-A *branch* is one **deployment_mode** (agg / disagg) — one Vizier study
+A *branch* is one **deployment_mode** (agg / disagg) — one optimizer study
 each, since the modes have structurally different parallel configs. ``backend`` is NOT a
 branch: it is a searched categorical knob within the study. For each mode we take the
 **union** of every configured backend's KV-feasible parallel configs
-(:func:`aisim.sweeper.model_hw.parallel_configs_for`) as the valid projection pool, recording per
-config which backends support it. The sampler projects structured latent features onto this
-pool. Backends with no perf DB, no viable config, or no support from the injected replay
-runner are dropped from the backend knob.
+(:func:`aisim.sweeper.model_hw.parallel_configs_for`) as the legal configuration pool, recording per
+config which backends support it. The Vizier samplers project structured latent features onto
+this pool; the others pick from it directly. Backends with no perf DB, no viable config, or no
+support from the injected replay runner are dropped from the backend knob.
 """
 
 from __future__ import annotations
@@ -158,6 +158,12 @@ class BranchSpace:
         return len(self.parallel_configs) == 1 and not (
             self.parallel_independent_choices or self.parallel_independent_log_ranges
         )
+
+
+def _integer_load_bounds(bounds) -> tuple[int, int]:
+    """Integer range of a load that the Sweeper rounds to at least 1."""
+    low, high = (max(1, round(float(bound))) for bound in bounds)
+    return low, high
 
 
 def _parallel_leaf_values(config: _ParallelConfig) -> dict[str, int]:
@@ -1276,8 +1282,15 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
     integers = {k: tuple(v) for k, v in ss.engine_integer_log_ranges.items() if k in knobs} | afd_integer_ranges
     for name in integers:
         knobs.pop(name, None)
+    log_integers = set(integers)
     if config.workload.load_range is not None:
-        floats["traffic_load"] = tuple(config.workload.load_range)
+        # An integer load is searched as integers, so that no two choices round to the same candidate.
+        if config.workload.load_integer:
+            integers["traffic_load"] = _integer_load_bounds(config.workload.load_range)
+            if config.workload.load_log_scale:
+                log_integers.add("traffic_load")
+        else:
+            floats["traffic_load"] = tuple(config.workload.load_range)
     return BranchSpace(
         deployment_mode=mode,
         parallel_configs=tuple(support),
@@ -1289,7 +1302,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
         integer_ranges=integers,
         log_float_ranges=frozenset(k for k in ss.engine_log_ranges if k in floats)
         | (frozenset({"traffic_load"}) if config.workload.load_log_scale and "traffic_load" in floats else frozenset()),
-        log_integer_ranges=frozenset(integers),
+        log_integer_ranges=frozenset(log_integers),
         log_discrete_choices=frozenset(k for k in ss.engine_log_discrete if k in knobs),
         domain_provenance={"roles": provenance, "candidate_count": len(support), "complete": True},
     )
@@ -1627,6 +1640,10 @@ def enumerate_branches(
             knob_choices["aic_nextn"] = list(ss.aic_nextn_choices)
         if config.workload.load_choices is not None:
             knob_choices["traffic_load"] = list(config.workload.load_choices)
+        elif config.workload.load_range is not None and config.workload.load_integer:
+            integer_ranges["traffic_load"] = _integer_load_bounds(config.workload.load_range)
+            if config.workload.load_log_scale:
+                log_integer_ranges.add("traffic_load")
         elif config.workload.load_range is not None:
             float_ranges["traffic_load"] = (
                 float(config.workload.load_range[0]),

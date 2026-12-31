@@ -72,8 +72,8 @@ python3 -m pip install aisim
 aisim --help
 ```
 
-The base install supports prediction and random search. For the default
-Bayesian optimizer in `aisim recommend`, run `python3 -m pip install 'aisim[search]'`.
+The base install supports prediction and `aisim recommend`. The optional Optuna and
+Vizier optimizers need `python3 -m pip install 'aisim[search]'`.
 
 ### Default operation data
 
@@ -177,7 +177,7 @@ Use `aisim` and `aisim_core` for new Python imports; `aisimulate` and `aisimulat
 In a fresh Linux environment with Python 3.12, install the published AISim
 and Dynamo wheels together so pip can select compatible releases. Dynamo 1.7.1
 is the first release that provides the integration for stable AISim wheels. This example
-includes Bayesian search. For prediction alone, replace `'aisim[search]'` with `aisim`.
+includes the optional search optimizers. If you do not need them, replace `'aisim[search]'` with `aisim`.
 
 <!-- readme-check: dynamo-install -->
 ```bash

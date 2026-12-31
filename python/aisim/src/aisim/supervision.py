@@ -530,6 +530,7 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
     from .cli_args import _apply_overrides, _extract_output_configs, _load_mapping, build_parser
     from .config.ais_perf_model import anchor_paths, warn_old_keys
     from .config.cli import config_folder
+    from .config.common import warn_old_search_algorithm
     from .output import OutputDirectoryOwnership, prepare_output_directory
 
     arguments = list(sys.argv[1:] if argv is None else argv)
@@ -622,6 +623,7 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
         # user started. The call stays outside every try: when warnings are turned
         # into errors, the warning must not be reported as a configuration error.
         warn_old_keys(raw, args.command, source=args.config, file_raw=file_raw, stacklevel=3)
+        warn_old_search_algorithm(raw, "optimizer", source=args.config, stacklevel=3)
     # The output directory stays locked until the last report below is written.
     with OutputDirectoryOwnership() as ownership:
         event_output = None

@@ -3,18 +3,18 @@
 
 """The smart sweep: SearchSpace -> ranked candidates (best-first).
 
-One Vizier study per ``deployment_mode`` branch searches the parallel-config + knob
+One optimizer per ``deployment_mode`` branch searches the parallel-config + knob
 space (backend is one of the knobs); each suggestion is unrolled, translated to a
 deployment, evaluated by replay, scored, and fed back to the optimizer; feasible
 candidates are ranked across branches.
 
-Each round is a **barrier**: the study suggests trials until ``per_round`` unique full
+Each round is a **barrier**: the optimizer suggests trials until ``per_round`` unique full
 samples complete successfully (ask), they are evaluated **in parallel across worker
 processes** (``SweepConfig.parallel_evals``; ``<= 1`` runs sequentially), then their
 scores are fed back (tell). Exact duplicates use a run-local result cache and trigger
-replacement asks. Vizier ask/tell stay on the main process — workers run only the pure
-unroll->materialize ReplaySpec->runner->score path and never touch the study (the
-Vizier trial handle never crosses the process boundary).
+replacement asks. Ask/tell stay on the main process — workers run only the pure
+unroll->materialize ReplaySpec->runner->score path and never touch the optimizer (its
+trial handle never crosses the process boundary).
 
 The replay implementation is always injected as a :class:`RunnerFactory`. Optional
 feature adapters are resolved explicitly or through the ``aisim.sweep_config_providers``
@@ -42,6 +42,7 @@ from typing import Any
 from tqdm import tqdm
 
 from ..aiperf_metrics import AIPerfMetric, NoSamplesError, metric_value
+from ..config.common import DEFAULT_SEARCH_ALGORITHM
 from ..power import POWER_FIELDS, normalize_power_summary
 from ..resources import ResourceLimitError
 from .afd_parallel import AFDTopology
@@ -100,7 +101,14 @@ from .result import (
 )
 from .sample import unroll_sample
 from .sampler import BranchSampler, InvalidSuggestionError, Suggestion, make_branch_sampler
-from .score import aggregate_sla_violations, analyze_candidates, is_feasible, make_candidate, minimum_goodput_violations
+from .score import (
+    aggregate_sla_violations,
+    analyze_candidates,
+    is_feasible,
+    make_candidate,
+    minimum_goodput_violations,
+    sla_excess,
+)
 from .search_space import BranchSpace, ConditionalDimensionSpace, enumerate_branches
 
 logger = logging.getLogger(__name__)
@@ -117,7 +125,7 @@ _CACHEABLE_FAILURES = frozenset(
 )
 
 
-# Result of evaluating one suggestion (no Vizier here). ``observe_metrics`` is
+# Result of evaluating one suggestion (no optimizer here). ``observe_metrics`` is
 # fed to sampler.observe. Both failed and infeasible results are reported with
 # observe_infeasible so invalid trials never steer the sampler as high scores.
 @dataclass(frozen=True)
@@ -130,6 +138,8 @@ class _EvalResult:
     runner_metadata: dict[str, Any]
     report_metrics: dict[str, float | None] | None = None
     config_snapshot: dict[str, Any] | None = None
+    # Under a strict SLA, the distance to its limits (see score.sla_excess).
+    sla_excess: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1163,7 +1173,9 @@ def _score_prepared(
             runner_metadata=replay_result.metadata,
             report_metrics=report,
         )
+    excess = None
     if goal.requires_aggregate_sla:
+        excess = sla_excess(report, goal.sla, goal.enforced_metric_constraints)
         violations = aggregate_sla_violations(report, goal.sla, goal.enforced_metric_constraints)
         if violations:
             return _EvalResult(
@@ -1174,6 +1186,8 @@ def _score_prepared(
                 reason_category=ReasonCategory.SLA_CONSTRAINT,
                 runner_metadata=replay_result.metadata,
                 report_metrics=report,
+                # A violation without a latency miss, such as no completed request, has no distance.
+                sla_excess=excess if excess is not None and excess > 0 else None,
             )
     # After the strict gate, so a constraint failure keeps its cacheable category.
     for target in effective_targets:
@@ -1290,6 +1304,7 @@ def _score_prepared(
         reason_category=None,
         runner_metadata=replay_result.metadata,
         report_metrics=report,
+        sla_excess=excess,
     )
 
 
@@ -1315,6 +1330,23 @@ def _init_worker(
 
 def _worker_eval(spec: ReplaySpec) -> _ReplayEvaluation:
     return _run_replay_detailed(spec, _WORKER_CTX["runner"], _WORKER_CTX.get("output_requirements"))
+
+
+def _tell(
+    sampler: BranchSampler,
+    suggestion: Suggestion,
+    metrics: dict[str, float | None] | None,
+    reason: str,
+    excess: float | None,
+) -> None:
+    """Report one result; without metrics the candidate is infeasible."""
+    observe_excess = getattr(sampler, "observe_sla_excess", None)
+    if excess is not None and observe_excess is not None:
+        observe_excess(suggestion, excess)
+    if metrics is None:
+        sampler.observe_infeasible(suggestion, reason)
+    else:
+        sampler.observe(suggestion, metrics)
 
 
 def _in_suggestion_order(
@@ -1497,7 +1529,7 @@ class Sweeper:
         # make a later run inherit a stale study (and its old param space) -> decode crash.
         run_id = uuid.uuid4().hex
         run_nonce = run_id[:8]
-        # Multi-objective (pareto) -> one Vizier metric per objective (each with its own
+        # Multi-objective (pareto) -> one metric per objective (each with its own
         # direction); single-objective -> the sampler's default single maximized "objective".
         sampler_objectives = (
             [(t.value, t.maximize) for t in goal.resolved_pareto_objectives] if goal.is_pareto else None
@@ -1511,7 +1543,7 @@ class Sweeper:
                 "provider_plans": provider_plans,
             }
         )
-        replay_cache: dict[Any, tuple[dict[str, float | None] | None, str]] = {}
+        replay_cache: dict[Any, tuple[dict[str, float | None] | None, str, float | None]] = {}
         suggest_seconds = 0.0
 
         def _best() -> float | None:
@@ -1834,7 +1866,7 @@ class Sweeper:
                 branch_budget = branch_budgets[branch_index]
                 if branch_budget is not None:
                     sampler_kwargs.update(
-                        algorithm=sweep.algorithm,
+                        algorithm=sweep.algorithm or DEFAULT_SEARCH_ALGORITHM,
                         seed=_branch_sampler_seed(sweep.seed, branch.deployment_mode),
                     )
                     if sampler_factory is make_branch_sampler:
@@ -1947,11 +1979,7 @@ class Sweeper:
                         )
                         cached = replay_cache.get(key)
                         if cached is not None:
-                            cached_metrics, cached_reason = cached
-                            if cached_metrics is None:
-                                sampler.observe_infeasible(suggestion, cached_reason)
-                            else:
-                                sampler.observe(suggestion, cached_metrics)
+                            _tell(sampler, suggestion, *cached)
                             _cache_hits(1)
                             continue
                         if key in primary_by_key:
@@ -1987,7 +2015,7 @@ class Sweeper:
                             if outcome == "failed":
                                 failure_reasons[reason] = failure_reasons.get(reason, 0) + 1
                             if build_result.reason_category in _CACHEABLE_FAILURES:
-                                replay_cache[key] = (None, reason)
+                                replay_cache[key] = (None, reason, None)
                             _record(
                                 outcome,
                                 None,
@@ -2008,6 +2036,7 @@ class Sweeper:
                         observe_metrics = evaluation.observe_metrics
                         outcome = evaluation.outcome
                         reason = evaluation.reason
+                        excess = evaluation.sla_excess
                         key = _suggestion_cache_key(
                             suggestion, cache_context, load_integer=config.workload.load_integer
                         )
@@ -2028,18 +2057,17 @@ class Sweeper:
                             )
                             if preserve_ranked_observation:
                                 sampler.observe(suggestion, observe_metrics)
-                                replay_cache[key] = (dict(observe_metrics), "")
+                                replay_cache[key] = (dict(observe_metrics), "", None)
                                 for duplicate in duplicates:
                                     sampler.observe(duplicate, observe_metrics)
                                 # A no-sample result still completed one unique
                                 # replay, matching the previous round semantics.
                                 unique_this_round += 1
                             else:
-                                sampler.observe_infeasible(suggestion, reason)
                                 if evaluation.reason_category in _CACHEABLE_FAILURES:
-                                    replay_cache[key] = (None, reason)
-                                for duplicate in duplicates:
-                                    sampler.observe_infeasible(duplicate, reason)
+                                    replay_cache[key] = (None, reason, excess)
+                                for told in (suggestion, *duplicates):
+                                    _tell(sampler, told, None, reason, excess)
                             if outcome == "failed":
                                 failure_reasons[reason] = failure_reasons.get(reason, 0) + 1
                             prepared = prepared_by_key[key]
@@ -2062,11 +2090,10 @@ class Sweeper:
                                 "Sweeper runner contract violation: a feasible outcome "
                                 "must include both a candidate and observation metrics"
                             )
-                        sampler.observe(suggestion, observe_metrics)
-                        replay_cache[key] = (dict(observe_metrics), "")
-                        for duplicate in duplicates:
-                            sampler.observe(duplicate, observe_metrics)
-                            _cache_hits(1)
+                        replay_cache[key] = (dict(observe_metrics), "", excess)
+                        for told in (suggestion, *duplicates):
+                            _tell(sampler, told, observe_metrics, "", excess)
+                        _cache_hits(len(duplicates))
                         _record(
                             outcome,
                             candidate,

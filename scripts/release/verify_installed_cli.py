@@ -45,6 +45,8 @@ def verify(wheel: Path) -> dict:
         shutil.copytree(fixture / "fixtures/tiny-model", root / "model")
         config = yaml.safe_load((fixture / "recommend/engine/03-preset-off-ttft.yaml").read_text())
         config["engine"]["model"] = str(root / "model")
+        # The base install must run the default optimizer.
+        del config["optimizer"]["algorithm"]
         config["optimizer"].update(max_trials=2, parallelism=1)
         config_path = root / "recommend.yaml"
         config_path.write_text(yaml.safe_dump(config))

@@ -32,7 +32,7 @@ def check_licenses(
         raise ValueError("inventory-only collection requires an output path")
     with (pyproject or PYPROJECT).open("rb") as manifest:
         project = tomllib.load(manifest)["project"]
-    # Keep auditing the Bayesian optimizer after it moves out of the base install.
+    # The search extra holds every optional optimizer.
     dependencies = [*project["dependencies"], *project.get("optional-dependencies", {}).get("search", [])]
     dependencies = [d for d in dependencies if not d.lower().startswith(("aisim-core", "aisimulate-core"))]
     with tempfile.TemporaryDirectory(prefix="aisim-licenses-") as temporary:

@@ -1085,10 +1085,10 @@ jobs:
         run: >-
           python -m pytest -q
           python/aisim/tests/cross_package
-      - name: Test the Vizier Bayesian sampler
+      - name: Test the search samplers
         run: >-
           python -m pytest -q
-          tests/sweeper/test_sampler.py tests/sweeper/test_quiet.py
+          tests/sweeper/test_sampler.py tests/sweeper/test_pool_samplers.py tests/sweeper/test_quiet.py
 
   engine-golden-regression:
     name: Engine Golden Regression

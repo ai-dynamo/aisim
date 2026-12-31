@@ -37,7 +37,9 @@ def configure_vizier_runtime() -> None:
     """
 
     if find_spec("jax") is None or find_spec("vizier") is None:
-        raise ImportError("Bayesian search requires the search extra. Run `python -m pip install 'aisim[search]'`.")
+        raise ImportError(
+            "The Vizier optimizer requires the search extra. Run `python -m pip install 'aisim[search]'`."
+        )
 
     # Must precede the first ``import jax`` (Vizier imports it lazily during a sweep).
     if "JAX_PLATFORMS" not in os.environ and find_spec("jax_cuda12_plugin") is None:

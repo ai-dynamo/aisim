@@ -448,7 +448,7 @@ before runtime dependencies execute; FPE and accuracy jobs download and verify
 the same bundle through the shared wheel-storage action.
 
 Python license evidence covers the installed audit environment, including
-the base and Bayesian search dependencies, their transitive dependencies and
+the base and optional search dependencies, their transitive dependencies and
 audit tools such as `pip` and `pip-licenses`.
 Package names are not exempted through a hard-coded ignore list. Detailed
 license failures remain suppressed in public job logs; reproduce with
