@@ -71,13 +71,10 @@ The check makes policy problems visible. Repository rules must separately
 require the `codeowners` status check and code-owner review for those results to
 be merge-blocking.
 
-## Migrated AIConfigurator Snapshot
+## Single Active Policy
 
-The full AIC source import preserves `python/aisim/.github/codeowners/` as
-inactive provenance, but its generated `CODEOWNERS` file is not retained.
 GitHub only discovers CODEOWNERS at the repository root, `.github/`, or `docs/`,
-so the generated root file is the only active repository policy. The root
-policy routes changes to the preserved ownership tooling to AISim Infra
-plus maintainers to keep the active and historical policies from being
-confused. The DevOps team is not listed in the active policy and is never a
-required code-owner approver.
+and `scripts/ci/check_codeowners.sh` rejects a file at either of the last two,
+so the generated root file is the only active repository policy. The DevOps
+team is not listed in the active policy and is never a required code-owner
+approver.
