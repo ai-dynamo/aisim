@@ -265,6 +265,8 @@ struct Entry {
     lru_slot: Option<NonZeroU32>,
     /// Filled by KVCR rather than a local store; cleared at the first load.
     kvcr_origin: Option<KvcrOrigin>,
+    /// Staged from G3 rather than stored locally; cleared at the first load.
+    g3_origin: bool,
     /// Pool blocks the entry occupies: one, or a state checkpoint's rows.
     /// External reservations and [`HostTier::free_blocks`] count entries;
     /// they never share a pool with a weighted entry.
@@ -434,6 +436,8 @@ pub(crate) struct HostTier {
     next_transfer_id: u64,
     current_time_ms: f64,
     warned_structurally_unfittable: bool,
+    read_bytes_total: u64,
+    write_bytes_total: u64,
     /// Installed only by detailed replay artifacts; ordinary runs retain no
     /// host-event buffer and allocate no observation payloads.
     observer: Option<Arc<dyn HostOffloadObserver>>,
@@ -486,6 +490,8 @@ impl HostTier {
             next_transfer_id: 0,
             current_time_ms: 0.0,
             warned_structurally_unfittable: false,
+            read_bytes_total: 0,
+            write_bytes_total: 0,
             observer: None,
         })
     }
@@ -842,6 +848,7 @@ impl HostTier {
                 load_pins: 0,
                 lru_slot: None,
                 kvcr_origin: None,
+                g3_origin: false,
                 weight: if index < units { 1 } else { weight },
             };
             if self.config.policy == HostPolicy::Ranked {
@@ -1206,15 +1213,25 @@ impl HostTier {
     }
 
     pub(crate) fn complete_external(&mut self, id: TransferId) {
-        self.complete_external_with(id, None);
+        self.complete_external_with(id, None, false);
+    }
+
+    /// Complete a reservation G3 staged, marking each block as G3-filled.
+    pub(crate) fn complete_external_from_g3(&mut self, id: TransferId) {
+        self.complete_external_with(id, None, true);
     }
 
     /// Complete a reservation KVCR filled, marking each block with its origin.
     pub(crate) fn complete_external_from_kvcr(&mut self, id: TransferId, origin: KvcrOrigin) {
-        self.complete_external_with(id, Some(origin));
+        self.complete_external_with(id, Some(origin), false);
     }
 
-    fn complete_external_with(&mut self, id: TransferId, kvcr_origin: Option<KvcrOrigin>) {
+    fn complete_external_with(
+        &mut self,
+        id: TransferId,
+        kvcr_origin: Option<KvcrOrigin>,
+        g3_origin: bool,
+    ) {
         let transfer = self
             .remove_transfer(id)
             .filter(|transfer| transfer.kind == Kind::External)
@@ -1225,6 +1242,7 @@ impl HostTier {
             assert_eq!(entry.state, EntryState::PendingStore { transfer_id: id });
             entry.state = EntryState::Resident;
             entry.kvcr_origin = kvcr_origin;
+            entry.g3_origin = g3_origin;
             if entry.load_pins == 0 {
                 self.lru.touch(&mut entry.lru_slot, *key);
             }
@@ -1246,6 +1264,20 @@ impl HostTier {
             }
         }
         counts
+    }
+
+    /// Positions within `keys` of the blocks G3 staged, clearing their marks
+    /// so each such block counts once, at its first load.
+    pub(crate) fn take_g3_origin(&mut self, keys: &[HostBlockKey]) -> Vec<usize> {
+        keys.iter()
+            .enumerate()
+            .filter(|(_, key)| {
+                self.entries
+                    .get_mut(key)
+                    .is_some_and(|entry| std::mem::take(&mut entry.g3_origin))
+            })
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// Roll back an unsubmitted reservation.
@@ -1348,6 +1380,7 @@ impl HostTier {
         }
         let blocks = prepared.iter().map(|id| self.transfers[id].weight).sum();
         let bytes = self.transfer_bytes(blocks);
+        self.write_bytes_total += bytes as u64;
         let ready = now_ms + self.clients[&client].link.latency_to_first_byte_ms;
         let Transport::Fifo { d2h, deadlines, .. } = &mut self.transport else {
             unreachable!("caller-managed pools are private")
@@ -1381,6 +1414,11 @@ impl HostTier {
         let transfer = &self.transfers[&id];
         let (kind, link) = (transfer.kind, self.clients[&transfer.client].link);
         let bytes = self.transfer_bytes(transfer.weight);
+        if kind == Kind::Load {
+            self.read_bytes_total += bytes as u64;
+        } else {
+            self.write_bytes_total += bytes as u64;
+        }
         let ready = not_before_ms + link.latency_to_first_byte_ms;
         match &mut self.transport {
             Transport::Fifo {
@@ -1997,6 +2035,8 @@ impl HostTier {
             capacity_bytes: self.capacity_blocks() as u64 * block_bytes,
             resident_bytes: resident as u64 * block_bytes,
             used_bytes: used as u64 * block_bytes,
+            read_bytes: self.read_bytes_total,
+            write_bytes: self.write_bytes_total,
         }
     }
 
@@ -2472,6 +2512,31 @@ pub(crate) mod tests {
         };
         tier.complete_external(transfer_id);
         assert_eq!(tier.take_kvcr_origin(&[c]), [0, 0]);
+    }
+
+    #[test]
+    fn g3_origin_counts_each_staged_block_once() {
+        let mut tier = per_rank(2, 0.0, 0.0);
+        let owner = Uuid::from_u128(1);
+        let (a, b, c) = (key(1), key(2), key(3));
+        let StoreOutcome::Prepared { transfer_id, .. } =
+            tier.reserve_external(0, owner, &[a, b], None, 0.0)
+        else {
+            panic!("reservation")
+        };
+        tier.complete_external_from_g3(transfer_id);
+        assert_eq!(tier.take_g3_origin(&[a]), [0]);
+        assert_eq!(tier.take_g3_origin(&[a, b, c]), [1]); // only `b` was left
+        assert!(tier.take_g3_origin(&[a, b, c]).is_empty());
+
+        // A completion that G3 did not stage never carries the mark.
+        let StoreOutcome::Prepared { transfer_id, .. } =
+            tier.reserve_external(0, owner, &[c], None, 0.0)
+        else {
+            panic!("reservation")
+        };
+        tier.complete_external(transfer_id);
+        assert!(tier.take_g3_origin(&[c]).is_empty());
     }
 
     #[test]
@@ -3766,6 +3831,60 @@ pub(crate) mod tests {
         assert!(tier.evict_resident(request_id(), key(3), now));
         assert_eq!(tier.oldest_evictable(passed, kept), Some(key(4)));
         assert_eq!(calls.get(), 4);
+    }
+
+    fn transfer_bytes_of(tier: &HostTier) -> (u64, u64) {
+        let metrics = tier.metrics(crate::engine::G2Scope::DpRankLocal);
+        (metrics.read_bytes, metrics.write_bytes)
+    }
+
+    #[test]
+    fn transfer_bytes_count_submitted_loads_and_stores() {
+        let mut tier = tier(4);
+        let block = tier.block_bytes() as u64;
+        assert_eq!(transfer_bytes_of(&tier), (0, 0));
+
+        let now = make_resident(&mut tier, &[key(1), key(2)], 0.0);
+        assert_eq!(transfer_bytes_of(&tier), (0, 2 * block));
+        let now = load(&mut tier, &[key(1), key(2)], now);
+        assert_eq!(transfer_bytes_of(&tier), (2 * block, 2 * block));
+
+        // A miss queues nothing, and a prepared store moves no bytes until
+        // it is submitted.
+        assert!(matches!(
+            tier.schedule_load(C, request_id(), &[key(9)], now, now),
+            LoadOutcome::Miss
+        ));
+        let StoreOutcome::Prepared { .. } =
+            tier.prepare_store(C, request_id(), &[key(3)], None, now)
+        else {
+            panic!("store must fit")
+        };
+        assert_eq!(transfer_bytes_of(&tier), (2 * block, 2 * block));
+        assert_eq!(tier.submit_prepared_stores(C, now), 1);
+        assert_eq!(transfer_bytes_of(&tier), (2 * block, 3 * block));
+
+        // The counters are cumulative: loading resident blocks again adds.
+        load(&mut tier, &[key(1)], now);
+        assert_eq!(transfer_bytes_of(&tier), (3 * block, 3 * block));
+    }
+
+    #[test]
+    fn merged_store_counts_each_cohort_s_bytes_once() {
+        let mut tier = tier(3);
+        tier.config.eviction = HostEviction::Caller;
+        let block = tier.block_bytes() as u64;
+        for keys in [&[key(1)][..], &[key(2), key(3)][..]] {
+            let StoreOutcome::Prepared { .. } =
+                tier.prepare_store(C, request_id(), keys, None, 0.0)
+            else {
+                panic!("store must fit")
+            };
+        }
+        assert_eq!(tier.submit_prepared_stores_merged(C, 0.0), 2);
+        assert_eq!(transfer_bytes_of(&tier), (0, 3 * block));
+        assert_eq!(tier.submit_prepared_stores_merged(C, 0.0), 0);
+        assert_eq!(transfer_bytes_of(&tier), (0, 3 * block));
     }
 
     #[test]
