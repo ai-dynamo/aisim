@@ -255,18 +255,27 @@ loads, the run fails with a missing-data error that names this variable; it neve
 A source saved by `aisim init` is a default for runs that read operation tables and name no roots. A
 configuration with `estimation_mode` `fpm_interpolation`, `fpm_regression` or `fpm_learned`, or one that sets its
 own `systems_paths` in any mode (`auto` reads FPM tables from them as a fallback), keeps its data. Roots set with
-`set_systems_paths` or `AICONFIGURATOR_SYSTEMS_PATH` count as your own too; only the default root, which the
+`set_systems_paths` or `AISIM_SYSTEMS_PATH` count as your own too; only the default root, which the
 Sweeper fills in when you set none, does not. Name the source with
 `AISIM_DATASET` or a pin to apply it to the configurations that keep their data.
-`AICONFIGURATOR_SYSTEMS_PATH` also supplies the root when `systems_paths` is unset or holds only the expanded
+`AISIM_SYSTEMS_PATH` also supplies the root when `systems_paths` is unset or holds only the expanded
 default root. A literal `default` (the default operation data) and explicit custom `systems_paths` retain their
 precedence over the environment variable.
+
+`AISIM_SYSTEMS_PATH` replaces `AICONFIGURATOR_SYSTEMS_PATH`. AISim 0.16 is the last release that reads the old
+name. These compatibility rules apply only when a lookup uses the environment. If only the old name is set,
+AISim uses its root and warns once per process. The Python helper issues a `FutureWarning`. Native readers
+without access to that helper write the warning to stderr. Setting both names to the same value produces no
+warning. If the values differ, the lookup fails with an error naming both variables. Unset the old one to resolve it.
+
+If any process in your workflow uses AISim 0.15.0, set both names to the same directory when
+overriding the systems root. AISim 0.15.0 reads only `AICONFIGURATOR_SYSTEMS_PATH`.
 
 When a source is pinned through `AISIM_DATASET`, `AISIM_DATA_LOCAL` or `aisim init`, compiling a prediction
 selects the pinned data with the rules above, and the compiled timing model (`timing_model.config.systems_paths`
 in the replay specification) names the selected roots. When a source saved by `aisim init` yields to roots the
 configuration names, those roots are kept as requested: the roots set with `set_systems_paths` or
-`AICONFIGURATOR_SYSTEMS_PATH` are written out, a literal `default` stays `default` and still selects the default
+`AISIM_SYSTEMS_PATH` are written out, a literal `default` stays `default` and still selects the default
 operation data, and a relative root such as `./systems` is written as an absolute path, so a moved specification
 still names the original directory. An FPM estimation mode with no roots keeps `[]`, which selects the default
 data. Without a pin, every root is expanded to a directory when the prediction is compiled, as before.
@@ -305,7 +314,7 @@ subject to the 256 MiB automatic download limit. Missing, corrupt or offline-unc
 
 | Setting | Effect |
 |---|---|
-| `systems_paths`, `AICONFIGURATOR_SYSTEMS_PATH` | Use that root directly; nothing is downloaded. |
+| `systems_paths`, `AISIM_SYSTEMS_PATH` | Use that root directly; nothing is downloaded. The operation-data tools reject an empty environment value; unset it to use the default. |
 | `AISIM_DATASET=<owner>/<name>@<revision>` | Select the dataset revision. A full commit SHA can be used offline when the selected data is cached. |
 | `AISIM_OP_LATENCY_DATASET` | Legacy operation-only pin. Use `AISIM_DATASET` to pin multiple categories together. If both select operation data they must agree. When `AISIM_DATA_CATEGORIES` excludes `op-latency`, the shared pin applies only to the selected categories and the legacy pin still selects operation data for the default systems root. |
 | `AISIM_OP_LATENCY_LOCAL=<dir>` | Compose the root from a local dataset-layout directory (no network). This takes precedence over the legacy operation pin. Use `AISIM_DATA_LOCAL` for a shared local dataset covering multiple categories. |
@@ -316,19 +325,22 @@ To replay offline, copy the cache if needed and set `AISIM_DATA_OFFLINE=1` with
 `plan.revision` or in the composed root's `.aisim-default-systems.json`.
 
 Rust `perf_database` users, sweeper and planner embeddings and Rust tests read a `systems/` directory
-(`systems_paths`, `AICONFIGURATOR_SYSTEMS_PATH`) and never run the data library. Compose a root in Python once and
+(`systems_paths`, `AISIM_SYSTEMS_PATH`) and never run the data library. Compose a root in Python once and
 point them at it:
 
 ```python
 from aisim_core.data.default_systems import default_systems_path
 
-root = default_systems_path()  # then: export AICONFIGURATOR_SYSTEMS_PATH=$root
+root = default_systems_path()  # then: unset AICONFIGURATOR_SYSTEMS_PATH; export AISIM_SYSTEMS_PATH="$root"
 ```
 
 The root holds the packaged specs and support files plus copies of the verified
 `data/` tables. The loader reuses the root on later calls. It keeps isolated
 profiles under `op-profiles/` and records their paths and SHA-256 digests in
 the cache marker for verification on reuse.
+
+`materialize_systems_root(...).env` returns an overlay for a child process's environment. During the compatibility
+window it sets both systems-path names to the composed root, replacing any inherited deprecated root.
 
 For a DeepSeek V4.1 SILICON prediction, unset `AISIM_DATASET` and
 `AISIM_DATA_LOCAL` before selecting an explicit profile. An operation data pin
@@ -348,13 +360,14 @@ Changing `decoder_replay` alone does not select the corresponding database.
 | Consumer | Preparation |
 |---|---|
 | Python predict/recommend/replay | Automatic on first use (above). |
-| Sweeper, planner, Python embedding of the Rust engine | Automatic through `get_systems_paths()`, or pass `systems_paths` / `AICONFIGURATOR_SYSTEMS_PATH`. |
+| Sweeper, planner, Python embedding of the Rust engine | Automatic through `get_systems_paths()`, or pass `systems_paths` / `AISIM_SYSTEMS_PATH`. |
 | Rust callers | Prepare the root in advance and pass it explicitly. The Python selector chooses the profile. Rust callers must supply the matching path themselves. |
-| Rust tests | `export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"` before `cargo test`; tests locate data through `crate::test_systems::path`. |
+| Rust tests | `unset AICONFIGURATOR_SYSTEMS_PATH; export AISIM_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"` before `cargo test`; tests locate data through `crate::test_systems::path`. |
 | Air-gapped hosts | Prefetch once, copy the cache, run with `AISIM_DATA_OFFLINE=1`. |
 
 Hardware-only lookup for the naive generator and profile-based collection admission uses SDK overrides from
-`set_systems_paths()`, otherwise `AICONFIGURATOR_SYSTEMS_PATH`, followed by the packaged hardware definitions.
+`set_systems_paths()`, otherwise `AISIM_SYSTEMS_PATH` (see the compatibility rules above), followed by the
+packaged hardware definitions.
 Missing YAML files fall through to the packaged definition; malformed selected YAML or a missing/invalid
 `gpu.mem_capacity` fails rather than using generic GPU memory defaults. This lookup never composes the operation
 dataset, even after an earlier `get_systems_paths()` call. Profile-based collection freezes its selected hardware in

@@ -189,10 +189,11 @@ def test_compiled_timing_carries_the_pinned_dataset_roots(monkeypatch, tmp_path,
     monkeypatch.setattr(ensure, "pin_from_environment", lambda: pin if pinned else None)
     monkeypatch.setattr(ensure, "ensure_data", ensure_data)
     monkeypatch.setattr(perf_database, "explicit_systems_paths", lambda: None)  # no set_systems_paths override
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     if environment_root:
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path))
     else:
-        monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+        monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     engine = EnginePredictionConfig(
         model="Qwen/Qwen3-32B",
         hardware="h200_sxm",
@@ -208,12 +209,13 @@ def test_compiled_timing_carries_the_pinned_dataset_roots(monkeypatch, tmp_path,
         # Selection runs on the unexpanded request roots; native replay then reads the pinned roots it compiled.
         assert selected == [[]]
         assert compiled == [str(pinned_root)]
-    elif pinned:
-        # The saved source yields to named roots, which stay as requested so a literal `default` stays visible.
+    elif roots or environment_root:
+        # A literal `default` must survive until replay, even without a pin or with an environment override.
         assert selected == []
         assert compiled == (["default"] if roots else [str(tmp_path)])
     else:
-        # Without a pin the roots are expanded to directories as before; consumers such as Dynamo replay read them.
+        # Only implicit defaults expand to directories during compilation.
+        assert selected == []
         assert compiled and all(os.path.isabs(path) and os.path.isdir(path) for path in compiled)
 
 

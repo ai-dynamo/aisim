@@ -32,7 +32,7 @@ def isolated_dataset_environment(monkeypatch, tmp_path):
         if name.startswith("AISIM_DATA"):
             monkeypatch.delenv(name)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)  # no override held; restored afterwards
 
 
@@ -386,7 +386,7 @@ def test_an_explicit_default_root_survives_native_serialization_with_an_environm
 ):
     environment = tmp_path / "environment"
     environment.mkdir()
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(environment))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(environment))
 
     def serialized(**roots):
         config = res.ForwardPassPerfModelConfig(
@@ -408,7 +408,7 @@ def test_request_roots_keep_the_configured_order_when_an_environment_root_is_set
     custom, environment = tmp_path / "custom", tmp_path / "environment"
     custom.mkdir()
     environment.mkdir()
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(environment))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(environment))
     configured = [default_root, "default", str(custom)]
     # The environment root replaces only an unset list; explicit entries stay in order, the token stays a token.
     assert request_systems_paths(configured) == (default_root, "default", str(custom))
@@ -424,7 +424,7 @@ def test_configured_roots_outrank_the_saved_source_whether_or_not_the_request_na
     how,
     mode,
 ):
-    """``AICONFIGURATOR_SYSTEMS_PATH`` and ``set_systems_paths`` are choices; the Sweeper's default expansion is not."""
+    """``AISIM_SYSTEMS_PATH`` and ``set_systems_paths`` are choices; the Sweeper's default expansion is not."""
     published, systems, config = native_dataset
     transport = FakeTransport(_tree(published))
     monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
@@ -432,7 +432,7 @@ def test_configured_roots_outrank_the_saved_source_whether_or_not_the_request_na
     own = tmp_path / "configured-roots"
     own.mkdir()
     if how == "environment":
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(own))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(own))
     else:
         perf_database.set_systems_paths([str(own)])
 
@@ -445,7 +445,7 @@ def test_configured_roots_outrank_the_saved_source_whether_or_not_the_request_na
     assert res._ensure_dataset(unnamed, None) is None
 
     # Nothing configured: the default root is a default, and the saved source applies again.
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     perf_database.set_systems_paths(None)
     _, request = _sweeper_request(config.model, mode=mode)
     assert res._ensure_dataset(request, None) is not None
@@ -467,7 +467,7 @@ def test_environment_root_reaches_prediction_for_packaged_only_paths(
     assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
     perf_database.set_systems_paths(None)
     entries = {"expanded": tuple(perf_database.get_systems_paths()), "unset": ()}[roots]
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(systems))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(systems))
     config = replace(config, estimation_mode=mode, systems_paths=entries)
     request = asdict(config) if as_mapping else config
 
@@ -484,7 +484,7 @@ def test_a_literal_default_stays_the_default_data_when_the_environment_names_a_r
 ):
     perf_database.set_systems_paths(None)
     assert perf_database.get_systems_paths() == [default_root]
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path))
     assert res._resolve_forward_pass_systems_paths(("default",)) == [default_root]  # an explicit request for it
     assert res._resolve_forward_pass_systems_paths((default_root,)) == [str(tmp_path)]  # the expansion of unset roots
     assert res._resolve_forward_pass_systems_paths(()) == [str(tmp_path)]
@@ -503,7 +503,7 @@ def test_an_environment_choice_of_packaged_roots_outranks_the_saved_source(
     perf_database.set_systems_paths(None)
     if configure_defaults:
         res._configure_default_data_roots()
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", perf_database.get_systems_paths()[0])
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", perf_database.get_systems_paths()[0])
     assert res._ensure_dataset(replace(config, systems_paths=("default",)), None) is None
     assert not transport.opened
 

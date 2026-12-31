@@ -2065,6 +2065,25 @@ def _materialize_engine_role(
 
     timing = rank.get("timing_model", {})
     timing_config = timing.get("config", {}) if isinstance(timing, dict) and timing.get("provider") == "aic" else {}
+    if "default" in (timing_config.get("systems_paths") or []):
+        from aisim.sweeper.state_snapshot import packed_systems_root
+        from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _resolve_forward_pass_systems_paths
+
+        # A packed snapshot replaces these roots with its own tables during restoration.
+        # Expanding default here composes the unrelated release dataset first, so a cold
+        # offline cache raises MissingDataError before that replacement can run. An unpacked
+        # snapshot still reads the external roots, so it keeps the expansion below.
+        if packed_systems_root(timing_config.get("estimator_config")) is None:
+            # Capacity normally resolves request roots. Nested ranks and explicit state pools skip it, so resolve a
+            # retained default token here, at the final boundary before Rust reads the concrete directories.
+            timing_config = {
+                **timing_config,
+                "systems_paths": _resolve_forward_pass_systems_paths(
+                    tuple(timing_config["systems_paths"]),
+                    require_directories=not _carries_state_snapshot(timing_config.get("estimator_config")),
+                ),
+            }
+            rank["timing_model"] = {**timing, "config": timing_config}
     if timing_config.get("cp_size") is not None:
         prefill_context_parallel_size = timing_config["cp_size"]
     prefill_context_parallel_size = _positive_int(

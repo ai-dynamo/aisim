@@ -69,6 +69,19 @@ def _no_vllm_batch_invariant(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _deprecated_systems_path_name_renamed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the shell's current root, or promote a legacy-only export.
+
+    Tests that exercise deprecated or conflicting names set them explicitly.
+    """
+    deprecated = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
+    if deprecated is not None:
+        if "AISIM_SYSTEMS_PATH" not in os.environ:
+            monkeypatch.setenv("AISIM_SYSTEMS_PATH", deprecated)
+        monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_hf_model_cache(request, monkeypatch):
     """Keep unit tests off the user's Hugging Face model-metadata cache.
 

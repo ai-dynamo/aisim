@@ -57,7 +57,7 @@ pytestmark = pytest.mark.unit
 def _keep_default_data_roots_from_leaking():
     """The estimator's default setup writes these variables once per process, from the first systems root it
     sees. A sweep against a temporary root would leave that root set for every later test in the worker."""
-    names = ("AICONFIGURATOR_SYSTEMS_PATH", "AICONFIGURATOR_MODEL_CONFIGS_PATH")
+    names = ("AISIM_SYSTEMS_PATH", "AICONFIGURATOR_MODEL_CONFIGS_PATH")
     saved = {name: os.environ.get(name) for name in names}
     yield
     for name, value in saved.items():
@@ -428,7 +428,7 @@ def powered_engine_config(fpm_power_root, monkeypatch):
         model = _qwen_fpm()
         database = fpm_power_root(model, lambda row: 450.0, rows=rows)
         root = Path(database.systems_root)
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(root))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(root))
         monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
         parquet = root / "data" / SYSTEM / BACKEND / _POWER_VERSION / "fpm_forward_perf.parquet"
         table = pq.read_table(parquet)

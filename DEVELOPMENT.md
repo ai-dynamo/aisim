@@ -73,7 +73,8 @@ The CI comparisons stage one shared snapshot of the current Hugging Face dataset
 To use the same snapshot across local Python and Rust tests, compose it once and export its systems directory:
 
 ```bash
-export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"
+unset AICONFIGURATOR_SYSTEMS_PATH
+export AISIM_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"
 cargo test --workspace
 ```
 

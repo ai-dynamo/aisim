@@ -79,7 +79,7 @@ Bayesian optimizer in `aisim recommend`, run `python3 -m pip install 'aisim[sear
 
 Without a configured source, AISim resolves [`ai-dynamo/aisim-data@main`](https://huggingface.co/datasets/ai-dynamo/aisim-data) to one commit per online process. It verifies file hashes and caches the results by commit. Offline runs without a configured source use the release's shipped revision from the cache. A source saved by `aisim init` takes precedence over these defaults.
 
-If your code read `aisim_core/systems/data` inside the installed package, use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a composed root instead.
+If your code read `aisim_core/systems/data` inside the installed package, use `--systems-paths`, `AISIM_SYSTEMS_PATH` or a composed root instead.
 
 The first prediction downloads about 241 MiB of operation data and needs network
 access. Later runs reuse the cache if the revision is unchanged. Use a [Hugging Face token](#hugging-face-token) to avoid rate
@@ -191,6 +191,10 @@ aisim predict --help
 same Dynamo revision as the wheels before using a top-level `planner` section.
 See the [Planner installation example](examples/cli/dynamo-planner/README.md).
 The root README examples use the replay adapter without Planner.
+
+If you override the systems root and any process may use AISim 0.15.0,
+set `AISIM_SYSTEMS_PATH` and `AICONFIGURATOR_SYSTEMS_PATH` to the same
+directory. AISim 0.15.0 reads only the older name.
 
 ### Upgrade from standalone AIConfigurator
 

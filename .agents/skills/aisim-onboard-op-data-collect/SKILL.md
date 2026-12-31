@@ -384,7 +384,7 @@ result. Always verify by content:
 Compose a local systems root with the new tables: `python scripts/ci/compose_systems_root.py`
 prints the path of the default root; copy it, put the staged tables under
 `data/<system>/<family>/<backend>/<version>/` (with any declared-reuse `reuse.yaml`), and point
-`AICONFIGURATOR_SYSTEMS_PATH` at the copy
+`AISIM_SYSTEMS_PATH` at the copy after running `unset AICONFIGURATOR_SYSTEMS_PATH`
 ([default operation data](../../../docs/reference/cli.md#default-operation-data)). A complete
 local dataset-layout tree can instead be read through `AISIM_OP_LATENCY_LOCAL`. A staged table
 replaces the published table of the same name. Never stage a table that holds only the new rows

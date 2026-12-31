@@ -514,6 +514,22 @@ def test_diagnostic_run_receipt_reconstructs_staged_and_unstaged_sources(tmp_pat
     shutil.copyfile(EVIDENCE.parents[2] / "python/aisim/src/aisim/__init__.py", package / "__init__.py")
     native = Path(runtime.__file__)
     shutil.copyfile(native, package / native.name)
+    # Observe the effective environment at the native call, not just the settings saved in the receipt.
+    with (package / "__init__.py").open("a") as init:
+        init.write("""
+import json
+import os
+from . import _runtime
+
+_replay = _runtime.run_replay_json
+
+def record_roots(payload):
+    roots = [os.environ.get(key) for key in ("AISIM_SYSTEMS_PATH", "AICONFIGURATOR_SYSTEMS_PATH")]
+    print("replay-roots:", json.dumps(roots), flush=True)
+    return _replay(payload)
+
+_runtime.run_replay_json = record_roots
+""")
     monkeypatch.setenv("PYTHONPATH", str(package.parent))
     payload = package / "diagnostic.bin"
     payload.write_bytes(b"\x00original\r\n")
@@ -522,6 +538,7 @@ def test_diagnostic_run_receipt_reconstructs_staged_and_unstaged_sources(tmp_pat
         return subprocess.run(["git", "-C", checkout, *args], check=True, capture_output=True, **kwargs)
 
     git("init", "-q")
+    git("config", "core.autocrlf", "false")  # The receipt must round-trip the fixture's CRLF bytes.
     (checkout / ".gitignore").write_text("__pycache__/\n")
     git("add", ".gitignore", "python/aisim/src/aisim")
     git(
@@ -539,7 +556,7 @@ def test_diagnostic_run_receipt_reconstructs_staged_and_unstaged_sources(tmp_pat
 
     def run(label):
         out = tmp_path / label
-        subprocess.run(
+        result = subprocess.run(
             [
                 sys.executable,
                 EVIDENCE / "replay.py",
@@ -556,11 +573,18 @@ def test_diagnostic_run_receipt_reconstructs_staged_and_unstaged_sources(tmp_pat
             check=True,
             capture_output=True,
         )
+        expected = [str(package.parent / "aisim_core/systems")] * 2
+        records = [line for line in result.stdout.splitlines() if line.startswith(b"replay-roots:")]
+        assert records == [b"replay-roots: " + json.dumps(expected).encode()]
         return json.loads((out / "receipt.json").read_bytes())
 
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "unrelated-systems"))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path / "unrelated-systems"))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "unrelated-deprecated"))
     clean = run("clean")
-    assert clean["replay_environment"]["AICONFIGURATOR_SYSTEMS_PATH"] == str(package.parent / "aisim_core/systems")
+    # The replay names its root under both names: an archived checkout reads only the old one, and a current
+    # one refuses two names that disagree.
+    for variable in ("AISIM_SYSTEMS_PATH", "AICONFIGURATOR_SYSTEMS_PATH"):
+        assert clean["replay_environment"][variable] == str(package.parent / "aisim_core/systems")
     assert clean["source_changes"] == "" and clean["untracked_sha256"] == {}
     untracked = package / "plugin.py"
     untracked.write_bytes(b"setting = 3\n")

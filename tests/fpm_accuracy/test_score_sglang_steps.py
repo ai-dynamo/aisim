@@ -1514,7 +1514,7 @@ def test_the_system_spec_digest_is_named_only_when_every_root_agrees(tmp_path, m
     assert spec(first, second) is None and spec(second, first) is None  # the native constructor may skip a root
     assert spec(tmp_path / "none", first) == digest and spec(tmp_path / "none") is None
     # roots the SDK resolves itself (omitted, the ``default`` token, an environment override) are not visible: None
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(second))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(second))
     assert scorer.system_spec_sha256({"system": "h200_sxm"}) is None
     assert scorer.system_spec_sha256({"system": "h200_sxm", "systems_paths": []}) is None
     assert scorer.system_spec_sha256({"system": "h200_sxm", "systems_paths": ["default", str(first)]}) is None

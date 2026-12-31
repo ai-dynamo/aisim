@@ -270,7 +270,7 @@ def system_spec_sha256(timing_config, resolved=None):
     With explicit ``systems_paths`` the spec is ``<root>/<system>.yaml`` (roots expanded like the SDK does), named only
     when every root that holds one holds the same file, because the root that built the estimator is not reported.
     Omitted roots, or the ``default`` token, are resolved by the SDK from its environment
-    (``AICONFIGURATOR_SYSTEMS_PATH``), its configured roots or the default dataset, which is not visible here; roots
+    (``AISIM_SYSTEMS_PATH``), its configured roots or the default dataset, which is not visible here; roots
     that a data pin supplies replace the requested ones (``score`` records None when the estimator reports a pin). All
     of those give None.
     """

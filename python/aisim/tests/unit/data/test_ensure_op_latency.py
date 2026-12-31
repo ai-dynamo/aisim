@@ -134,7 +134,13 @@ def native_dataset(tmp_path, monkeypatch):
 
 def test_local_operation_tables_override_legacy_remote_pin_offline(native_dataset, tmp_path, monkeypatch):
     published, systems, config = native_dataset
-    for name in ("AISIM_DATASET", "AISIM_DATA_LOCAL", "AISIM_DATA_CATEGORIES", "AICONFIGURATOR_SYSTEMS_PATH"):
+    for name in (
+        "AISIM_DATASET",
+        "AISIM_DATA_LOCAL",
+        "AISIM_DATA_CATEGORIES",
+        "AISIM_SYSTEMS_PATH",
+        "AICONFIGURATOR_SYSTEMS_PATH",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")

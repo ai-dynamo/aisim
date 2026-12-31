@@ -217,8 +217,8 @@ def test_learned_construction_needs_no_operation_data_on_a_cold_offline_host(tmp
 
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "unset")
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH")
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     # A dataset mounted for the rest of the suite must not satisfy this cold-cache precondition.
     monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)  # no set_systems_paths() override either
@@ -229,6 +229,7 @@ def test_learned_construction_needs_no_operation_data_on_a_cold_offline_host(tmp
     model = RustForwardPassPerfModel.from_learned(_stump_artifact())
 
     assert model.estimate_forward_pass_time_ms([_decode_fpm(1, 50, 0.0)]) == pytest.approx(10.0)
+    assert "AISIM_SYSTEMS_PATH" not in os.environ
     assert "AICONFIGURATOR_SYSTEMS_PATH" not in os.environ
 
 

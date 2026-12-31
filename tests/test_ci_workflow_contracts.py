@@ -6289,6 +6289,14 @@ def test_standalone_composition_steps_install_the_download_transport():
         ), run
 
 
+def test_native_readers_use_the_shared_systems_path_resolver():
+    native = REPOSITORY_ROOT / "crates/core/src"
+    assert 'SYSTEMS_PATH_ENV: &str = "AISIM_SYSTEMS_PATH";' in (native / "perfmodel/common/systems_env.rs").read_text()
+    for reader in ("test_systems.rs", "perfmodel/py.rs"):
+        source = (native / reader).read_text()
+        assert "systems_env::systems_path_from_env()" in source and '_SYSTEMS_PATH")' not in source, reader
+
+
 def _normalized(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 

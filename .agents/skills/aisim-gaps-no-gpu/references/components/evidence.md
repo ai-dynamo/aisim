@@ -44,8 +44,8 @@ reproduction of the prediction.
   run's `AISIM_DATASET` or the composed root's `.aisim-default-systems.json`. An offline run with
   no saved or selected source uses the shipped `op_latency_pin.json`. Host cost uses the shipped
   `host_cost_pin.json` or the run's `AISIM_HOST_COST_DATASET`. A local dataset or explicit systems
-  root needs its own provenance. `aisim data status` lists cached revisions. A case-by-case
-  reproduction at those revisions makes them reproduced at your pins
+  root (`systems_paths`, `AISIM_SYSTEMS_PATH`) needs its own provenance. `aisim data status`
+  lists cached revisions. A case-by-case reproduction at those revisions makes them reproduced at your pins
   ([claims](../../SKILL.md#claims)); otherwise label them inferred.
 - `kv_cache_precision.<role>` gives the KV dtype the prediction used and its source; compare it
   with the dtype the server allocated.
