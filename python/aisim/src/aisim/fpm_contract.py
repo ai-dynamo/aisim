@@ -165,7 +165,7 @@ FPM_DISCOVERY_MODES = ("etcd", "none")
 
 # Backends whose self-benchmark may declare a launch. The Generator FPM target
 # says why it takes no description for its other backends.
-FPM_LAUNCH_BACKENDS = ("sglang",)
+FPM_LAUNCH_BACKENDS = ("sglang", "vllm")
 
 # Cross-boundary environment names the collector injects through the declared
 # ``K8sConfig.extra_env`` input and the rendered scripts consume.

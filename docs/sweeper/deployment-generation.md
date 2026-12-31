@@ -472,10 +472,10 @@ request or as the `fpm_launch` argument of `generate_backend_artifacts` and
 `render_backend_templates`. With it a backend declares the launch of its own
 cell: the phase, the output path, the wait, the parallel layout, the complete
 engine command, whether the engine exits by itself when it is done, the
-discovery service it needs and the result versions its checker accepts. Only
-`sglang` is accepted. The target then takes the image, resources, volumes and
-environment of that backend's worker, leaves out the worker's working
-directory (also one the request sets), writes the declared command into
+discovery service it needs and the result versions its checker accepts.
+`sglang` and `vllm` are accepted. The target then takes the image, resources,
+volumes and environment of that backend's worker, leaves out the worker's
+working directory (also one the request sets), writes the declared command into
 `run.sh` unchanged and the declared values into `fpm_env.sh`, and exports
 `FPM_EXITS_WHEN_DONE` and `FPM_DISCOVERY` beside them. Of the four variables
 that the FPM part of `run.sh` chooses for the engine of a request without a
@@ -488,8 +488,8 @@ reads no engine
 flag, so `extra_cli_args` and the argument rules under "FPM generator input"
 below are not applied: a request with a non-empty `extra_cli_args` is refused,
 and so are a layout whose GPU count differs from the worker's GPU limit and a
-cell on more than one node. A vLLM request takes no description and is
-rendered as this section and its subsections say. TRT-LLM stays refused: its
+cell on more than one node. A vLLM request without a description is rendered
+as this section and its subsections say. TRT-LLM stays refused: its
 worker takes the engine configuration from a YAML file that the worker script
 writes or a ConfigMap mounts, and the target keeps neither. `render-artifacts`
 cannot pass a description. The FPM collector passes one for each cell of an
