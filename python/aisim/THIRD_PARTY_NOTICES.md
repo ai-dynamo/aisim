@@ -3562,6 +3562,21 @@ source is copied.
 `python/aisim/tests/unit/collector/test_fpm_selfbench_entries.py`, repeats the 37 names in
 a table of what an entry of each name is for an SGLang cell.
 
+`python/aisim/tests/unit/collector/test_fpm_selfbench_vllm_result.py` and
+`python/aisim/tests/unit/collector/test_fpm_selfbench_vllm_request.py` follow the same
+source at the same revision. The first holds the key names of a rank result file of
+versions 2 and 3 and the words those keys take (`instrumented_scheduler.py` and
+`worker_factory.py`); the second holds the names of the self-benchmark flags and
+variables and the words they take (`backend_args.py`, `args.py` and
+`instrumented_scheduler.py`). The upstream files write version 2. Not in them are the
+power block of version 3 and its window, the keys of the GPU clock, the flags
+`--benchmark-power-window-s` and `--benchmark-timing-source`, and the three variables
+named above. The payloads the first builds hold the producer's
+`measurement_protocol` block with upstream's key names and constant values in upstream's
+order (`_bench_measurement_protocol` of `instrumented_scheduler.py`); no other upstream
+function or block of source is copied. Both are tests: they build their own payloads and
+cells, and nothing of them is staged into a pod.
+
 `python/aisim/collector/fpm_forward/runtime/sglbench_driver.py`,
 `python/aisim/collector/fpm_forward/runtime/sglbench_launcher.py` and
 `python/aisim/collector/fpm_forward/runtime/selfbench_driver.py`, which every backend
