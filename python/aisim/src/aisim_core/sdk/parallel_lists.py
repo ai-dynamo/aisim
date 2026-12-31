@@ -10,8 +10,7 @@ counts and TP / PP / DP / MoE-TP / MoE-EP sizes that
 :func:`aisim_core.sdk.utils.enumerate_parallel_config` expands into worker
 shapes. The lists depend only on the backend, the system and the MoE settings.
 
-Callers are the generator's profiling enumeration
-(``aisim.generator.enumerate``) and the support-matrix task
+The caller is the support-matrix task
 (``tools/support_matrix/support_matrix.py``).
 """
 

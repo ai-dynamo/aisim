@@ -29,10 +29,10 @@ collector/runtime identities and performance-data hashes when changing it.
 
 | Upstream AIConfigurator path | AISim location |
 | --- | --- |
-| `src/aiconfigurator/generator/` (except `module_bridge.py`) | `python/aisim/src/aisim/generator/` |
+| `src/aiconfigurator/generator/` (except `module_bridge.py` and `enumerate.py`) | `python/aisim/src/aisim/generator/` |
 | `aic-core/src/aiconfigurator_core/` | `python/aisim/src/aisim_core/` |
 | `src/aiconfigurator/sdk/moe_comm_resolver.py` | MoE communication helpers now inlined in [python/aisim/tools/support_matrix/support_matrix.py](../../python/aisim/tools/support_matrix/support_matrix.py) |
-| `src/aiconfigurator/sdk/task_v2.py` | default parallel search-list logic retained in [python/aisim/src/aisim_core/sdk/parallel_lists.py](../../python/aisim/src/aisim_core/sdk/parallel_lists.py), used by the generator and support matrix |
+| `src/aiconfigurator/sdk/task_v2.py` | default parallel search-list logic retained in [python/aisim/src/aisim_core/sdk/parallel_lists.py](../../python/aisim/src/aisim_core/sdk/parallel_lists.py), used by the support matrix |
 | `src/aiconfigurator/sdk/config_adapter/` | frozen released-wheel test fixture in [tests/fixtures/released_config_adapter/](../../tests/fixtures/released_config_adapter/), excluded from the package |
 | `tests/` | `python/aisim/tests/`, without the tests of removed APIs |
 | `tests/unit/cli/test_estimate_speculative.py` | [python/aisim/tests/unit/sdk/test_speculative_estimate.py](../../python/aisim/tests/unit/sdk/test_speculative_estimate.py) |
@@ -45,7 +45,8 @@ collector/runtime identities and performance-data hashes when changing it.
 
 AISim retired the old AIC SDK API under `src/aiconfigurator/sdk/`, retaining
 the internal helpers and frozen test fixture mapped above. AISim also removed
-the Task bridge `generator/module_bridge.py`, the `aiconfigurator` command
+the Task bridge `generator/module_bridge.py`, the profiling helper
+`generator/enumerate.py`, the `aiconfigurator` command
 (`src/aiconfigurator/cli/`, root `main.py` and `deprecation.py`), and the
 tests of those APIs. The `aiconfigurator` and `aiconfigurator_core` import
 aliases that AISim once provided are gone as well. Their history remains in
