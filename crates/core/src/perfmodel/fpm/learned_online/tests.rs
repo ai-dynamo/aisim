@@ -538,6 +538,42 @@ fn runtime_checkpoint_rejects_wrong_identity_changed_controls_and_checksum() {
 }
 
 #[test]
+fn runtime_checkpoint_distinguishes_an_omitted_moe_pair_from_explicit_one_by_one() {
+    // The Replay compiler records an unsharded MoE route as `None`/`None`, so a
+    // checkpoint trained with explicit `1, 1` (or the reverse) is a different
+    // identity and must not load. `docs/perf-model/fpm-self-service/e2e-gbdt.md`
+    // relies on this when it tells users to omit the pair for an unsharded route.
+    let omitted = canonical();
+    assert_eq!((omitted.moe_tp_size, omitted.moe_ep_size), (None, None));
+    let mut explicit = canonical();
+    explicit.moe_tp_size = Some(1);
+    explicit.moe_ep_size = Some(1);
+    assert_ne!(
+        canonical_learned_identity(&omitted).unwrap(),
+        canonical_learned_identity(&explicit).unwrap()
+    );
+    for (saved_as, loaded_as) in [(&omitted, &explicit), (&explicit, &omitted)] {
+        let (mut learner, model) = fixture(
+            controls(LearnedUpdateMode::LeafOnly, LearnedDerivativeRefresh::Lazy),
+            &[&[0.0]],
+            &[1.0],
+            0.0,
+            vec![leaf(0.0)],
+            settings(1.0, 0.0),
+        );
+        learner.identity_json = canonical_learned_identity(saved_as).unwrap().to_string();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("saved");
+        learner.save(&path, &model, "{}").unwrap();
+        // The control: the identity it was saved under loads.
+        OnlineLearner::load(&path, &mut model.clone(), &learner.config, saved_as).unwrap();
+        let error =
+            OnlineLearner::load(&path, &mut model.clone(), &learner.config, loaded_as).unwrap_err();
+        assert!(error.to_string().contains("identity"), "{error}");
+    }
+}
+
+#[test]
 fn canonical_learned_checkpoint_rejects_native_only_controls() {
     let controls = controls(LearnedUpdateMode::LeafOnly, LearnedDerivativeRefresh::Eager);
     let (learner, seed_model) = fixture(

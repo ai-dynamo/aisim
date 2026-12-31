@@ -25,6 +25,22 @@ from tools.support_matrix.fpe_support_matrix import (
     STATUS_PASS,
 )
 
+STATUS_FAIL = "FAIL"
+# A checked-in row whose recorded result predates a fix and awaits regeneration.
+# This module never emits it: a maintainer restatuses the row. It is not a
+# current support result, so the page shows it separately and never advertises
+# it as supported.
+STATUS_NON_CURRENT = "NON_CURRENT"
+WEB_STATUSES = frozenset(
+    {
+        STATUS_PASS,
+        STATUS_FAIL,
+        STATUS_HW_INCOMPATIBLE,
+        STATUS_FRAMEWORK_INCOMPATIBLE,
+        STATUS_NON_CURRENT,
+    }
+)
+
 SYSTEM_ORDER = (
     "b200_sxm",
     "gb200",
@@ -142,7 +158,7 @@ def _failure_status(rows: Sequence[dict[str, Any]]) -> str:
         return STATUS_HW_INCOMPATIBLE
     if statuses == {STATUS_FRAMEWORK_INCOMPATIBLE}:
         return STATUS_FRAMEWORK_INCOMPATIBLE
-    return "FAIL"
+    return STATUS_FAIL
 
 
 def _status_counts(rows: Sequence[dict[str, Any]]) -> str:

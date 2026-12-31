@@ -382,7 +382,8 @@ def test_feasible_shape_tokens_propagates_other_errors_after_an_estimated_shape(
 def test_feasible_shape_tokens_classifies_native_build_errors(monkeypatch, caplog, failure_first, error_type):
     # Exercise the real estimator's broad ValueError wrapper, not a hand-built
     # approximation of it. Plain builder validation/capability rejections are
-    # distinct from unexpected faults and specialized caller-control errors.
+    # distinct from unexpected faults, and a typed InvalidEngineConfigurationError
+    # is terminal rather than a wrapped unsupported-build failure.
     cause = error_type("native build failed")
     calls = []
 
@@ -412,6 +413,15 @@ def test_feasible_shape_tokens_classifies_native_build_errors(monkeypatch, caplo
         assert set(feasible_shape_tokens(shapes, max_seq_len=1024, **_COMMON)) == {estimable}
         assert "Skipped 1 parallel shape(s)" in caplog.text
         assert calls == [shape.tp for shape in shapes]
+    elif error_type is InvalidEngineConfigurationError:
+        # The estimator re-raises this typed configuration error unchanged,
+        # because the Rust bridge maps it to the terminal BadConfig variant. It
+        # is a request-wide configuration defect, not a shape-local builder
+        # refusal, so the enumeration propagates it instead of skipping.
+        with pytest.raises(InvalidEngineConfigurationError, match="^native build failed$"):
+            feasible_shape_tokens(shapes, max_seq_len=1024, **_COMMON)
+        assert calls == ([2] if failure_first else [4, 2])
+        assert "Skipped" not in caplog.text
     else:
         with pytest.raises(ValueError, match="^unsupported model/backend/GPU for KV-cache estimation:") as excinfo:
             feasible_shape_tokens(shapes, max_seq_len=1024, **_COMMON)

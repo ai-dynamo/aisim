@@ -44,6 +44,7 @@ from aisim_core.sdk.common import (
     Qwen35Config,
     VisionEncoderConfig,
 )
+from aisim_core.sdk.errors import InvalidEngineConfigurationError
 from aisim_core.sdk.hf_model_files import (
     DEFAULT_REVISION,
     HuggingFaceDownloadError,
@@ -1408,6 +1409,78 @@ def gemma4_cache_shapes(
     return base, full
 
 
+def validate_gemma4_expert_metadata(num_experts: object, topk: object, *, routed_block: bool = False) -> bool:
+    """Validate Gemma 4 routing before geometry drops the top-k declaration."""
+    absent = [value is None or (type(value) is int and value == 0) for value in (num_experts, topk)]
+    if routed_block and any(absent):
+        raise InvalidEngineConfigurationError(
+            "Gemma 4 checkpoint enables the routed expert block "
+            "(enable_moe_block/use_second_mlp_block) but has no routed expert configuration: "
+            f"num_experts={num_experts!r}, topk={topk!r}"
+        )
+    # Check types before sentinel equality: False and 0.0 compare equal to 0.
+    if any(value is not None and type(value) is not int for value in (num_experts, topk)):
+        raise InvalidEngineConfigurationError(
+            f"Gemma 4 checkpoint has inconsistent expert metadata: num_experts={num_experts!r}, topk={topk!r}"
+        )
+    if num_experts in (None, 0) and topk in (None, 0):
+        return False
+    if num_experts is None or topk is None or num_experts < 1 or topk < 1 or topk > num_experts:
+        raise InvalidEngineConfigurationError(
+            f"Gemma 4 checkpoint has inconsistent expert metadata: num_experts={num_experts!r}, topk={topk!r}"
+        )
+    return True
+
+
+def _parse_expert_config(config: dict, architecture: str) -> tuple[int | None, int]:
+    """Read expert aliases consistently for native parsing and config-only sizing."""
+    # MoE parameters
+    # Explicit None checks so an explicit `num_experts_per_tok: 0` (dense model)
+    # is preserved instead of falling through to the `top_k_experts` fallback.
+    topk = config.get("num_experts_per_tok")
+    if topk is None:
+        topk = config.get("top_k_experts")
+    if topk is None:
+        # Step-3.7/3.5 spell the routing width moe_top_k.
+        topk = config.get("moe_top_k")
+    if topk is None:
+        topk = 0
+    if ARCHITECTURE_TO_MODEL_FAMILY.get(architecture) == "GEMMA4MIX":
+        # A declared but falsy count (`False`, `0.0`, `""`, `[]`) is corrupt,
+        # not absent: the shared `or` chain in the other branch replaces it with
+        # 0 and the checkpoint prices as dense. Keep the first alias the
+        # checkpoint actually declares so the validator sees the value it
+        # supplied, and treat only `None`/omission as absent. Integer zero stays
+        # the valid dense sentinel.
+        num_experts = next(
+            (
+                value
+                for value in (
+                    config.get("num_local_experts"),
+                    config.get("n_routed_experts"),
+                    # Step-3.7/3.5 spell the expert count moe_num_experts.
+                    config.get("moe_num_experts"),
+                    config.get("num_experts"),
+                )
+                if value is not None
+            ),
+            0,
+        )
+        # Match the runtime's truthiness, including the vLLM <=0.31 alias.
+        validate_gemma4_expert_metadata(
+            num_experts, topk, routed_block=bool(config.get("enable_moe_block") or config.get("use_second_mlp_block"))
+        )
+    else:
+        num_experts = (
+            config.get("num_local_experts")
+            or config.get("n_routed_experts")
+            # Step-3.7/3.5 spell the expert count moe_num_experts.
+            or config.get("moe_num_experts")
+            or config.get("num_experts", 0)
+        )
+    return num_experts, topk
+
+
 def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
     """
     Convert a HuggingFace config.json dictionary into model configuration parameters.
@@ -1489,24 +1562,7 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
     inter_size = config.get("intermediate_size") or 0
     d = config.get("head_dim") or config.get("attention_head_dim") or (hidden_size // n if n > 0 else 0)
 
-    # MoE parameters
-    # Explicit None checks so an explicit `num_experts_per_tok: 0` (dense model)
-    # is preserved instead of falling through to the `top_k_experts` fallback.
-    topk = config.get("num_experts_per_tok")
-    if topk is None:
-        topk = config.get("top_k_experts")
-    if topk is None:
-        # Step-3.7/3.5 spell the routing width moe_top_k.
-        topk = config.get("moe_top_k")
-    if topk is None:
-        topk = 0
-    num_experts = (
-        config.get("num_local_experts")
-        or config.get("n_routed_experts")
-        # Step-3.7/3.5 spell the expert count moe_num_experts.
-        or config.get("moe_num_experts")
-        or config.get("num_experts", 0)
-    )
+    num_experts, topk = _parse_expert_config(config, architecture)
     moe_inter_size = config.get("moe_intermediate_size", 0) or config.get("intermediate_size", 0)
 
     # Handle NemotronH-specific configuration (only fields unique to NemotronH)

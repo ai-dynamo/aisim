@@ -60,6 +60,7 @@ const SUPPORT_MATRIX_PATH = 'python/aisim/src/aisim_core/systems/fpe_support_mat
 const DEPLOYED_SUPPORT_MATRIX_PATH = '../data/fpe-support-matrix';
 const STATUS_HW_INCOMPATIBLE = 'HW_INCOMPATIBLE';
 const STATUS_FRAMEWORK_INCOMPATIBLE = 'FRAMEWORK_INCOMPATIBLE';
+const STATUS_NON_CURRENT = 'NON_CURRENT';
 const PREFERRED_DEFAULT_SYSTEM = 'b200_sxm';
 const SYSTEM_ORDER = [
   'b200',
@@ -101,6 +102,7 @@ function unsupportedStatusFromError(error) {
 function statusDisplayLabel(status) {
   if (status === 'hw_incompatible') return STATUS_HW_INCOMPATIBLE;
   if (status === 'framework_unsupported') return STATUS_FRAMEWORK_INCOMPATIBLE;
+  if (status === 'non_current') return STATUS_NON_CURRENT;
   return 'FAIL';
 }
 
@@ -276,6 +278,7 @@ function getLatestSupportedVersion(rows, huggingfaceId, system, backend) {
   const versionHasPass = {};
   const versionHasHwIncompatible = {};
   const versionHasFrameworkIncompatible = {};
+  const versionNonCurrent = {};
   const versionErrorMsgs = {};
   const versionDetails = {};
 
@@ -291,6 +294,12 @@ function getLatestSupportedVersion(rows, huggingfaceId, system, backend) {
       }
     } else {
       versionDetails[version] = detailMsg;
+    }
+
+    if (status === STATUS_NON_CURRENT) {
+      // Retained from an earlier source identity: never a current result.
+      versionNonCurrent[version] = true;
+      continue;
     }
 
     if (status === 'FAIL') {
@@ -335,6 +344,20 @@ function getLatestSupportedVersion(rows, huggingfaceId, system, backend) {
   }
 
   if (!Object.keys(versionHasFail).length && !Object.keys(versionHasPass).length && !Object.keys(versionHasHwIncompatible).length && !Object.keys(versionHasFrameworkIncompatible).length) {
+    const nonCurrentVersions = Object.keys(versionNonCurrent)
+      .sort((a, b) => compareVersionTuples(versionSortKey(b), versionSortKey(a)));
+    if (nonCurrentVersions.length) {
+      const nonCurrentDetails = nonCurrentVersions
+        .map(v => versionDetails[v])
+        .filter(Boolean)
+        .join('\n\n---\n\n');
+      return {
+        version: STATUS_NON_CURRENT,
+        isLatest: false,
+        error: null,
+        detail: nonCurrentDetails || null,
+      };
+    }
     return { version: null, isLatest: false, error: null };
   }
 
@@ -445,11 +468,13 @@ function aggregateBackendCell(rows, modelId, system, backend, versions) {
   const failVersions = [];
   const hwVersions = [];
   const frameworkUnsupportedVersions = [];
+  const nonCurrentVersions = [];
   const errorEntries = [];
   const detailEntries = [];
 
   const statusFromResult = (result) => {
     if (result.version === null) return 'missing';
+    if (result.version === STATUS_NON_CURRENT) return 'non_current';
     if (result.version === 'FAIL') {
       return isFrameworkUnsupported(result.error) ? 'framework_unsupported' : 'fail';
     }
@@ -472,6 +497,7 @@ function aggregateBackendCell(rows, modelId, system, backend, versions) {
     else if (verStatus === 'partial') partialVersions.push(version);
     else if (verStatus === 'framework_unsupported') frameworkUnsupportedVersions.push(version);
     else if (verStatus === 'hw_incompatible') hwVersions.push(version);
+    else if (verStatus === 'non_current') nonCurrentVersions.push(version);
     else failVersions.push(version);
 
     if (verError) {
@@ -483,6 +509,25 @@ function aggregateBackendCell(rows, modelId, system, backend, versions) {
   }
 
   if (!passVersions.length && !partialVersions.length && !failVersions.length && !hwVersions.length && !frameworkUnsupportedVersions.length) {
+    if (nonCurrentVersions.length) {
+      return {
+        status: 'non_current',
+        passVersions: [],
+        partialVersions: [],
+        failVersions: [],
+        frameworkUnsupportedVersions: [],
+        hwVersions: [],
+        nonCurrentVersions: nonCurrentVersions.slice().sort(sortDesc),
+        error: null,
+        detail: detailEntries.length
+          ? detailEntries
+            .slice()
+            .sort((a, b) => compareVersionTuples(versionSortKey(b.version), versionSortKey(a.version)))
+            .map(e => e.message)
+            .join('\n\n---\n\n')
+          : null,
+      };
+    }
     const detail = missingRowDetails(modelId, system, backend, versions);
     return {
       status: 'missing',
@@ -535,6 +580,7 @@ function aggregateBackendCell(rows, modelId, system, backend, versions) {
     failVersions: failVersions.slice().sort(sortDesc),
     frameworkUnsupportedVersions: frameworkUnsupportedVersions.slice().sort(sortDesc),
     hwVersions: hwVersions.slice().sort(sortDesc),
+    nonCurrentVersions: nonCurrentVersions.slice().sort(sortDesc),
     error: errorEntries.length
       ? errorEntries
         .slice()
@@ -863,6 +909,10 @@ function Legend() {
         <span className="inline-block w-9 h-5 rounded border border-slate-200 dark:border-slate-600 bg-slate-300 dark:bg-slate-700"></span>
         GPU does not support model datatype
       </div>
+      <div className="flex items-center gap-1.5">
+        <span className="inline-block w-9 h-5 rounded border border-slate-200 dark:border-slate-600 bg-slate-100 dark:bg-slate-800"></span>
+        Retained earlier row, not current (<span className="font-mono">N</span>&nbsp;= non-current)
+      </div>
       <a href={buildFileIssueUrl()} target="_blank" rel="noopener"
         className="ml-auto px-3 py-1.5 bg-indigo-500 hover:bg-indigo-600 dark:bg-indigo-400 dark:hover:bg-indigo-500
                    text-white text-xs font-semibold rounded transition-colors no-underline whitespace-nowrap">
@@ -991,6 +1041,7 @@ function MatrixTable({ matrixRows, columns, searchQuery, sortCol, sortAsc, showA
       case 'fail': return 'bg-red-200 dark:bg-red-950 text-red-800 dark:text-red-300 font-semibold cursor-pointer hover:brightness-95 dark:hover:brightness-125';
       case 'framework_unsupported': return 'bg-violet-200 dark:bg-violet-950 text-violet-900 dark:text-violet-300 font-medium cursor-pointer hover:brightness-95 dark:hover:brightness-125';
       case 'hw_incompatible': return 'bg-slate-300 dark:bg-slate-700 text-slate-700 dark:text-slate-300 font-medium cursor-pointer hover:brightness-95 dark:hover:brightness-125';
+      case 'non_current': return 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-medium cursor-pointer hover:brightness-95 dark:hover:brightness-125';
       default: return '';
     }
   };
@@ -1008,6 +1059,7 @@ function MatrixTable({ matrixRows, columns, searchQuery, sortCol, sortAsc, showA
     const pushFail = (v) => chips.push(<span key={`f-${v}`} className="line-through opacity-75">{v}</span>);
     const pushFrameworkUnsupported = (v) => chips.push(<span key={`u-${v}`} title="Framework unsupported" className="opacity-80">F{v}</span>);
     const pushHw = (v) => chips.push(<span key={`h-${v}`} title="Hardware incompatible" className="opacity-80">!{v}</span>);
+    const pushNonCurrent = (v) => chips.push(<span key={`n-${v}`} title="Retained earlier row, not current" className="opacity-60">N{v}</span>);
 
     if (showAllVersions) {
       const all = [
@@ -1016,12 +1068,14 @@ function MatrixTable({ matrixRows, columns, searchQuery, sortCol, sortAsc, showA
         ...(cell.failVersions || []).map(v => ({ version: v, status: 'fail' })),
         ...(cell.frameworkUnsupportedVersions || []).map(v => ({ version: v, status: 'framework_unsupported' })),
         ...(cell.hwVersions || []).map(v => ({ version: v, status: 'hw_incompatible' })),
+        ...(cell.nonCurrentVersions || []).map(v => ({ version: v, status: 'non_current' })),
       ].sort((a, b) => compareVersionTuples(versionSortKey(a.version), versionSortKey(b.version)));
       all.forEach(({ version, status }) => {
         if (status === 'pass') pushPass(version);
         else if (status === 'partial') pushPartial(version);
         else if (status === 'framework_unsupported') pushFrameworkUnsupported(version);
         else if (status === 'hw_incompatible') pushHw(version);
+        else if (status === 'non_current') pushNonCurrent(version);
         else pushFail(version);
       });
     } else {
@@ -1050,6 +1104,8 @@ function MatrixTable({ matrixRows, columns, searchQuery, sortCol, sortAsc, showA
         }
       } else if (cell.status === 'hw_incompatible') {
         if (cell.hwVersions && cell.hwVersions.length) pushHw(cell.hwVersions[0]);
+      } else if (cell.status === 'non_current') {
+        if (cell.nonCurrentVersions && cell.nonCurrentVersions.length) pushNonCurrent(cell.nonCurrentVersions[0]);
       }
     }
     return <span className="inline-flex flex-wrap gap-x-2 gap-y-0.5 font-mono text-xs">{chips}</span>;
@@ -1146,6 +1202,7 @@ function MatrixTable({ matrixRows, columns, searchQuery, sortCol, sortAsc, showA
                 if (cell.failVersions && cell.failVersions.length) tooltipParts.push(`Fail: ${cell.failVersions.join(', ')}`);
                 if (cell.frameworkUnsupportedVersions && cell.frameworkUnsupportedVersions.length) tooltipParts.push(`Framework unsupported: ${cell.frameworkUnsupportedVersions.join(', ')}`);
                 if (cell.hwVersions && cell.hwVersions.length) tooltipParts.push(`Hardware incompatible: ${cell.hwVersions.join(', ')}`);
+                if (cell.nonCurrentVersions && cell.nonCurrentVersions.length) tooltipParts.push(`Non-current (retained rows): ${cell.nonCurrentVersions.join(', ')}`);
                 const tooltip = cell.status === 'framework_unsupported'
                   ? (cell.error || 'Framework version does not support required model feature')
                   : cell.status === 'hw_incompatible'
@@ -1314,9 +1371,11 @@ function StatusBadge({ status }) {
     ? 'bg-green-100 text-green-700 dark:bg-green-950 dark:text-green-300'
     : normalized === 'HW_INCOMPATIBLE'
       ? 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200'
-      : normalized === 'FAIL'
-        ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300'
-        : 'bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-300';
+      : normalized === 'NON_CURRENT'
+        ? 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+        : normalized === 'FAIL'
+          ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300'
+          : 'bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-300';
   return (
     <span className={`px-2 py-0.5 rounded text-[0.68rem] font-bold tracking-wide ${badgeClass}`}>
       {normalized}

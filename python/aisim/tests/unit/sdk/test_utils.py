@@ -17,6 +17,7 @@ import pytest
 
 from aisim_core.sdk import common, config, hf_model_files, utils
 from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.errors import InvalidEngineConfigurationError
 from aisim_core.sdk.models import Gemma4MixModel, HybridMoEModel
 from aisim_core.sdk.utils import (
     _parse_hf_config_json,
@@ -1228,6 +1229,164 @@ class TestParseHFConfig:
         assert vision.partial_rotary_factor == 1.0
         assert vision.standardize is True
 
+    @pytest.mark.parametrize("omitted", ["num_experts", "top_k_experts", "both"])
+    def test_gemma4_enabled_moe_block_without_routed_experts_raises(self, omitted):
+        """enable_moe_block=true with no routing must not normalize to a dense checkpoint."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        text["enable_moe_block"] = True
+        if omitted in ("num_experts", "both"):
+            del text["num_experts"]
+        if omitted in ("top_k_experts", "both"):
+            del text["top_k_experts"]
+        with pytest.raises(InvalidEngineConfigurationError, match="enable_moe_block"):
+            _parse_hf_config_json(hf_config)
+
+    def test_gemma4_enabled_moe_block_with_zero_routed_experts_raises(self):
+        """Explicit zero expert counts normalize like absent ones, so they need the same guard."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        text["enable_moe_block"] = True
+        text["num_experts"] = 0
+        text["top_k_experts"] = 0
+        with pytest.raises(InvalidEngineConfigurationError, match="enable_moe_block"):
+            _parse_hf_config_json(hf_config)
+
+    def test_gemma4_disabled_moe_block_without_routed_experts_stays_dense(self):
+        """Dense Gemma 4 checkpoints set enable_moe_block=false and omit routing."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        text["enable_moe_block"] = False
+        del text["num_experts"]
+        del text["top_k_experts"]
+
+        result = _parse_hf_config_json(hf_config)
+
+        assert result["num_experts"] == 0
+        assert result["topk"] == 0
+
+    @pytest.mark.parametrize("omitted", ["num_experts", "top_k_experts", "both"])
+    def test_gemma4_second_mlp_alias_without_routed_experts_raises(self, omitted):
+        """vLLM 0.31 selects the routed block from use_second_mlp_block too.
+
+        The alias must reach the same corrupt-metadata guard, otherwise the
+        checkpoint normalizes to 0 experts and is priced as dense.
+        """
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        text["enable_moe_block"] = False
+        text["use_second_mlp_block"] = True
+        if omitted in ("num_experts", "both"):
+            del text["num_experts"]
+        if omitted in ("top_k_experts", "both"):
+            del text["top_k_experts"]
+        with pytest.raises(InvalidEngineConfigurationError, match="use_second_mlp_block"):
+            _parse_hf_config_json(hf_config)
+
+    def test_gemma4_second_mlp_alias_with_routed_experts_parses(self):
+        """The alias alone is a valid routed checkpoint when routing is present."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        text["enable_moe_block"] = False
+        text["use_second_mlp_block"] = True
+
+        result = _parse_hf_config_json(hf_config)
+
+        assert result["num_experts"] > 0
+        assert result["topk"] > 0
+
+    @pytest.mark.parametrize("flag", ["enable_moe_block", "use_second_mlp_block"])
+    @pytest.mark.parametrize("value", [1, "true", True])
+    def test_gemma4_truthy_routed_block_flag_without_experts_raises(self, flag, value):
+        """A truthy routed-block flag must reach the guard even when it is not a Boolean.
+
+        vLLM selects the routed block with `enable_moe_block or
+        use_second_mlp_block`, so `1` or `"true"` enables it there. A Boolean
+        identity test read those as absent and normalized the checkpoint to a
+        dense graph, pricing it without the routed expert work.
+        """
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        del text["num_experts"]
+        del text["top_k_experts"]
+        text[flag] = value
+        with pytest.raises(InvalidEngineConfigurationError, match="enables the routed expert block"):
+            _parse_hf_config_json(hf_config)
+
+    @pytest.mark.parametrize("flag", ["enable_moe_block", "use_second_mlp_block"])
+    @pytest.mark.parametrize("value", [0, False, None])
+    def test_gemma4_falsy_routed_block_flag_without_experts_is_dense(self, flag, value):
+        """A falsy flag is dense in the runtime too, so it stays a valid dense checkpoint."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        del text["num_experts"]
+        del text["top_k_experts"]
+        text[flag] = value
+
+        result = _parse_hf_config_json(hf_config)
+
+        assert result["num_experts"] == 0
+        assert result["topk"] == 0
+
+    @pytest.mark.parametrize("value", [1, "true"])
+    def test_gemma4_truthy_routed_block_flag_with_experts_parses_as_routed(self, value):
+        """Truthiness keeps a declared routed checkpoint routed, matching the runtime."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        hf_config["text_config"]["enable_moe_block"] = value
+
+        result = _parse_hf_config_json(hf_config)
+
+        assert result["num_experts"] == 128
+        assert result["topk"] == 8
+
+    @pytest.mark.parametrize(
+        "alias", ["num_local_experts", "n_routed_experts", "moe_num_experts", "num_experts"]
+    )
+    @pytest.mark.parametrize("value", [False, 0.0, "", []])
+    def test_gemma4_falsy_expert_count_alias_raises(self, alias, value):
+        """A declared but falsy expert count is corrupt, not an absent declaration.
+
+        The alias chain used `or`, so ``num_local_experts: false`` fell through to
+        the default zero and the checkpoint priced as dense without ever reaching
+        the type validator.
+        """
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        del text["num_experts"]
+        del text["top_k_experts"]
+        text[alias] = value
+        with pytest.raises(InvalidEngineConfigurationError, match="inconsistent expert metadata"):
+            _parse_hf_config_json(hf_config)
+
+    @pytest.mark.parametrize(
+        "alias", ["num_local_experts", "n_routed_experts", "moe_num_experts", "num_experts"]
+    )
+    def test_gemma4_integer_zero_expert_count_alias_is_dense(self, alias):
+        """Integer zero keeps its meaning as the valid dense declaration."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        del text["num_experts"]
+        del text["top_k_experts"]
+        text[alias] = 0
+
+        result = _parse_hf_config_json(hf_config)
+
+        assert result["num_experts"] == 0
+        assert result["topk"] == 0
+
+    @pytest.mark.parametrize("alias", ["num_local_experts", "n_routed_experts", "moe_num_experts"])
+    def test_gemma4_routed_expert_count_alias_parses_as_routed(self, alias):
+        """Every supported count alias carries the routed declaration."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        del text["num_experts"]
+        text[alias] = 128
+
+        result = _parse_hf_config_json(hf_config)
+
+        assert result["num_experts"] == 128
+        assert result["topk"] == 8
+
     def test_gemma4_layer_types_length_mismatch_raises(self):
         """layer_types length must equal num_hidden_layers."""
         hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
@@ -1552,7 +1711,7 @@ class TestGemma4MixModelBuilder:
             fmha_quant_mode=common.FMHAQuantMode.bfloat16,
             moe_quant_mode=common.MoEQuantMode.bfloat16,
         )
-        with pytest.raises(AssertionError, match="moe_ep_size=1"):
+        with pytest.raises(InvalidEngineConfigurationError, match="moe_ep_size=1"):
             Gemma4MixModel(
                 0,
                 None,

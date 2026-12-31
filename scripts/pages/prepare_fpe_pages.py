@@ -36,6 +36,8 @@ PROBE_STATUSES = {
     "QUERY_FAILED",
 }
 CAPABILITY_FIELDS = ("HuggingFaceID", "Architecture", "System", "Backend", "Version")
+# Producer contract: tools/support_matrix/build_fpe_support_matrix.py::WEB_STATUSES.
+WEB_STATUSES = {"PASS", "FAIL", "HW_INCOMPATIBLE", "FRAMEWORK_INCOMPATIBLE", "NON_CURRENT"}
 
 
 class SnapshotUnavailable(ValueError):
@@ -134,7 +136,7 @@ def qualified_files(archive: bytes, source_sha: str) -> dict[str, bytes] | None:
                     raise ValueError(f"inconsistent CSV record width: {filename}")
                 if row.get("SourceSHA") != source_sha or row.get("System") != filename[:-4]:
                     raise ValueError(f"mixed source or system in FPE dataset: {filename}")
-                if row.get("Status") not in {"PASS", "FAIL", "HW_INCOMPATIBLE", "FRAMEWORK_INCOMPATIBLE"}:
+                if row.get("Status") not in WEB_STATUSES:
                     raise ValueError(f"invalid FPE status: {filename}")
                 if not all(row.get(key) for key in CAPABILITY_FIELDS):
                     raise ValueError(f"incomplete FPE identity: {filename}")
