@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import shlex
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from aisim.generator.request import (
     from_sweeper_candidate,
     to_legacy_params,
 )
+from aisim.generator.request.sweeper import require_rendered_fixed_kv_capacity
 from aisim.sweeper.config import Workload
 
 _TRACE_WORKLOAD = {
@@ -1401,9 +1403,16 @@ def test_agg_candidate_materializes_backend_default_kv_capacity(backend, backend
 @pytest.mark.parametrize(
     ("backend", "backend_version", "block_size"),
     [
+        ("vllm", "0.20.1", 64),
         ("vllm", "0.24.0", 64),
         ("vllm", "0.24.0", None),
+        # Older than every versioned SGLang template and ``current`` select the
+        # unversioned template, which renders --max-total-tokens.
+        ("sglang", "0.5.0", 64),
+        ("sglang", "current", 64),
+        ("sglang", "0.5.11", 64),
         ("sglang", "0.5.14", 64),
+        ("trtllm", "1.3.0rc14", 64),
         ("trtllm", "1.3.0rc20", 64),
         ("trtllm", "1.3.0rc23", 64),
     ],
@@ -1466,6 +1475,276 @@ def test_disagg_candidate_preserves_role_specific_fixed_kv_capacity(backend):
     if backend in {"sglang", "trtllm"}:
         assert prefill["kv_cache_max_tokens"] == 16384
         assert decode["kv_cache_max_tokens"] == 32768
+
+
+# Template selection is a floor match: these versions resolve to a template with
+# no fixed-capacity line, so the deployment would fall back to default sizing.
+_FIXED_CAPACITY_UNRENDERABLE_VERSIONS = [
+    ("vllm", "0.14.0"),
+    ("vllm", "0.20.0"),
+    ("sglang", "0.5.10"),
+    ("sglang", "0.5.10.post1"),
+    ("trtllm", "1.0.0"),
+    ("trtllm", "1.3.0rc11"),
+]
+# Aliases and unparseable versions select the unversioned template, which has
+# no fixed-capacity line on vLLM or TRT-LLM.
+_FIXED_CAPACITY_UNRENDERABLE_UNVERSIONED = [
+    ("vllm", "current"),
+    ("trtllm", "current"),
+    ("vllm", "not-a-version"),
+]
+
+
+@pytest.mark.parametrize(
+    ("backend", "backend_version"),
+    _FIXED_CAPACITY_UNRENDERABLE_VERSIONS + _FIXED_CAPACITY_UNRENDERABLE_UNVERSIONED,
+)
+def test_agg_fixed_kv_capacity_rejects_a_template_that_cannot_render_it(backend, backend_version, tmp_path):
+    minimum = {"vllm": "0.20.1", "sglang": "0.5.11", "trtllm": "1.3.0rc14"}[backend]
+    request = from_sweeper_candidate(
+        _agg_candidate(
+            backend=backend,
+            backend_version=backend_version,
+            agg_gpu_memory_utilization=None,
+            agg_num_gpu_blocks=256,
+        ),
+        workload={"isl": 4000, "osl": 1000},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig": {"k8s_image": f"example/{backend}:{backend_version}"}},
+    )
+    output = tmp_path / "out"
+    with pytest.raises(
+        SweeperCandidateError,
+        match=rf"agg_num_gpu_blocks requires a {backend} template that renders a fixed KV capacity; .* "
+        rf"Use {backend} >= {minimum} or a GPU memory utilization candidate",
+    ):
+        generate_from_request(request, output_dir=str(output))
+    # Rejected before anything is written.
+    assert not output.exists() or not any(output.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("backend", "backend_version"),
+    # The disagg fixture's Dynamo config carries a KVBM connector, which SGLang generation rejects before any
+    # template renders; the agg test above covers SGLang.
+    [
+        (backend, version)
+        for backend, version in _FIXED_CAPACITY_UNRENDERABLE_VERSIONS + _FIXED_CAPACITY_UNRENDERABLE_UNVERSIONED
+        if backend != "sglang"
+    ],
+)
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_disagg_fixed_kv_capacity_rejects_a_template_that_cannot_render_it(backend, backend_version, role):
+    candidate = _disagg_candidate(backend=backend, backend_version=backend_version)
+    candidate["config"].update({f"{role}_gpu_memory_utilization": None, f"{role}_num_gpu_blocks": 256})
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 8192, "osl": 1024},
+        model_facts=ModelFacts(is_moe=True, architecture="DeepseekV3ForCausalLM"),
+    )
+
+    with pytest.raises(SweeperCandidateError, match=rf"{role}_num_gpu_blocks requires a {backend} template"):
+        generate_from_request(request)
+
+
+def _custom_vllm_templates(tmp_path: Path) -> Path:
+    """A copy of the bundled vLLM templates that a test can edit as a custom ``templates_dir``."""
+    from aisim.generator.rendering.engine import _TEMPLATE_ROOT
+
+    custom = tmp_path / "vllm-templates"
+    shutil.copytree(_TEMPLATE_ROOT / "vllm", custom)
+    return custom
+
+
+def _fixed_capacity_vllm_request(backend_version: str):
+    return from_sweeper_candidate(
+        _agg_candidate(
+            backend="vllm",
+            backend_version=backend_version,
+            agg_gpu_memory_utilization=None,
+            agg_num_gpu_blocks=256,
+        ),
+        workload={"isl": 4000, "osl": 1000},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig": {"k8s_image": f"example/vllm:{backend_version}"}},
+    )
+
+
+def test_custom_template_that_renders_fixed_kv_capacity_is_accepted_on_an_older_version(tmp_path):
+    custom = _custom_vllm_templates(tmp_path)
+    # A custom 0.20.0 template that renders the override, as the bundled 0.20.1 one does.
+    shutil.copy(custom / "cli_args.0.20.1.j2", custom / "cli_args.0.20.0.j2")
+
+    artifacts = generate_from_request(_fixed_capacity_vllm_request("0.20.0"), templates_dir=str(custom))
+
+    assert _cli_flag_value(artifacts["cli_args_agg"], "--num-gpu-blocks-override") == "256"
+
+
+def test_custom_template_without_fixed_kv_capacity_is_rejected_on_a_capable_version(tmp_path):
+    custom = _custom_vllm_templates(tmp_path)
+    template = custom / "cli_args.0.20.1.j2"
+    lines = template.read_text(encoding="utf-8").splitlines(keepends=True)
+    template.write_text("".join(line for line in lines if "num-gpu-blocks-override" not in line), encoding="utf-8")
+    output = tmp_path / "out"
+
+    with pytest.raises(
+        SweeperCandidateError,
+        match=r"agg_num_gpu_blocks requires a vllm template that renders a fixed KV capacity; backend_version "
+        r"'0\.20\.1' selects cli_args\.0\.20\.1\.j2 in .*cli_args_agg has no fixed KV capacity instead of 256",
+    ):
+        generate_from_request(_fixed_capacity_vllm_request("0.20.1"), output_dir=str(output), templates_dir=str(custom))
+    assert not output.exists() or not any(output.iterdir())
+
+
+_SLURM_OVERRIDES = {
+    "SlurmConfig": {
+        "account": "test-account",
+        "partition": "batch",
+        "container_image": "/images/dynamo.sqsh",
+        "benchmark_concurrency": [1, 4],
+    },
+}
+
+
+def _fixed_capacity_slurm_request(backend: str, backend_version: str, output_dir: Path):
+    return from_sweeper_candidate(
+        _agg_candidate(
+            backend=backend,
+            backend_version=backend_version,
+            agg_gpu_memory_utilization=None,
+            agg_num_gpu_blocks=256,
+        ),
+        workload={"isl": 4000, "osl": 1000},
+        deployment_target="slurm",
+        output_dir=str(output_dir),
+        generator_overrides=_SLURM_OVERRIDES,
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+    )
+
+
+@pytest.mark.parametrize(("backend", "backend_version"), [("vllm", "0.20.0"), ("trtllm", "1.3.0rc11")])
+def test_slurm_fixed_kv_capacity_rejects_a_template_that_cannot_render_it(backend, backend_version, tmp_path):
+    # The Slurm bundle has no cli_args_<role> or extra_engine_args_<role>.yaml; the capacity is read from the worker
+    # argv in deployment.json and from <role>_config.yaml instead.
+    output = tmp_path / "out"
+
+    with pytest.raises(SweeperCandidateError, match=rf"agg_num_gpu_blocks requires a {backend} template"):
+        generate_from_request(_fixed_capacity_slurm_request(backend, backend_version, output))
+    assert not output.exists() or not any(output.iterdir())
+
+
+@pytest.mark.parametrize(("backend", "backend_version"), [("vllm", "0.20.1"), ("trtllm", "1.3.0rc14")])
+def test_slurm_fixed_kv_capacity_reaches_the_bundle(backend, backend_version, tmp_path):
+    import json
+
+    output = tmp_path / "out"
+    generate_from_request(_fixed_capacity_slurm_request(backend, backend_version, output))
+
+    if backend == "vllm":
+        workers = json.loads((output / "deployment.json").read_text())["workers"]
+        assert workers
+        for worker in workers:
+            assert _cli_flag_value(shlex.join(worker["argv"]), "--num-gpu-blocks-override") == "256"
+    else:
+        engine_args = yaml.safe_load((output / "agg_config.yaml").read_text())
+        assert engine_args["kv_cache_config"]["max_tokens"] == 16384
+
+
+def _fixed_capacity_target_request(deployment_target: str, backend_version: str, extra_cli_args=()):
+    request = from_sweeper_candidate(
+        _agg_candidate(
+            backend_version=backend_version,
+            agg_gpu_memory_utilization=None,
+            agg_num_gpu_blocks=256,
+            replicas=1,
+            used_gpus=2,
+        ),
+        workload={"isl": 4000, "osl": 1000},
+        deployment_target=deployment_target,
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig": {"k8s_image": f"example/vllm:{backend_version}"}},
+    )
+    if deployment_target != "fpm":
+        return request
+    # FPM launches only in a benchmark mode.
+    role = request.topology.roles["agg"]
+    roles = {
+        **request.topology.roles,
+        "agg": replace(role, extra={**role.extra, "extra_cli_args": ["--benchmark-mode", "agg", *extra_cli_args]}),
+    }
+    return replace(request, topology=replace(request.topology, roles=roles))
+
+
+def _fpm_engine_argv(run_sh: str) -> str:
+    line = next(line for line in run_sh.splitlines() if line.startswith("engine_command=("))
+    return line[len("engine_command=(") : -1]
+
+
+_FIXED_CAPACITY_TARGETS = ["dynamo-python", "llm-d-helm", "llm-d-kustomize", "fpm"]
+
+
+@pytest.mark.parametrize("deployment_target", _FIXED_CAPACITY_TARGETS)
+def test_fixed_kv_capacity_rejects_a_template_that_cannot_render_it_on_every_target(deployment_target, tmp_path):
+    # FPM emits no cli_args_<role>; the capacity is read from the engine argv in run.sh.
+    artifact = "run.sh" if deployment_target == "fpm" else "cli_args_agg"
+    output = tmp_path / "out"
+
+    with pytest.raises(
+        SweeperCandidateError,
+        match=rf"agg_num_gpu_blocks requires a vllm template .* {re.escape(artifact)} has no fixed KV capacity",
+    ):
+        generate_from_request(_fixed_capacity_target_request(deployment_target, "0.20.0"), output_dir=str(output))
+    assert not output.exists() or not any(output.iterdir())
+
+
+@pytest.mark.parametrize("deployment_target", _FIXED_CAPACITY_TARGETS)
+def test_fixed_kv_capacity_reaches_every_target(deployment_target):
+    artifacts = generate_from_request(_fixed_capacity_target_request(deployment_target, "0.20.1"))
+
+    cli_args = _fpm_engine_argv(artifacts["run.sh"]) if deployment_target == "fpm" else artifacts["cli_args_agg"]
+    assert _cli_flag_value(cli_args, "--num-gpu-blocks-override") == "256"
+
+
+@pytest.mark.parametrize("overrides", ["{\n}", "{}"], ids=["multiline", "single-line"])
+def test_fixed_kv_capacity_reads_a_multiline_fpm_engine_command(overrides):
+    # A quoted argument with a newline makes the engine_command assignment span several lines of run.sh.
+    request = _fixed_capacity_target_request("fpm", "0.20.1", ["--hf-overrides", overrides])
+
+    artifacts = generate_from_request(request)
+
+    assert f"--hf-overrides {shlex.quote(overrides)}" in artifacts["run.sh"]
+
+
+def test_fixed_kv_capacity_rejects_an_underscore_override_after_the_rendered_one():
+    # vLLM reads --num_gpu_blocks_override as --num-gpu-blocks-override and keeps the last value.
+    request = _fixed_capacity_target_request("fpm", "0.20.1", ["--num_gpu_blocks_override", "512"])
+
+    with pytest.raises(SweeperCandidateError, match=r"run\.sh has a fixed KV capacity of 512 instead of 256"):
+        generate_from_request(request)
+
+
+def test_fixed_kv_capacity_fails_closed_without_a_role_artifact():
+    request = _fixed_capacity_vllm_request("0.20.1")
+
+    with pytest.raises(
+        SweeperCandidateError,
+        match=r"no rendered artifact carries the agg engine arguments to show a fixed KV capacity of 256",
+    ):
+        require_rendered_fixed_kv_capacity(request, {"k8s_deploy.yaml": ""}, backend_version="0.20.1")
+
+
+@pytest.mark.parametrize(("backend", "backend_version"), _FIXED_CAPACITY_UNRENDERABLE_VERSIONS)
+def test_fractional_kv_capacity_still_lowers_on_older_templates(backend, backend_version):
+    request = from_sweeper_candidate(
+        _agg_candidate(backend=backend, backend_version=backend_version, agg_gpu_memory_utilization=0.85),
+        workload={"isl": 4000, "osl": 1000},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+    )
+
+    extra = request.topology.roles["agg"].extra
+    assert extra["kv_cache_free_gpu_memory_fraction"] == 0.85
+    assert "num_gpu_blocks" not in extra
 
 
 def test_candidate_rejects_conflicting_fixed_and_fractional_kv_capacity():
