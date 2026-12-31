@@ -21,6 +21,8 @@ ADVISORY_JOBS = {"Collector Data / Perf data sanity (informational)"}
 BLOCKING_CONCLUSIONS = {"failure", "timed_out"}
 VALIDATION_GATE = "Full CI Success"
 PUBLICATION_JOB_PREFIX = "Stage Application Wheel ("
+# Lifecycle branches, trusted PR copies, and the merge queue's entries for a lifecycle branch.
+TRUSTED_BRANCH = r"main|release/.+|pull-request/[1-9][0-9]*|gh-readonly-queue/(main|release/.+)/[^/]+"
 
 
 class WatchError(RuntimeError):
@@ -46,7 +48,7 @@ class Target:
             or event["repository"]["full_name"] != repository
             or not all(type(n) is int and n > 0 for n in (target.run_id, target.attempt, target.workflow_id))
             or not re.fullmatch(r"[0-9a-f]{40}", target.sha)
-            or not re.fullmatch(r"main|release/.+|pull-request/[1-9][0-9]*", target.branch)
+            or not re.fullmatch(TRUSTED_BRANCH, target.branch)
         ):
             raise WatchError("Expected an in-progress Full CI attempt on a trusted repository branch")
         return target
@@ -58,7 +60,7 @@ class Target:
             or run.get("workflow_id") != self.workflow_id
             or run.get("path") != WORKFLOW
             or run.get("name") != "Full CI"
-            or run.get("event") not in {"push", "workflow_dispatch"}
+            or run.get("event") not in {"push", "workflow_dispatch", "merge_group"}
             or run.get("head_sha") != self.sha
             or run.get("head_branch") != self.branch
             or (run.get("head_repository") or {}).get("full_name") != self.repository

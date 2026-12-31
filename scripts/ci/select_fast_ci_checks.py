@@ -47,7 +47,7 @@ def select_locks(
     pr_reader: Callable[[str, str], dict] = read_pull_request,
 ) -> tuple[bool, str]:
     event, ref = env.get("GITHUB_EVENT_NAME", ""), env.get("GITHUB_REF", "")
-    if event not in {"pull_request", "push"}:
+    if event not in {"pull_request", "push", "merge_group"}:
         return True, "manual or unknown event: validate every script lock"
     target, base = env.get("TARGET_SHA", ""), env.get("BASE_SHA", "")
     copied_pr = re.fullmatch(r"refs/heads/pull-request/([0-9]+)", ref)
@@ -63,7 +63,8 @@ def select_locks(
         if not SHA.fullmatch(target) or not SHA.fullmatch(base) or base == "0" * 40:
             return True, "comparison commit is missing or invalid"
         # PRs and trusted copies compare the complete PR, including earlier
-        # commits. Lifecycle pushes compare both sides of the whole push.
+        # commits. Lifecycle pushes compare both sides of the whole push, and a
+        # merge queue entry compares with the commit it is applied to.
         separator = "..." if event == "pull_request" or copied_pr else ".."
         result = subprocess.run(
             ["git", "diff", "--name-only", "--no-renames", "-z", f"{base}{separator}{target}", "--"],

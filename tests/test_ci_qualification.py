@@ -250,3 +250,33 @@ def test_required_main_checks_are_additive_and_bound_to_actions():
         "codeowners",
     }
     assert all(c["integration_id"] == 15368 for c in checks["required_status_checks"])
+
+
+def test_merge_queue_payload_is_additive_and_requires_every_entry_to_pass():
+    ruleset = json.loads((ROOT / ".github/merge-queue-main.json").read_text())
+    # A second ruleset: applying it leaves the required-checks rule as it is.
+    assert ruleset["name"] != json.loads((ROOT / ".github/required-main-checks.json").read_text())["name"]
+    assert ruleset["conditions"]["ref_name"] == {"include": ["~DEFAULT_BRANCH"], "exclude": []}
+    assert ruleset["bypass_actors"] == []
+    (rule,) = ruleset["rules"]
+    assert rule["type"] == "merge_queue"
+    queue = rule["parameters"]
+    # GitHub requires all seven parameters.
+    assert set(queue) == {
+        "merge_method",
+        "grouping_strategy",
+        "max_entries_to_build",
+        "min_entries_to_merge",
+        "max_entries_to_merge",
+        "min_entries_to_merge_wait_minutes",
+        "check_response_timeout_minutes",
+    }
+    # The repository allows squash merges only. ALLGREEN merges an entry only
+    # after its own checks pass; HEADGREEN would let a failing entry ride in
+    # with a passing one behind it.
+    assert queue["merge_method"] == "SQUASH"
+    assert queue["grouping_strategy"] == "ALLGREEN"
+    assert queue["min_entries_to_merge"] == 1 and queue["min_entries_to_merge_wait_minutes"] == 0
+    assert 1 <= queue["max_entries_to_merge"] <= queue["max_entries_to_build"] <= 100
+    # Longer than a complete Full CI run, within GitHub's 360-minute limit.
+    assert 45 <= queue["check_response_timeout_minutes"] <= 360
