@@ -1650,8 +1650,9 @@ formal run. Allow about 2 seconds per formal point when measuring power.
 
 `validate-fpm` reads local timing tables with schema 6, 7, or 8. The native replay loader supports all three.
 Published FPM library staging supports schema 6 or 7. For the replayed cell, `context_extent` reports the longest
-context measured for one request. That cell has the
-system, backend, version and native identity of the profile deployment, including its execution suffix and DCP.
+context measured for one request. The report matches the deployment system, backend, version, and native cell
+identity, including its execution suffix. Guided onboarding has no DCP field, so the report excludes rows with a
+non-null `dcp` value.
 For a cap-aware schema-8 table, the extent uses only the baseline rows that default-power replay uses.
 If the profile deployment or its timing table is missing, the report records the extent as `unavailable`. The report
 also uses `unavailable` for an unreadable table, an invalid schema, or invalid latency values. The `reaches_context`
