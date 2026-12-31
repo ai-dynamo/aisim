@@ -188,9 +188,9 @@ impl Glm53AttentionTable {
         }
     }
 
-    /// Exact system/backend/version primary only (family-first or legacy
-    /// layout). Declared donors, earlier siblings and cross-backend fill are
-    /// never consulted for GLM attention.
+    /// Use only the primary for this system, backend and version. The live
+    /// resolver requires family-first data and rejects backend-first operation
+    /// tables. GLM attention never uses donors, siblings or cross-backend fill.
     pub fn with_sources(data_root: &Path, resolver: &SourceResolver) -> Result<Self, AicError> {
         let primary = resolver
             .prioritized_sources_for(BASENAME, data_root)?

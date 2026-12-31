@@ -39,6 +39,73 @@ python/aisim/src/aisim_core/systems/data/
     reuse.yaml                  # only when reuse is declared
 ```
 
+The SDK reads operation tables only from `<system>/<family>/<backend>/<version>/`. From a
+`<system>/<backend>/<version>/` directory only the whole-forward FPM table
+(`fpm_forward_perf.parquet`, with its metadata) is read. AISim 0.15.0 is the last release
+that reads operation tables (`<table>_perf.parquet`, `<table>_perf.txt`) and their
+`collection_meta.yaml` and `reuse.yaml` from `<system>/<backend>/<version>/`, and the last
+that reads the `INCOMPLETE.txt` and `SHARED_LAYER_REUSE.txt` marker files. A data root that
+still has one of these fails with an error that names the directory; it is not read and not
+skipped, so another root or version cannot answer in its place.
+
+The Python SDK and the native source report raise `RetiredPerfDataLayoutError`
+(a `ValueError` subclass). Rust reports `InvalidPerfData`, which stops estimator
+fallback. `RustForwardPassPerfModel.best_available` exposes that error to Python
+as a plain `ValueError` with the directory and migration instructions.
+
+FPM publication checks all backend-first versions of the selected serving backend for
+operation data and retired markers. It checks family directories for retired markers
+at the requested backend and version. This also applies to an explicit `--fpm-database-root`.
+Only the curated root requires a family with complete measurements. Publication does not
+validate the whole root: version discovery can reject markers at other versions, and the
+SDK checks communication data under `nccl` and `oneccl` separately.
+
+The prediction regression grid's directory scan and the chart tool's changed-file
+filter still recognize backend-first paths. Both skip directories with a partial
+table in `collection_meta.yaml`. Only when that file is absent does `INCOMPLETE.txt`
+cause them to skip a directory. `SHARED_LAYER_REUSE.txt` alone does not mark a
+directory partial. The grid also omits directories containing only metadata.
+Discovery is not runtime validation: `--versions all` can list a version that the
+SDK rejects. The grid's default `--versions latest` also consults the SDK and can
+fail during version selection. Migrate the root before replay.
+
+### Migrating an old data root
+
+Stop writers and keep an untouched backup of the entire root. Use a separate Git-tracked
+working copy (`DATA`) containing just the legacy operation tables and markers. Leave out
+`fpm_forward_perf.parquet`, `fpm_forward_perf.metadata.json` and `.fpm_forward_perf.lock`:
+the layout tool rejects all three. If they share a directory with operation tables, include
+those operation tables in `DATA`.
+
+1. Save backend-level `collection_meta.yaml` and `reuse.yaml` separately by system, backend
+   and version. For a partially migrated tree, restore the pre-migration snapshot if possible.
+   Otherwise keep existing family directories separate until step 3. The tool cannot infer
+   marker scope from the remaining tables alone: set mixed-tree markers aside and use the
+   original collection records to identify their target families. Stop if scope is uncertain.
+2. Run [`migrate_family_layout.py`](../../../python/aisim/tools/perf_database/migrate_family_layout.py)
+   with `--data-root DATA --manifest M` to review the moves and any proposed marker drops.
+   Run again with `--data-root DATA --execute`, then `--data-root DATA --verify --manifest M`
+   to compare table counts.
+3. Merge back any existing family directories without overwriting files. Place any saved
+   markers in each confirmed family version directory. Split the saved sidecars by table
+   stem using `families[].op_files` in `collector/op_backend_catalog.yaml`.
+   In each `<system>/<family>/<backend>/<version>/`,
+   restore only that family's `tables` records, preserving partial status, runtime and
+   provenance. Route each `reuse` entry by its `table` even if the table exists only in
+   the donor version. Preserve `from_version`, `reason` and `approved_by`. Keep schema
+   versions intact. Stop for review if a mapping is ambiguous or a marker conversion
+   would overwrite an existing sidecar. Commit the converted tree in the working copy,
+   including all restored directories, markers and sidecars. The marker tool uses
+   `git rm` and cannot remove untracked markers.
+4. Review the plan from [`migrate_markers.py`](../../../python/aisim/tools/perf_database/migrate_markers.py)
+   with `--data-root DATA` before adding `--execute`. Check the converted tree with
+   `--data-root DATA --verify` and compare the restored records with the originals.
+   If conversion fails, start again from a clean copy of the step 3 commit.
+5. After both verifiers pass, copy each saved `fpm_forward_perf.parquet` and its matching
+   `fpm_forward_perf.metadata.json` back to the original `<system>/<backend>/<version>/`
+   path in the converted tree. Do not copy the lock file. Compare every pair byte for byte
+   with the backup and check the SDK can load the converted data before switching roots.
+
 `collector/<backend>/registry.py` names runnable operations; `PerfFile` names
 tables; `collector/op_backend_catalog.yaml` maps tables to management families.
 `collector/framework_manifest.yaml` resolves each producing framework/family to

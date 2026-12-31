@@ -277,13 +277,11 @@ def _has_stock_gemma4_collection(
     else:
         return False
     for root, paths in catalogs:
-        cells = [
-            directory
-            for directory, data_dir in paths
-            if not perf_database._version_dir_unusable_for_request(
-                directory, data_dir, strict=strict, cache_collection_meta=database is not None
+        cells = [directory for directory, _data_dir in paths]
+        for directory in cells:
+            perf_database._check_version_dir_for_request(
+                directory, strict=strict, cache_collection_meta=database is not None
             )
-        ]
         if not cells:
             continue
         spec = database.system_spec if database is not None else perf_database.load_system_spec(system, [root])

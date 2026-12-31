@@ -67,7 +67,7 @@ from aisim_core.sdk.models.helpers import (
     resolve_trtllm_mla_compute,
 )
 from aisim_core.sdk.operations import FPMForwardOp
-from aisim_core.sdk.operations.base import Operation
+from aisim_core.sdk.operations.base import Operation, RetiredPerfDataLayoutError
 from aisim_core.sdk.perf_database import load_system_spec
 
 PerOpValue = tuple[str, float, float, str]
@@ -1423,6 +1423,9 @@ def _maybe_load_database(
         # missing system data. Keep that absence so the serialized policy below
         # reaches Rust, whose reload produces the authoritative input error.
         return database
+    except RetiredPerfDataLayoutError:
+        # A rejected root is not an absent view, even without an explicit policy.
+        raise
     except Exception:
         if explicit_policy:
             raise

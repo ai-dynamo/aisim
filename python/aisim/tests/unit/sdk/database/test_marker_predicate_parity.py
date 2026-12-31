@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Cross-copy consistency for the "is this version dir partial/incomplete"
-predicate (Collector V3 design §5/§6.3: ``collection_meta.yaml`` status:partial,
-``INCOMPLETE.txt`` as the legacy fallback).
+predicate (Collector V3 design §5/§6.3: ``collection_meta.yaml`` status:partial).
 
 This predicate exists in FOUR independent copies (AIC-1502 PR3 Task 2 review):
 
@@ -13,7 +12,11 @@ This predicate exists in FOUR independent copies (AIC-1502 PR3 Task 2 review):
 - tool:      ``tools.prediction_regression_gate.grid._dir_is_incomplete()``
 - tool:      ``tools.sanity_check.create_charts._dir_is_incomplete()``
 
-For four of the five fixtures below all four copies must agree exactly. The
+For three of the five fixtures below all four copies must agree exactly. The
+fourth fixture (the retired ``INCOMPLETE.txt`` marker without a sidecar) is
+where the SDK and the tools part: the two tool copies still skip such a
+directory, while the SDK no longer reads the file as a veto and rejects the
+directory (``RetiredPerfDataLayoutError``). The
 fifth fixture (malformed ``collection_meta.yaml``) is the one DOCUMENTED,
 DELIBERATE divergence: the canonical loader and both tool copies raise
 ``ValueError`` naming the file (fail loudly — this is authored data, a bad
@@ -36,7 +39,7 @@ import pytest
 from tools.prediction_regression_gate import grid as _grid
 
 from aisim_core.sdk.operations.base import _version_dir_is_partial
-from aisim_core.sdk.perf_database import _version_dir_state
+from aisim_core.sdk.perf_database import RetiredPerfDataLayoutError, _version_dir_state
 
 pytestmark = pytest.mark.unit
 
@@ -86,8 +89,8 @@ def _make_valid_clean(version_dir: Path) -> None:
     _write(version_dir, "collection_meta.yaml", "tables:\n  gemm_perf:\n    status: complete\n")
 
 
-def _make_legacy_incomplete_txt(version_dir: Path) -> None:
-    # No collection_meta.yaml at all; only the legacy marker.
+def _make_retired_incomplete_txt(version_dir: Path) -> None:
+    # No collection_meta.yaml at all; only the retired marker.
     version_dir.mkdir(parents=True, exist_ok=True)
     (version_dir / "INCOMPLETE.txt").write_text("", encoding="utf-8")
 
@@ -100,7 +103,6 @@ def _make_missing_everything(version_dir: Path) -> None:
 AGREED_CASES = {
     "valid_partial": (_make_valid_partial, True),
     "valid_clean": (_make_valid_clean, False),
-    "missing_collection_meta_legacy_incomplete_txt": (_make_legacy_incomplete_txt, True),
     "missing_everything": (_make_missing_everything, False),
 }
 
@@ -113,6 +115,21 @@ def test_all_four_copies_agree(case_name, predicates, tmp_path):
 
     for copy_name, predicate in predicates.items():
         assert predicate(str(version_dir)) is expected, f"{copy_name} disagreed for case {case_name!r}"
+
+
+# --- Fixture: the retired INCOMPLETE.txt marker ------------------------------
+
+
+def test_retired_incomplete_txt_is_rejected_by_the_sdk_and_skipped_by_the_tools(predicates, tmp_path):
+    version_dir = tmp_path / "h200_sxm" / "gemm" / "sglang" / "0.5.12"
+    _make_retired_incomplete_txt(version_dir)
+
+    with pytest.raises(RetiredPerfDataLayoutError, match=r"0\.5\.12: INCOMPLETE\.txt is a retired marker file"):
+        predicates["canonical"](str(version_dir))
+    # The hot-path copy reads only the sidecar; rejecting is the admission layer's job.
+    assert predicates["base_lenient"](str(version_dir)) is False
+    for copy_name in ("grid_tool", "create_charts_tool"):
+        assert predicates[copy_name](str(version_dir)) is True, copy_name
 
 
 # --- Fixture: malformed collection_meta.yaml — the one documented divergence -

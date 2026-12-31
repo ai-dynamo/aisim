@@ -129,11 +129,11 @@ class TestDatabaseCache:
         monkeypatch.setattr(PerfDatabase, "__init__", counting_init)
 
         # Real synthetic tree: <system>.yaml pointing at data/<system>, with a
-        # legacy-layout backend/version dir holding a stub perf file so the
+        # family/backend/version dir holding a stub perf file so the
         # declaration check (os.listdir/os.path.isdir) finds real directories.
         for system in ("sys1", "sys2"):
             (tmp_path / f"{system}.yaml").write_text(f"data_dir: data/{system}\n", encoding="utf-8")
-            version_dir = tmp_path / "data" / system / "backend1" / "v1"
+            version_dir = tmp_path / "data" / system / "gemm" / "backend1" / "v1"
             version_dir.mkdir(parents=True)
             (version_dir / "gemm_perf.parquet").write_bytes(b"PAR1stub")
 

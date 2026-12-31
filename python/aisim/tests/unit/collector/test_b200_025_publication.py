@@ -23,7 +23,7 @@ def test_published_025_metadata_loads_and_is_discoverable():
     assert len(sidecars) == 10
     for path in sidecars:
         meta = _load_collection_meta_yaml(str(path))
-        assert _database_version_dir_is_declared(str(path.parent), data_dir=str(DATA))
+        assert _database_version_dir_is_declared(str(path.parent))
         assert meta["runtime"]["version"] == "0.25.0"
         assert "source_commit" not in meta["runtime"]
         for table, entry in meta["tables"].items():

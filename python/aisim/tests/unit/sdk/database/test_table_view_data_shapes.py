@@ -9,8 +9,8 @@ the shipped parquet files; what such a replay cannot see is how the folds
 treat data shapes the retired Python parsers tolerated but the collector
 never ships: null cells, DOUBLE-typed
 integer columns (a single null upcasts a pandas column), NaN sentinels,
-negative collector-bug keys, and legacy ``INCOMPLETE.txt`` vetoes. Each test
-here pins one such contract to the retired parser's exact behavior
+negative collector-bug keys, and retired ``INCOMPLETE.txt`` marker files. Each
+test here pins one such contract to the retired parser's exact behavior
 (see the per-fold comments in ``perf_database/table_view.rs``):
 
 * null cells in PLAIN-STRING key columns keep the row keyed under ``""``
@@ -26,9 +26,10 @@ here pins one such contract to the retired parser's exact behavior
   fails loudly and a DOUBLE cell loads its true value.
 * the moe_comm-family lenient power/latency readers are storage-agnostic:
   an INT64 watts/latency column is a value, not null.
-* the legacy ``INCOMPLETE.txt`` whole-dir veto applies to the self-resolved
-  views (megamoe family walk, NCCL/OneCCL comm roots) exactly like
-  ``resolve_op_data_path`` / ``_build_op_sources`` applied it.
+* a retired ``INCOMPLETE.txt`` marker file is an error for the self-resolved
+  views (megamoe family walk, NCCL/OneCCL comm roots), as it is for the views
+  the source resolver serves. This one is not the retired parser's behavior:
+  it skipped such a directory, and the views answered ``None``.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ import pytest
 import yaml
 
 from aisim_core.sdk import common
+from aisim_core.sdk.errors import PerfDataNotAvailableError
 from aisim_core.sdk.perf_database import PerfDatabase
 
 pytestmark = pytest.mark.unit
@@ -304,8 +306,8 @@ def test_integer_power_and_latency_columns_load_for_moe_a2a(systems_root: Path) 
 
 
 # ---------------------------------------------------------------------------
-# Legacy INCOMPLETE.txt vetoes on the self-resolved views (round-2 gap:
-# the round-1 veto test covers only map-resolved views)
+# Retired INCOMPLETE.txt marker files on the self-resolved views (the
+# source-resolver tests cover only the views the resolver serves)
 # ---------------------------------------------------------------------------
 
 
@@ -330,10 +332,20 @@ _MEGAMOE_COLUMNS = {
 }
 
 
-def test_incomplete_family_dir_vetoes_megamoe_view(systems_root: Path) -> None:
-    """The retired loader resolved megamoe through resolve_op_data_path,
-    whose family walk skips a legacy-INCOMPLETE dir — the view must answer
-    None there, never serve the vetoed rows."""
+def _assert_retired_marker_error(excinfo: pytest.ExceptionInfo, version_dir: Path) -> None:
+    message = str(excinfo.value)
+    assert f"{version_dir}: INCOMPLETE.txt is a retired marker file" in message
+    assert "collection_meta.yaml" in message
+    # Invalid data, not missing data: a caller that skips or estimates a
+    # missing table must not treat this one as missing.
+    assert not isinstance(excinfo.value, PerfDataNotAvailableError)
+
+
+def test_retired_marker_in_family_dir_fails_megamoe_view(systems_root: Path) -> None:
+    """The megamoe view resolves its table through the family walk, not the
+    source resolver. A retired marker file next to the table used to make the
+    walk skip the directory; now the view must fail, never serve the rows as
+    if the marker were absent."""
     _write_parquet(
         systems_root,
         "data/h100_sxm/dsv4/sglang/0.5.16/dsv4_megamoe_module_perf.parquet",
@@ -342,17 +354,20 @@ def test_incomplete_family_dir_vetoes_megamoe_view(systems_root: Path) -> None:
     db = _build_db(systems_root, backend="sglang", version="0.5.16")
     assert _fetch(db, "_dsv4_megamoe_module_data") is not None  # positive control
 
-    (systems_root / "data/h100_sxm/dsv4/sglang/0.5.16/INCOMPLETE.txt").write_bytes(b"partial collection\n")
+    version_dir = systems_root / "data/h100_sxm/dsv4/sglang/0.5.16"
+    (version_dir / "INCOMPLETE.txt").write_bytes(b"partial collection\n")
     from aisim_core.sdk.operations.base import clear_all_op_caches
 
     clear_all_op_caches()  # drop the memoized probe spec so sources re-resolve
-    assert _fetch(db, "_dsv4_megamoe_module_data") is None
+    with pytest.raises(ValueError) as excinfo:
+        _fetch(db, "_dsv4_megamoe_module_data")
+    _assert_retired_marker_error(excinfo, version_dir)
 
 
-def test_incomplete_comm_dir_vetoes_nccl_view(systems_root: Path) -> None:
-    """_build_op_sources refused an existing comm primary under the legacy
-    INCOMPLETE veto ("Not admitting primary source"), leaving _nccl_data
-    None; the view must reproduce that, never serve the vetoed rows."""
+def test_retired_marker_in_comm_dir_fails_nccl_view(systems_root: Path) -> None:
+    """The NCCL view reads the comm directory the load resolved. A retired
+    marker file there used to leave the view without sources; now the load
+    must fail, never serve the rows as if the marker were absent."""
     _write_parquet(
         systems_root,
         "data/h100_sxm/comm/nccl/2.26.2/nccl_perf.parquet",
@@ -368,11 +383,14 @@ def test_incomplete_comm_dir_vetoes_nccl_view(systems_root: Path) -> None:
     loaded = _fetch(db, "_nccl_data")
     assert loaded[common.CommQuantMode.half]["all_reduce"][8][1048576]["latency"] == pytest.approx(0.3)
 
-    (systems_root / "data/h100_sxm/comm/nccl/2.26.2/INCOMPLETE.txt").write_bytes(b"partial collection\n")
+    version_dir = systems_root / "data/h100_sxm/comm/nccl/2.26.2"
+    (version_dir / "INCOMPLETE.txt").write_bytes(b"partial collection\n")
     from aisim_core.sdk.operations.base import clear_all_op_caches
 
     clear_all_op_caches()
-    assert _fetch(db, "_nccl_data") is None
+    with pytest.raises(ValueError) as excinfo:
+        _fetch(db, "_nccl_data")
+    _assert_retired_marker_error(excinfo, version_dir)
 
 
 # ---------------------------------------------------------------------------

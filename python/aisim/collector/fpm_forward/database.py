@@ -21,6 +21,13 @@ import yaml
 from aisim.fpm_contract import FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION, FPM_RESOLVED_CONFIG_GLOB
 from aisim_core.decoder_config import decoder_config_key
 from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
+from aisim_core.sdk.operations.base import (
+    _backend_first_dir_holds_op_data,
+    _reject_backend_first_op_data,
+    _reject_retired_markers,
+    _retired_layout_error,
+)
+from aisim_core.sdk.perf_database import KNOWN_BACKEND_DIRS, _database_version_dir_has_perf_files
 
 from . import sglang_native_fpm
 from .capabilities import GENERIC_RUNTIME_TEMPLATE_ID
@@ -1054,23 +1061,8 @@ def _curated_systems_root() -> Path:
     return Path(os.fspath(resources.files("aisim_core") / "systems" / "data"))
 
 
-# The SDK's reuse/partial markers declare a version without holding measured
-# data; a version dir counts as measured evidence only when it holds at least
-# one real perf file beyond these (mirrors perf_database's marker set).
-_CURATED_VERSION_MARKER_FILES = frozenset(
-    {"reuse.yaml", "SHARED_LAYER_REUSE.txt", "collection_meta.yaml", "INCOMPLETE.txt"}
-)
-
-
 def _family_version_dir_is_partial(version_dir: Path) -> bool:
-    """Mirror the SDK's partial veto (_database_version_dir_is_declared): a
-    version dir mid-collection — any table with status partial, or the legacy
-    INCOMPLETE marker — is undeclared to version discovery no matter how many
-    perf files it holds, so it must not count as curated evidence either. An
-    unreadable collection_meta.yaml fails closed: declaredness cannot be
-    proven from it."""
-    if (version_dir / "INCOMPLETE.txt").is_file():
-        return True
+    """Curated publication excludes partial collections and unreadable metadata."""
     meta_path = version_dir / "collection_meta.yaml"
     if not meta_path.is_file():
         return False
@@ -1084,33 +1076,20 @@ def _family_version_dir_is_partial(version_dir: Path) -> bool:
     return any(isinstance(table, dict) and table.get("status") == "partial" for table in tables.values())
 
 
-def _version_has_curated_measurements(systems_root: Path, system: str, backend: str, version: str) -> bool:
-    """True when an existing curated family dir holds measured data for version.
-
-    The SDK's version discovery treats ANY populated version directory under
-    the curated tree as a declared database version, so materializing
-    <system>/<backend>/<version> for a version nothing else declares would
-    make get_latest_database_version return a dataless version and poison
-    every later default-version resolution for this system. Evidence therefore
-    mirrors the SDK's own declaredness: dot-prefixed dirs are invisible to
-    discovery, marker files declare without measuring, and partial
-    (mid-collection) dirs are vetoed outright — so marker-only and
-    partial-only versions stay excluded from default-version resolution
-    exactly as they were before an FPM publication.
-    """
-    system_dir = systems_root / system
+def _checked_family_dirs(system_dir: Path, backend: str, version: str) -> list[Path]:
+    """Check every family for retired markers before considering any measurements."""
+    directories = []
     if not system_dir.is_dir():
-        return False
+        return directories
     for family_dir in system_dir.iterdir():
-        if family_dir.name.startswith("."):
+        if family_dir.name.startswith(".") or family_dir.name in KNOWN_BACKEND_DIRS:
             continue
         candidate = family_dir / backend / version
-        if not candidate.is_dir() or _family_version_dir_is_partial(candidate):
+        if not candidate.is_dir():
             continue
-        for entry in candidate.iterdir():
-            if entry.is_file() and not entry.name.startswith(".") and entry.name not in _CURATED_VERSION_MARKER_FILES:
-                return True
-    return False
+        _reject_retired_markers(str(candidate))
+        directories.append(candidate)
+    return directories
 
 
 @contextmanager
@@ -1178,11 +1157,19 @@ def write_formal_database(
     curated_root = systems_root is None
     if systems_root is None:
         systems_root = _curated_systems_root()
-    # The FPM parquet's agreed consumer location is <system>/<backend>/<version>
-    # (the fpm forward-model loader reads exactly this path); the guard below
-    # keeps that from introducing versions the curated tree does not measure.
-    destination = systems_root / plan.system / plan.backend / version
-    if curated_root and not _version_has_curated_measurements(systems_root, plan.system, plan.backend, version):
+    # Check the selected serving backend's layout even for an explicit FPM destination.
+    system_dir = systems_root / plan.system
+    destination = system_dir / plan.backend / version
+    _reject_retired_markers(str(destination))
+    if _backend_first_dir_holds_op_data(str(destination)):
+        raise _retired_layout_error(str(destination), str(system_dir), plan.backend)
+    # Backend-first operation data in any discoverable version prevents loading this backend.
+    _reject_backend_first_op_data(str(system_dir), plan.backend)
+    families = _checked_family_dirs(system_dir, plan.backend, version)
+    if curated_root and not any(
+        not _family_version_dir_is_partial(path) and _database_version_dir_has_perf_files(str(path))
+        for path in families
+    ):
         raise ValueError(
             f"pod-reported backend_version {version!r} is not a curated AIC database version for "
             f"{plan.system}/{plan.backend}: no <family>/{plan.backend}/{version} directory with "
