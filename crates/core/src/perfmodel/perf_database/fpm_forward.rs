@@ -276,6 +276,8 @@ pub struct FpmForwardCell {
     /// Direct timing curves `(batch, KV) -> (prefill tokens -> latency)`.
     /// Fake-fallback rows are excluded even when the legacy table heals them.
     pub direct_prefill: BTreeMap<(u32, u32), BTreeMap<u32, f64>>,
+    /// Inclusive vLLM prefill CUDA Graph limit declared by the profile sidecar.
+    pub(crate) prefill_cuda_graph_max_tokens: Option<u32>,
     /// Token-major view of `direct_prefill`: `(batch, prefill tokens) ->
     /// (KV -> latency)`. Built once, on the first KV-first fallback query.
     direct_prefill_by_tokens: OnceLock<BTreeMap<(u32, u32), BTreeMap<u32, f64>>>,
@@ -602,6 +604,7 @@ struct SidecarContract {
     measurement_policy: MeasurementPolicy,
     selector_dcp: Option<Option<u32>>,
     tgp_limits: Option<FpmTgpLimits>,
+    prefill_cuda_graph_max_tokens: Option<u32>,
 }
 fn validate_sidecar(
     metadata_path: &Path,
@@ -813,12 +816,31 @@ fn validate_sidecar(
         }
         (_, None) => None,
     };
+    let prefill_cuda_graph_max_tokens = metadata
+        .get("prefill_cuda_graph_max_tokens")
+        .map(|value| {
+            if backend != "vllm" {
+                return Err(structural(
+                    "FPM prefill_cuda_graph_max_tokens requires backend=vllm".into(),
+                ));
+            }
+            json_uint(Some(value))
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|&value| value > 0)
+                .ok_or_else(|| {
+                    structural(
+                        "FPM prefill_cuda_graph_max_tokens must be a positive integer".into(),
+                    )
+                })
+        })
+        .transpose()?;
     Ok(SidecarContract {
         schema_version: schema_version.unwrap(),
         row_count: json_uint(metadata.get("row_count")),
         measurement_policy,
         selector_dcp,
         tgp_limits,
+        prefill_cuda_graph_max_tokens,
     })
 }
 
@@ -1587,6 +1609,7 @@ fn load_pair(
                 decode_rungs: Vec::new(),
                 decode_curve_bounds: BTreeMap::new(),
                 direct_prefill: BTreeMap::new(),
+                prefill_cuda_graph_max_tokens: sidecar.prefill_cuda_graph_max_tokens,
                 direct_prefill_by_tokens: OnceLock::new(),
                 direct_decode: BTreeMap::new(),
                 direct_decode_rungs: Vec::new(),

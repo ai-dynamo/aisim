@@ -393,6 +393,16 @@ Direct prefill first uses an exact measurement or interpolates new-token counts 
 
 Both orders stay within measured bounds at the same batch size and selected cell. Neither uses SOL, synthetic `fake_fallback` rows, or extrapolation. The fallback is part of `method: direct` and needs no extra setting; decode interpolation is unchanged. Detailed evidence reports `cross_kv_interpolation` for the usual token-first order and `kv_first_interpolation` for the fallback, with weights flattened to original measurements. Additional query coverage does not establish interpolation accuracy or matching CUDA graph execution regimes.
 
+A vLLM profile measured with a fixed prefill CUDA Graph limit can declare it
+in its parquet sidecar as `prefill_cuda_graph_max_tokens`, a positive integer.
+Use the inclusive limit from the measured serving configuration. With
+`method: direct`, both interpolation orders use only measurements on the
+query's side of that limit. Exact rows still resolve, and a query with missing
+same-regime support returns unsupported coverage. For mixed steps, the limit
+applies to the `P + B` token coordinate. Profiles that omit the field keep
+their existing lookup behavior. Use `method: direct` with a profile that
+declares this boundary.
+
 Readiness is phase-specific: prefill needs real prefill rows, decode needs real
 decode rows, and aggregated needs both. A ready table still can lack an individual
 query's measured domain. Missing timing and pending [resource memory](../memory.md)
