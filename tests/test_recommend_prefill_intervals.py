@@ -62,7 +62,7 @@ def config(monkeypatch, supervised_child_budget):
     }
 
 
-@pytest.mark.parametrize("algorithm", ["random", "bayesian"])
+@pytest.mark.parametrize("algorithm", ["random", "vizier"])
 def test_interval_candidates_replay_only_on_matching_aggregate_dp(config, algorithm):
     expected = {
         ("vllm", 1, 1, 0),

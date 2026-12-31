@@ -21,6 +21,7 @@ from .common import (
     OptimizerConfig,
     StrictModel,
     load_config_with_text,
+    warn_old_search_algorithm,
 )
 from .engine import EnginePredictionConfig, EngineRecommendationConfig, has_afd, require_native_vl_parallelism
 from .traffic import (
@@ -183,6 +184,7 @@ class CoreRecommendationConfig(StrictModel):
         raw = _read_config_file(path, "recommend")
         config = cls.model_validate(raw)
         warn_old_keys(raw, "recommend", source=path)
+        warn_old_search_algorithm(raw, "optimizer", source=path)
         return config
 
 

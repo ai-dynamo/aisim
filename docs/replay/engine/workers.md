@@ -848,7 +848,8 @@ For `recommend`, set `workers.aggregated.scheduler.prefill_decode_interval` to a
 nonnegative integer or a list under `choices`. Only aggregated SGLang candidates
 with `attention_data > 1` use this domain. DP1 and disaggregated candidates use 0.
 A mixed-backend search can declare both intervals under the same aggregated worker.
-The optimizer visits each eligible backend and interval in turn while searching its other settings.
+The optimizer searches the backend and interval together with the other settings; `random` and `vizier`
+visit each eligible combination in turn.
 
 `prefill_decode_interval: N` blocks new prefill and prefill-chunk continuation
 for the next `N` scheduler rounds after a round that ran prefill (an EXTEND

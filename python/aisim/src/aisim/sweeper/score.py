@@ -243,6 +243,25 @@ def aggregate_sla_violations(
     return tuple(violations)
 
 
+def sla_excess(
+    report: Mapping[str, float], sla: SLATarget | None, constraints: Sequence[MetricConstraint] = ()
+) -> float | None:
+    """How far a report is from its strict limits: the log of the worst metric over its limit.
+
+    0 or less meets every limit. ``None`` means that a limited metric or its limit is missing or not positive.
+    """
+    pairs = [(report.get(item.metric.report_key), item.threshold, item.operator) for item in constraints]
+    if sla is not None:
+        limits = {"mean_ttft_ms": sla.ttft_ms, "mean_tpot_ms": sla.itl_ms, "mean_e2e_latency_ms": sla.e2e_ms}
+        pairs += [(report.get(name), limit, "lte") for name, limit in limits.items() if limit is not None]
+    excess = []
+    for value, limit, operator in pairs:
+        if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0 or limit <= 0:
+            return None
+        excess.append(math.log(value / limit) if operator == "lte" else math.log(limit / value))
+    return max(excess, default=None)
+
+
 def meets_aggregate_sla(
     report: Mapping[str, float],
     sla: SLATarget,

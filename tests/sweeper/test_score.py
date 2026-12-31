@@ -7,7 +7,7 @@ import math
 
 import pytest
 
-from aisim.aiperf_metrics import AIPerfMetric
+from aisim.aiperf_metrics import AIPerfMetric, MetricConstraint
 from aisim.sweeper.config import (
     Candidate,
     OptimizationGoal,
@@ -26,6 +26,7 @@ from aisim.sweeper.score import (
     pareto_front,
     rank,
     score_report,
+    sla_excess,
 )
 
 # A representative trace_report (the keys the merged replay emits). duration_ms=0.5h
@@ -492,3 +493,19 @@ def test_strict_sla_filters_before_pareto_dominance():
     assert analyze_candidates([violating, compliant], strict_goal) == [compliant]
     default_goal = strict_goal.model_copy(update={"strict_sla": False})
     assert analyze_candidates([violating, compliant], default_goal) == [violating]
+
+
+def test_sla_excess_is_the_worst_log_ratio_to_a_limit():
+    sla = SLATarget(ttft_ms=100, itl_ms=10)
+    report = {"mean_ttft_ms": 50.0, "mean_tpot_ms": 20.0, "mean_e2e_latency_ms": 9000.0}
+    assert sla_excess(report, sla) == pytest.approx(math.log(2))
+    assert sla_excess({**report, "mean_tpot_ms": 10.0}, sla) == 0
+    assert sla_excess({**report, "mean_tpot_ms": 5.0}, sla) == pytest.approx(math.log(0.5))
+    for missing in (None, 0.0, math.nan):
+        assert sla_excess({**report, "mean_tpot_ms": missing}, sla) is None
+    assert sla_excess(report, None) is None
+
+    metric = AIPerfMetric("request_latency.p95")
+    for operator, expected in (("lte", math.log(3)), ("gte", math.log(1 / 3))):
+        constraint = MetricConstraint(metric=metric, operator=operator, threshold=100.0)
+        assert sla_excess({metric.report_key: 300.0}, None, [constraint]) == pytest.approx(expected)

@@ -86,6 +86,12 @@ search = [
     # Retain the validated checkpoint runtime without newer cloud-client dependencies.
     "orbax-checkpoint==0.11.5",
     "tfp-nightly[jax]==0.26.0.dev20260626",
+    "optuna>=5.1,<5.2",
+]
+# Only `optimizer.algorithm: optuna`, without the JAX/Vizier stack of `search`.
+optuna = [
+    # The sampler replaces TPESampler's internal candidate estimator, so accept patch releases only.
+    "optuna>=5.1,<5.2",
 ]
 
 dev = [

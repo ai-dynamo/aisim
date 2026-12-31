@@ -292,14 +292,15 @@ for [deployment generation](deployment-generation.md#3-render-the-selected-candi
 - **optimizer selection** — the historical SDK path (`sweep.max_trials: null`)
   creates round-based Vizier studies. Its default algorithm is `DEFAULT`, subject
   to the [algorithm override](search-space.md#sampler-algorithm-override).
-  When `sweep.max_trials` is set, `sweep.algorithm` selects the seeded Bayesian
-  or random sampler. A finite branch whose size bound fits in its initial batch
-  allocation and trial budget uses sampling without replacement even with `bayesian`; see
+  When `sweep.max_trials` is set, `sweep.algorithm` selects `pool_gp` (default),
+  `optuna`, `vizier` or `random`. A finite branch whose size bound fits in its initial batch
+  allocation and trial budget uses sampling without replacement with any of them; see
   [optimizer controls](search-space.md#optimizer-controls). Larger or continuous
   branches keep adaptive search. The unified CLI always supplies this total-trial budget
-  from `optimizer.max_trials`; `optimizer.algorithm` selects `bayesian` or
-  `random`. Do not assume every CLI study uses Vizier's embedded `DEFAULT`
-  designer. For Pareto, samplers receive every objective and its direction.
+  from `optimizer.max_trials` and the algorithm from `optimizer.algorithm`; it never uses
+  Vizier's embedded `DEFAULT` designer. For Pareto, samplers receive every objective and its
+  direction. `pool_gp` maximizes hypervolume gain for two objectives and randomly weighted
+  improvement for three or more.
 
 - **front** — `score.pareto_front` returns the **non-dominated** subset after optional
   strict aggregate SLA filtering.
@@ -311,8 +312,8 @@ for [deployment generation](deployment-generation.md#3-render-the-selected-candi
   every scalar goal except `min_gpus`, which uses the constrained GPU-count ordering above.
 
 - **swept load dimension** — `workload.concurrency` is always one fixed in-flight cap.
-  A Pareto workload may instead set `kv_load_ratio: [min, max]`, which Vizier models as a
-  continuous parameter. Each ratio is converted to an absolute concurrency from that
+  A Pareto workload may instead set `kv_load_ratio: [min, max]`, which the optimizer searches as a
+  range. Each ratio is converted to an absolute concurrency from that
   candidate's decode/agg KV capacity, so the model compares equivalent load pressure across
   different replica and parallel configurations. If a synthetic Pareto workload omits all
   load fields, the range defaults to `[0.0, 1.0]`; see [traffic.md](sdk.md#workload-fields).

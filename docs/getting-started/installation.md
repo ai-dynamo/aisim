@@ -7,10 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 
 Use Python **3.11–3.14** in an isolated environment. Simulation runs on the host CPU; `engine.hardware` selects the GPU being modeled. A GPU serving environment is required for collection and deployment benchmarks.
 
-Python 3.14 support requires this source revision or a release that includes the updated Vizier/JAX dependencies; `aisim==0.14.0b1` requires Python 3.11–3.13. The Bayesian sweeper uses an exact `google-vizier-dev` pin because stable Vizier still pins an Equinox version incompatible with the required newer JAX.
+Python 3.14 support requires this source revision or a release that includes the updated Vizier/JAX dependencies; `aisim==0.14.0b1` requires Python 3.11–3.13. The optional Vizier optimizer uses an exact `google-vizier-dev` pin because stable Vizier still pins an Equinox version incompatible with the required newer JAX.
 
-The base install supports prediction and random search without JAX or Vizier.
-The default Bayesian optimizer in `aisim recommend` uses the search extra.
+The base install supports prediction and `aisim recommend` with its default optimizer.
+[Two more optimizers](../sweeper/search-space.md#optimizer-controls) are optional:
+`aisim[optuna]` adds Optuna, and `aisim[search]` adds both Optuna and Vizier with JAX.
 
 ```bash
 python -m pip install 'aisim[search]'
@@ -19,7 +20,7 @@ python -m pip check
 
 For a local build, run `python -m pip install '/path/to/aisim-VERSION-PLATFORM.whl[search]'`
 with your wheel path. The `dev` extra already includes `search`.
-Prefer a fresh environment for Bayesian search. When reusing an environment,
+Prefer a fresh environment for the search extra. When reusing an environment,
 uninstall `google-vizier` before installing the search extra because
 `google-vizier` and `google-vizier-dev` own the same `vizier` package.
 

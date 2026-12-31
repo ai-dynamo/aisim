@@ -113,7 +113,7 @@ def _branch() -> BranchSpace:
 
 
 @pytest.mark.parametrize("missing", ["jax", "vizier"])
-@pytest.mark.parametrize("algorithm", [None, "bayesian"])
+@pytest.mark.parametrize("algorithm", [None, "vizier"])
 def test_vizier_samplers_explain_missing_search_extra(monkeypatch, missing, algorithm):
     monkeypatch.setitem(sys.modules, missing, None)
     monkeypatch.delenv("JAX_PLATFORMS", raising=False)
@@ -125,10 +125,12 @@ def test_vizier_samplers_explain_missing_search_extra(monkeypatch, missing, algo
 def test_local_samplers_work_without_search_extra(monkeypatch):
     monkeypatch.setitem(sys.modules, "jax", None)
     monkeypatch.setitem(sys.modules, "vizier", None)
+    monkeypatch.setitem(sys.modules, "optuna", None)
     random = make_branch_sampler(_branch(), study_id="random", algorithm="random")
     assert len(random.suggest(1)) == 1
-    finite = make_branch_sampler(_branch(), study_id="finite", algorithm="bayesian", first_batch_size=1024)
-    assert len(finite.suggest(1)) == 1
+    for algorithm in ("pool_gp", "optuna", "vizier"):
+        finite = make_branch_sampler(_branch(), study_id="finite", algorithm=algorithm, first_batch_size=1024)
+        assert len(finite.suggest(1)) == 1
 
 
 @pytest.mark.parametrize(
@@ -176,7 +178,7 @@ def test_sparse_log_scheduler_domains_preserve_budgets_and_scale(top, measured, 
     assert _union_scheduler_ranges([range(64, 100), range(64, 128)]) == (64, 127)
 
 
-@pytest.mark.parametrize("algorithm", [None, "bayesian"], ids=["embedded", "seeded"])
+@pytest.mark.parametrize("algorithm", [None, "vizier"], ids=["embedded", "seeded"])
 @pytest.mark.parametrize(
     ("top", "measured", "single_group"),
     [
@@ -309,7 +311,7 @@ def test_scoped_scheduler_arms_preserve_finite_trials_and_compact_bounds(top):
         assert space.parameters[0].type == vz.ParameterType.DOUBLE
         assert [decoders[name](n) for n in (0.0, 1.0)] == [64, top]
     else:
-        sampler = make_branch_sampler(branch, study_id=f"pinned_{uuid.uuid4().hex}", algorithm="bayesian", seed=17)
+        sampler = make_branch_sampler(branch, study_id=f"pinned_{uuid.uuid4().hex}", algorithm="vizier", seed=17)
         first = sampler.suggest(4)
         pinned = [s for s in first if s.parallel_config == fixed]
         assert len(first) == 4 and len(pinned) == 1
@@ -340,7 +342,7 @@ def test_single_topology_scheduler_arm_survives_an_independent_projection_miss(m
         parallel_custom_choices={"decode": (decode,)},
         scheduler_domains=(((legal,), {}),),
     )
-    sampler = make_branch_sampler(branch, study_id="projected-single-topology", algorithm="bayesian", seed=11)
+    sampler = make_branch_sampler(branch, study_id="projected-single-topology", algorithm="vizier", seed=11)
     designer = sampler._samplers[0]._designer
     template = designer.suggest(1)[0].parameters.as_dict()
     proposals = iter((2, 4))
@@ -502,7 +504,7 @@ def test_seeded_bayesian_sampler_only_decodes_active_conditional_children() -> N
     sampler = make_branch_sampler(
         _conditional_branch(),
         study_id="test_conditional_seeded_bayesian",
-        algorithm="bayesian",
+        algorithm="vizier",
         seed=17,
     )
     suggestions = sampler.suggest(8)
@@ -740,7 +742,7 @@ def test_bayesian_batch_exhausts_all_nine_points_once():
         _branch(),
         knob_choices={"backend": ["trtllm"], "agg_max_num_seqs": [32, 64, 128]},
     )
-    sampler = make_branch_sampler(branch, study_id="small", algorithm="bayesian", first_batch_size=16)
+    sampler = make_branch_sampler(branch, study_id="small", algorithm="vizier", first_batch_size=16)
     suggestions = sampler.suggest(16)
     assert len({(s.parallel_config, s.selection["agg_max_num_seqs"]) for s in suggestions}) == len(suggestions) == 9
     assert sampler.exhausted
@@ -752,7 +754,7 @@ def test_finite_bayesian_retry_limit_is_per_complete_configuration():
         _branch(),
         knob_choices={"backend": ["trtllm"], "agg_max_num_seqs": [32, 64, 128]},
     )
-    sampler = make_branch_sampler(branch, study_id="bounded-retries", algorithm="bayesian", first_batch_size=16)
+    sampler = make_branch_sampler(branch, study_id="bounded-retries", algorithm="vizier", first_batch_size=16)
     suggestions = sampler.suggest(16)
     expected = {(s.parallel_config, canonical_json(s.selection)) for s in suggestions}
     assert len(expected) == 9
@@ -778,7 +780,7 @@ def test_finite_bayesian_batch_refills_skewed_conditional_arms(first_batch_size)
         ),
     )
     sampler = make_branch_sampler(
-        branch, study_id="skewed", algorithm="bayesian", first_batch_size=first_batch_size, seed=17
+        branch, study_id="skewed", algorithm="vizier", first_batch_size=first_batch_size, seed=17
     )
     suggestions = sampler.suggest(first_batch_size)
     expected = {
@@ -817,7 +819,7 @@ def test_bayesian_batch_counts_only_supported_backend_topology_pairs(monkeypatch
     marker = object()
     monkeypatch.setattr("aisim.sweeper.sampler.SeededBayesianBranchSampler", lambda *args, **kwargs: marker)
     sampler = make_branch_sampler(
-        branch, study_id="mixed_backends", algorithm="bayesian", first_batch_size=first_batch_size
+        branch, study_id="mixed_backends", algorithm="vizier", first_batch_size=first_batch_size
     )
     if first_batch_size < 12:
         assert sampler is marker
@@ -854,7 +856,7 @@ def test_bayesian_keeps_adaptive_search_for_larger_or_continuous_spaces(monkeypa
         (branch, 8),
         (replace(branch, float_ranges={"kv_load_ratio": (0.1, 0.9)}), 16),
     ]:
-        assert make_branch_sampler(space, study_id="adaptive", algorithm="bayesian", first_batch_size=size) is marker
+        assert make_branch_sampler(space, study_id="adaptive", algorithm="vizier", first_batch_size=size) is marker
 
 
 def test_random_covers_topologies_and_exhausts_complete_configurations():
@@ -980,15 +982,20 @@ def _replica_branch(*replica_counts: int, prefer_smallest: bool = True) -> Branc
     )
 
 
-@pytest.mark.parametrize("algorithm", [None, "bayesian", "random"])
+@pytest.mark.parametrize("algorithm", [None, "pool_gp", "optuna", "vizier", "random"])
 def test_min_gpus_branches_use_smallest_first_sampler(algorithm):
     sampler = make_branch_sampler(_replica_branch(8, 1, 4, 2), study_id="s", algorithm=algorithm, seed=3)
     assert isinstance(sampler, SmallestFirstBranchSampler)
 
 
+def test_unknown_algorithm_is_rejected():
+    with pytest.raises(ValueError, match="unknown search algorithm 'pool-gp'"):
+        make_branch_sampler(_replica_branch(1, 2), study_id="s", algorithm="pool-gp")
+
+
 def test_non_min_gpus_branches_keep_requested_sampler():
     sampler = make_branch_sampler(
-        _replica_branch(8, 1, prefer_smallest=False), study_id="s", algorithm="bayesian", seed=3
+        _replica_branch(8, 1, prefer_smallest=False), study_id="s", algorithm="vizier", seed=3
     )
     assert not isinstance(sampler, SmallestFirstBranchSampler)
 
@@ -1111,7 +1118,7 @@ def test_scheduler_arms_only_propose_their_own_independent_topologies():
         parallel_custom_choices={"decode": tuple(roles)},
         scheduler_domains=tuple(((p,), {"prefill_max_num_batched_tokens": (128 * p.prefill.shape.tp,)}) for p in pairs),
     )
-    sampler = make_branch_sampler(branch, study_id="two-envelopes", algorithm="bayesian")
+    sampler = make_branch_sampler(branch, study_id="two-envelopes", algorithm="vizier")
     draws = [sampler.suggest(1)[0] for _ in range(2)]
     assert {draw.parallel_config for draw in draws} == set(pairs)
     for draw in draws:
@@ -1130,7 +1137,7 @@ def test_conditional_min_gpus_arms_share_the_qualifying_bound():
         conditional_dimensions=base.conditional_dimensions,
         prefer_smallest=True,
     )
-    sampler = make_branch_sampler(branch, study_id="s", algorithm="bayesian", seed=11)
+    sampler = make_branch_sampler(branch, study_id="s", algorithm="vizier", seed=11)
     # The round-robin arm qualifies at 1 GPU; the KV-router arm must then stop
     # suggesting 2- and 4-GPU pools even though it never observed a success itself.
     first = sampler.suggest(2)
@@ -1162,7 +1169,7 @@ def _interval_min_gpus_branch(*, continuous: bool = False) -> BranchSpace:
     )
 
 
-@pytest.mark.parametrize("algorithm", [None, "bayesian", "random"])
+@pytest.mark.parametrize("algorithm", [None, "pool_gp", "optuna", "vizier", "random"])
 @pytest.mark.parametrize("batch_size", [1, 2, 7])
 @pytest.mark.parametrize("continuous", [False, True])
 def test_min_gpus_orders_topology_coverage_across_interval_arms(algorithm, batch_size, continuous):

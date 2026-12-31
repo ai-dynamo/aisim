@@ -429,7 +429,7 @@ Every `Workload` field:
 | `isl` | `int \| None` | `None` | Synthetic input (prompt) sequence length, tokens. Required for synthetic. |
 | `osl` | `int \| None` | `None` | Synthetic output sequence length, tokens. Required for synthetic. |
 | `concurrency` | `int \| None` | `None` | Fixed positive closed-loop in-flight cap. It is always scalar, including under a Pareto goal. |
-| `kv_load_ratio` | `float \| list[float] \| None` | Pareto default: `[0.0, 1.0]` when no other load is set | Candidate-relative closed-loop load. A scalar pins the load for any goal; a two-value `[min, max]` range is a continuous Vizier dimension and is allowed only under a Pareto goal. Values are non-negative; a user may set a maximum above `1` to search oversubscription. |
+| `kv_load_ratio` | `float \| list[float] \| None` | Pareto default: `[0.0, 1.0]` when no other load is set | Candidate-relative closed-loop load. A scalar pins the load for any goal; a two-value `[min, max]` range is a search dimension and is allowed only under a Pareto goal. Values are non-negative; a user may set a maximum above `1` to search oversubscription. |
 | `request_rate` | `float \| None` | `None` | Open-loop QPS. Mutually exclusive with `concurrency` and `kv_load_ratio`. |
 | `num_request_ratio` | `float \| None` | `None` | Synthetic request count relative to the load: `num_requests = round(num_request_ratio * load)`. Required for synthetic; see [candidate-relative load](search-space.md#num_request_ratio-synthetic-length-scales-with-the-load). |
 | `random_range_ratio` | `float` | `1.0` | Uniformly sample each synthetic ISL and OSL from `[int(ratio * configured_length), configured_length]`. Must be in `(0.0, 1.0]`; `1.0` preserves fixed lengths. Single-turn only. |
@@ -539,14 +539,17 @@ semantics belong to [Replay](../replay/workloads.md).
 `goal` is an `OptimizationGoal`; use [optimization goals](optimization-goals.md)
 for scalar, strict-SLA and Pareto behavior. With the historical SDK
 `sweep.max_trials: null`, `max_rounds` and `candidates_per_round` define barrier
-rounds. With a total `max_trials`, `algorithm` chooses the seeded Bayesian or
-random sampler. When a conservative bound on a finite branch's size fits in its
-initial batch allocation and trial budget, `bayesian` uses the random sampler to
+rounds of embedded Vizier studies, which need `aisim[search]`; `algorithm` has no
+effect. With a total `max_trials`, `algorithm` chooses `pool_gp` (default),
+`optuna`, `vizier` or `random`; see
+[optimizer controls](search-space.md#optimizer-controls). When a conservative bound
+on a finite branch's size fits in its initial batch allocation and trial budget,
+every algorithm uses the random sampler to
 visit every legal point without replacement and then signals exhaustion. Each
 complete configuration may be retried once after a timeout or host-resource
 refusal, within the trial budget. The bound includes
 supported backend/topology pairs, integer and adapter choices, and conditional
-arms. Larger or continuous spaces keep adaptive Bayesian search.
+arms. Larger or continuous spaces keep the selected optimizer.
 The first batch uses `candidates_per_round` (or `parallel_evals` when omitted),
 capped by the branch's initial share of `max_trials`. Sampler selection happens
 before any branch runs and stays fixed when unused trials are redistributed,

@@ -7,12 +7,21 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from copy import deepcopy
 from pathlib import Path
 from typing import Annotated, Any, Generic, Literal, TypeVar
 
 import yaml
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from ..aiperf_metrics import AIPerfMetric, MetricConstraint
 
@@ -56,6 +65,30 @@ T = TypeVar("T")
 PositiveFiniteFloat = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
 PositiveStrictInt = Annotated[int, Field(strict=True, gt=0)]
 NonNegativeStrictInt = Annotated[int, Field(strict=True, ge=0)]
+
+
+DEFAULT_SEARCH_ALGORITHM = "pool_gp"
+
+
+def resolve_search_algorithm(value: Any) -> Any:
+    """Map the old name of the Vizier optimizer; any other value is returned as it is."""
+    return "vizier" if value == "bayesian" else value
+
+
+def warn_old_search_algorithm(raw: Any, section: str, *, source: str | Path | None = None, stacklevel: int = 2) -> None:
+    """Warn once when a config mapping uses the old name. Validation maps it without a warning."""
+    settings = raw.get(section) if isinstance(raw, dict) else None
+    if isinstance(settings, dict) and settings.get("algorithm") == "bayesian":
+        where = "" if source is None else f"{source}: "
+        warnings.warn(
+            f"{where}{section}.algorithm 'bayesian' was renamed to 'vizier'; the old name will be removed in a later "
+            f"release. Use 'vizier', or omit the field for the default '{DEFAULT_SEARCH_ALGORITHM}'.",
+            FutureWarning,
+            stacklevel=stacklevel + 1,
+        )
+
+
+SearchAlgorithm = Annotated[Literal["pool_gp", "optuna", "vizier", "random"], BeforeValidator(resolve_search_algorithm)]
 
 
 class Choices(StrictModel, Generic[T]):
@@ -226,7 +259,7 @@ class OptimizationConfig(StrictModel):
 
 
 class OptimizerConfig(StrictModel):
-    algorithm: Literal["bayesian", "random"] = "bayesian"
+    algorithm: SearchAlgorithm = DEFAULT_SEARCH_ALGORITHM
     max_trials: PositiveStrictInt = 320
     parallelism: PositiveStrictInt = 16
     candidate_timeout_seconds: PositiveFiniteFloat = 600.0

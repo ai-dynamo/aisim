@@ -1846,7 +1846,7 @@ def test_recommendation_exports_completed_results_after_invalid_suggestion(
             "target": "throughput",
             "constraints": {"max_candidate_gpus": 4},
         },
-        "optimizer": {"algorithm": "bayesian", "max_trials": 4, "parallelism": 1},
+        "optimizer": {"algorithm": "vizier", "max_trials": 4, "parallelism": 1},
     }
     config_path = tmp_path / "recommend.yaml"
     config_path.write_text(yaml.safe_dump(config))

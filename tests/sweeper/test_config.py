@@ -981,3 +981,46 @@ def test_forward_model_defaults_to_op_level_for_every_role():
 def test_unknown_forward_model_is_rejected(field):
     with pytest.raises(ValidationError, match=f"{field} has invalid choice 'layerwise'"):
         SearchSpace(**_search_space(**{field: "layerwise"}))
+
+
+def test_old_name_of_the_vizier_optimizer_still_works_and_warns_once_per_file(tmp_path, recwarn):
+    from aisim.config.common import OptimizerConfig
+    from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
+    from aisim.sweeper.sampler import SeededBayesianBranchSampler, make_branch_sampler
+    from aisim.sweeper.search_space import BranchSpace
+
+    assert OptimizerConfig(algorithm="bayesian").algorithm == "vizier"
+    assert SweepConfig(algorithm="bayesian", max_trials=8).algorithm == "vizier"
+    configs = tuple(ReplicaParallelConfig(ParallelShape(1, 1, 1, 1), replicas) for replicas in range(1, 9))
+    branch = BranchSpace("agg", configs, {c: frozenset({"vllm"}) for c in configs}, {"backend": ["vllm"]})
+    sampler = make_branch_sampler(branch, study_id="s", algorithm="bayesian")
+    assert isinstance(sampler, SeededBayesianBranchSampler)
+    assert not [warning for warning in recwarn if "renamed" in str(warning.message)]
+
+    recommendation = tmp_path / "recommend.yaml"
+    recommendation.write_text(
+        "engine: {mode: aggregated, model: Qwen/Qwen3-32B, hardware: h200_sxm, backend: vllm, "
+        "workers: {aggregated: {}}}\n"
+        "optimization: {target: throughput, constraints: {max_candidate_gpus: 8}}\n"
+        "optimizer: {algorithm: bayesian}\n"
+    )
+    search = tmp_path / "search.yaml"
+    search.write_text(
+        "search_space: {model_name: Qwen/Qwen3-32B, hardware_sku: h200_sxm, backend: [vllm], gpu_budget: 8}\n"
+        "workload: {isl: 64, osl: 8, concurrency: 1, num_request_ratio: 1}\n"
+        "sweep: {algorithm: bayesian, max_trials: 8}\n"
+    )
+    for load, path, section in (
+        (lambda path: CoreRecommendationConfig.from_yaml(path).optimizer, recommendation, "optimizer"),
+        (lambda path: SmartSearchConfig.from_yaml(path).sweep, search, "sweep"),
+    ):
+        with pytest.warns(FutureWarning, match=rf"{path.name}: {section}\.algorithm 'bayesian' was renamed") as caught:
+            assert load(path).algorithm == "vizier"
+        assert len(caught) == 1
+
+
+def test_search_algorithm_defaults_and_rejects_unknown_names():
+    assert SweepConfig(max_trials=8).algorithm == "pool_gp"
+    assert SweepConfig().algorithm is None  # the round-based SDK search does not use it
+    with pytest.raises(ValidationError, match="algorithm"):
+        SweepConfig(max_trials=8, algorithm="annealing")

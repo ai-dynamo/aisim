@@ -44,12 +44,15 @@ from ..config.ais_perf_model import anchor_paths, reject_repeated_keys, warn_old
 from ..config.cli import config_folder
 from ..config.common import (
     AFD_UNSUPPORTED_MODEL_CONTROLS,
+    DEFAULT_SEARCH_ALGORITHM,
     ENGINE_MODEL_CONTROL_FIELDS,
+    SearchAlgorithm,
     SystemsPath,
     SystemsRoot,
     is_active_engine_model_control,
     load_config_with_text,
     requested_backend_version,
+    warn_old_search_algorithm,
 )
 from ..config.engine import (
     PREFILL_INTERVAL_FIELDS,
@@ -1521,7 +1524,7 @@ class SweepConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    max_rounds: int = Field(default=20, ge=1)  # total Vizier/replay barrier rounds
+    max_rounds: int = Field(default=20, ge=1)  # total suggest/replay barrier rounds
     parallel_evals: int = Field(default=16, ge=1)  # replay worker fan-out and default candidates per round
     # Successful unique replay configs per round; duplicate projections are told from
     # cache and replaced. Defaults to parallel_evals.
@@ -1534,15 +1537,15 @@ class SweepConfig(BaseModel):
     # Unified-CLI controls. ``None`` preserves the historical round-based SDK
     # contract; a concrete value is a hard suggestion budget across branches.
     max_trials: int | None = Field(default=None, ge=1)
-    algorithm: str = "bayesian"
+    # Only with max_trials, where it defaults to DEFAULT_SEARCH_ALGORITHM. Other runs use embedded Vizier studies.
+    algorithm: SearchAlgorithm | None = None
     seed: int = Field(default=42, ge=0)
 
-    @field_validator("algorithm")
-    @classmethod
-    def _validate_algorithm(cls, value: str) -> str:
-        if value not in {"bayesian", "random"}:
-            raise ValueError("algorithm must be 'bayesian' or 'random'")
-        return value
+    @model_validator(mode="after")
+    def _default_algorithm(self) -> SweepConfig:
+        if self.max_trials is not None and self.algorithm is None:
+            self.algorithm = DEFAULT_SEARCH_ALGORITHM
+        return self
 
 
 class AdapterSearchConfig(BaseModel):
@@ -1740,4 +1743,5 @@ class SmartSearchConfig(BaseModel):
         data = anchor_paths(data, config_folder(path), "search")
         config = cls.model_validate(data)
         warn_old_keys(data, "search", source=path)
+        warn_old_search_algorithm(data, "sweep", source=path)
         return config
