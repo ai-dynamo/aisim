@@ -33,6 +33,7 @@ model = RustForwardPassPerfModel.best_available(config)
 | `static_phase_diagnostics(...)` | Operation diagnostics for supported native paths; details below. |
 | `diagnostics()` | Readiness and requested/resolved estimator provenance. |
 | `regression_store_diagnostics()` | Independent per-workload-store fit and retention state. |
+| `resolve_config(config, *, dataset=None)` | Class-level. The mapping `best_available` hands to the native constructor, with a dataset pin applied and the data roots resolved. A Rust program that builds the model deserializes it into `ForwardPassPerfModelConfig`. Do not pass it to `best_available` or `resolve_config` again: they would select the data a second time. |
 | `estimate_cache_budget(config, budget)` | Class-level canonical resource-budget API; see [memory](../memory.md). |
 
 Use [configuration](../configuration.md) for identity and controls,

@@ -521,6 +521,24 @@ class RustForwardPassPerfModel:
         return model
 
     @staticmethod
+    def resolve_config(
+        config: ForwardPassPerfModelConfig | Mapping[str, Any], *, dataset: Any | None = None
+    ) -> dict[str, Any]:
+        """Return the configuration :meth:`best_available` hands to the native constructor.
+
+        A caller that builds the model with the Rust crate passes the result to
+        ``ForwardPassPerfModel::best_available``, which knows neither dataset pins nor the ``default`` token.
+        ``dataset`` and the environment select the data as for :meth:`best_available`, with the same downloads
+        and errors.
+
+        The result is for the native constructor only. This method and :meth:`best_available` would select the data
+        again: a resolved ``default`` root looks like unset roots to them, so ``AICONFIGURATOR_SYSTEMS_PATH`` or a
+        source saved by ``aisim init`` can replace it.
+        """
+        ensured = _ensure_dataset(config, dataset)
+        return json.loads(_forward_pass_config_json(config if ensured is None else ensured.config))
+
+    @staticmethod
     def inspect_state_snapshot(path: str | os.PathLike[str]) -> dict[str, Any]:
         """Read a snapshot's manifest summary without restoring the model.
 
