@@ -346,8 +346,9 @@ running on a worker, or between a prefill and a decode worker.
 Like the step's submissions, a step's cancellations take effect after the
 engine work due at that instant has settled. An output or a completion that
 the engine delivers at the instant of the cancellation therefore comes first.
-With vLLM's `launch` or SGLang's `overlap_output_release`, the outputs of a
-pass leave after the pass ends, so a request cancelled before they leave does
+With vLLM's `launch`, SGLang's `overlap_output_release` or an online vLLM
+worker with a `kv_connector`, the outputs of a pass can leave after the pass
+ends, so a request cancelled before they leave does
 not receive them. Outputs held this way do not delay its quiescence.
 A request may be submitted and cancelled in one step. A run with an encoder
 pool supports no cancellation: the pool cannot release a request it is

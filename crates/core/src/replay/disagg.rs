@@ -1191,8 +1191,8 @@ where
     profile_observers_started: bool,
     profile_cancel_started: bool,
     profile_canceled_requests: usize,
-    /// Requests an external source cancelled inside a committed decode pass,
-    /// with their scheduler. Each finishes when that pass completes.
+    /// Requests an external source cancelled inside a decode pass that runs
+    /// them, with their scheduler. Each finishes when that pass completes.
     canceled_in_pass: Vec<(usize, Uuid)>,
     /// Requests cancelled on a prefill worker that still accounts for them.
     deferred_prefill_quiescence: Vec<DeferredPrefillQuiescence>,
@@ -3644,7 +3644,7 @@ where
     }
 
     /// End a request whose handoff has completed, so that only its decode
-    /// worker holds it. A pass in flight that committed it keeps it until
+    /// worker holds it. A pass in flight that runs it keeps it until
     /// that pass ends; a decode rank runs no host loop.
     fn cancel_on_decode_worker(&mut self, uuid: Uuid) -> Result<()> {
         let scheduler_id = self

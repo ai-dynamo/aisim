@@ -160,9 +160,9 @@ pub trait ReplayWorkloadSource {
     ///
     /// Like the step's requests, its cancellations take effect after the engine
     /// events due at this instant, so an output or a terminal the engine delivers
-    /// at `now_ms` comes first. With vLLM's `launch` or SGLang's
-    /// `overlap_output_release` a pass's outputs leave after it ends; those that
-    /// have not left yet are dropped. A request may be submitted and cancelled in
+    /// at `now_ms` comes first. Where a pass's outputs leave after it
+    /// ends (vLLM's `launch` and online connector workers, SGLang's
+    /// `overlap_output_release`), those that have not left yet are dropped. A request may be submitted and cancelled in
     /// one step. A run with an encoder pool supports no cancellation and fails at
     /// the first one, whatever the request's state.
     fn pop_cancellations(&mut self, _now_ms: f64) -> Result<Vec<Uuid>> {

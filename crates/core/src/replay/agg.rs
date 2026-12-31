@@ -110,8 +110,9 @@ where
     profile_cancel_started: bool,
     profile_canceled_requests: usize,
     profile_unsettled_requests: usize,
-    /// Requests an external source cancelled inside a committed pass, with
-    /// their scheduler. Each becomes quiescent when that pass completes.
+    /// Requests an external source cancelled while the engine still accounts
+    /// for them, with their scheduler. Each becomes quiescent when a pass
+    /// completes and the engine no longer does.
     canceled_in_pass: Vec<(usize, Uuid)>,
 }
 
@@ -1474,9 +1475,9 @@ where
     /// the scheduler that still holds engine state for it; without one the
     /// request is quiescent and the workload has been told. A pass in flight
     /// that committed the request holds it. With `waits_for_observation`, the
-    /// rule for an external source's request, so does a forward the SGLang
-    /// host loop has not observed yet; the timed profile counts the committed
-    /// pass alone.
+    /// rule for an external source's request, so does a pass that ran it
+    /// without committing it and a forward the SGLang host loop has not
+    /// observed yet; the timed profile counts the committed pass alone.
     fn cancel_request(
         &mut self,
         uuid: Uuid,
