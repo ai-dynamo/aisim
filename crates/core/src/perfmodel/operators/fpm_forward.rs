@@ -446,13 +446,6 @@ impl FpmForwardOp {
             }
             .map(|(result, _)| result);
         }
-        if self.phase == FpmPhase::Prefill && cell.prefill_cuda_graph_max_tokens.is_some() {
-            return Err(self.direct_coverage_err(
-                cell,
-                coords,
-                "a prefill CUDA Graph boundary requires method=direct",
-            ));
-        }
         // Data-certified prefill batch clamp (mirrors Python _resolve): the
         // regime coordinate is the token TOTAL, which stays untouched — the
         // clamped query prices the same side of the capture cliff and is a
@@ -1402,12 +1395,15 @@ mod tests {
         });
         let db = db_with_pair(tmp.path());
         let mut prefill = op(FpmPhase::Prefill);
-        assert!(
+        let untagged = tempfile::tempdir().unwrap();
+        write_pair(untagged.path(), &rows);
+        let untagged_db = db_with_pair(untagged.path());
+        let across_boundary = [1.0, 520.0, 0.0];
+        assert_eq!(
+            prefill.query_totals(&db, &across_boundary).unwrap(),
             prefill
-                .query_totals(&db, &[1.0, 512.0, 0.0])
-                .unwrap_err()
-                .to_string()
-                .contains("requires method=direct")
+                .query_totals(&untagged_db, &across_boundary)
+                .unwrap()
         );
         prefill.interpolation = FpmInterpolation::Direct;
         // The 456-token midpoint of 400/512 is 10 ms at KV=0 and 14

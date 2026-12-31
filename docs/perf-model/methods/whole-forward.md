@@ -395,13 +395,12 @@ Both orders stay within measured bounds at the same batch size and selected cell
 
 A vLLM profile measured with a fixed prefill CUDA Graph limit can declare it
 in its parquet sidecar as `prefill_cuda_graph_max_tokens`, a positive integer.
-Use the inclusive limit from the measured serving configuration. With
-`method: direct`, both interpolation orders use only measurements on the
-query's side of that limit. Exact rows still resolve, and a query with missing
-same-regime support returns unsupported coverage. For mixed steps, the limit
-applies to the `P + B` token coordinate. Profiles that omit the field keep
-their existing lookup behavior. Use `method: direct` with a profile that
-declares this boundary.
+Use the inclusive limit from the measured serving configuration. The limit
+applies only to `method: direct`. Both direct interpolation orders use only
+measurements on the query's side of the limit. Exact rows still resolve, and a
+query with missing same-regime support returns unsupported coverage. For mixed
+steps, the limit applies to the `P + B` token coordinate. SOL ignores the field.
+Profiles that omit the field keep their existing lookup behavior.
 
 Readiness is phase-specific: prefill needs real prefill rows, decode needs real
 decode rows, and aggregated needs both. A ready table still can lack an individual
