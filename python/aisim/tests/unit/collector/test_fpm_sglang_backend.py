@@ -1286,6 +1286,7 @@ def test_the_host_module_loads_with_the_registry_and_the_contract_alone():
     assert [name for name in on_the_host if not name.startswith("runtime")] == [
         "config",
         "selfbench_api",
+        "selfbench_entries",
         "selfbench_host",
         "selfbench_registry",
         "sglang_backend",
