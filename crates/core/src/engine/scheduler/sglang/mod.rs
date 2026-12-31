@@ -17,6 +17,7 @@ mod recv_skipper;
 mod request;
 mod vision;
 
+pub(crate) use config::max_running_requests;
 pub(crate) use core::SglangCore;
 
 #[cfg(test)]
