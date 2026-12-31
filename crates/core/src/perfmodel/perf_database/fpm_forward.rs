@@ -3501,6 +3501,46 @@ pub(crate) mod tests {
         assert!(loaded_table(tmp.path()).cells().is_ok());
     }
 
+    #[test]
+    fn prefill_cuda_graph_limit_is_a_positive_vllm_integer() {
+        const KEY: &str = "prefill_cuda_graph_max_tokens";
+        let load = |backend: &str, limit: Option<serde_json::Value>| {
+            let tmp = tempfile::tempdir().unwrap();
+            let parquet = write_pair_with(tmp.path(), &default_rows(), |m| {
+                m.insert("backend".into(), backend.into());
+                if let Some(limit) = limit {
+                    m.insert(KEY.into(), limit);
+                }
+            });
+            validate_sidecar(
+                &parquet.with_extension("metadata.json"),
+                &parquet,
+                "b200_sxm",
+                backend,
+                "0.25.1",
+            )
+            .map(|sidecar| sidecar.prefill_cuda_graph_max_tokens)
+            .map_err(|err| err.to_string())
+        };
+        assert_eq!(load("vllm", None), Ok(None));
+        assert_eq!(load("sglang", None), Ok(None));
+        assert_eq!(load("vllm", Some(512.into())), Ok(Some(512)));
+        assert_eq!(load("vllm", Some(u32::MAX.into())), Ok(Some(u32::MAX)));
+        let err = load("sglang", Some(512.into())).unwrap_err();
+        assert!(err.contains("requires backend=vllm"), "{err}");
+        for limit in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(512.5),
+            serde_json::json!("512"),
+            serde_json::json!(null),
+            serde_json::json!(u64::from(u32::MAX) + 1),
+        ] {
+            let err = load("vllm", Some(limit.clone())).unwrap_err();
+            assert!(err.contains("must be a positive integer"), "{limit}: {err}");
+        }
+    }
+
     /// Python checks row_count BEFORE per-row validation; a pair that is both
     /// short-counted and carries a bad row must report the count mismatch.
     #[test]

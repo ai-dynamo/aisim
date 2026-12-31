@@ -1205,6 +1205,7 @@ def write_formal_database(
     lock_path = destination / ".fpm_forward_perf.lock"
     with _publication_lock(lock_path):
         merged = []
+        prefill_graph_limit = None
         if parquet_path.exists():
             # The metadata sidecar is the commit record of the last successful
             # publication: refuse to merge onto a parquet whose bytes it does
@@ -1237,6 +1238,7 @@ def write_formal_database(
                 raise ValueError(
                     "cannot merge FPM profiles with different TGP contracts; publish to a clean destination"
                 )
+            prefill_graph_limit = committed.get("prefill_cuda_graph_max_tokens")
             existing_rows = table.to_pylist()
             if cap_aware:
                 _validate_tgp_rows(existing_rows, tgp_limits, require_baselines=True)
@@ -1378,6 +1380,8 @@ def write_formal_database(
             }
             if cap_aware:
                 metadata["tgp_limits"] = tgp_limits
+            if prefill_graph_limit is not None:
+                metadata["prefill_cuda_graph_max_tokens"] = prefill_graph_limit
             _validate_median_publication(metadata, merged, plan.backend)
             dense_cells = sorted(
                 {

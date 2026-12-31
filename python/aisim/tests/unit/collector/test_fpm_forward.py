@@ -3092,6 +3092,20 @@ def test_formal_database_uses_schema_v7_and_rejects_conflicts(tmp_path):
         write_formal_database(plan, conflicting, systems_root=tmp_path / "systems")
 
 
+def test_formal_database_republish_keeps_declared_prefill_graph_limit(tmp_path):
+    plan, cell, cell_dir = _synthetic_plan_and_cell(tmp_path)
+    rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    systems_root = tmp_path / "systems"
+    _parquet, metadata, _skipped = write_formal_database(plan, rows, systems_root=systems_root)
+    committed = json.loads(metadata.read_text())
+    assert "prefill_cuda_graph_max_tokens" not in committed
+
+    committed["prefill_cuda_graph_max_tokens"] = 512
+    metadata.write_text(json.dumps(committed))
+    write_formal_database(plan, rows, systems_root=systems_root)
+    assert json.loads(metadata.read_text())["prefill_cuda_graph_max_tokens"] == 512
+
+
 def test_formal_database_first_publisher_wins_on_rerun_overlap(tmp_path):
     """A cell republished under a different run identity is skipped whole
     (first publisher wins, sealed rows never mixed or overwritten) while the
