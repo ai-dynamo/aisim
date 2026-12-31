@@ -308,6 +308,7 @@ mod tests {
             sparse_kv_offload: false,
             sparse_kv_miss_rate: 0.0,
             sparse_kv_fetch_overlap: 0.0,
+            index_query_split: 1,
         };
         assert_eq!(
             table
@@ -395,6 +396,7 @@ mod tests {
             sparse_kv_offload: false,
             sparse_kv_miss_rate: 0.0,
             sparse_kv_fetch_overlap: 0.0,
+            index_query_split: 1,
         };
         // Both initial load and cached follow-up must preserve InvalidPerfData.
         assert!(matches!(

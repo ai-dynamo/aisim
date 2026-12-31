@@ -68,15 +68,20 @@ the layer kinds — gated delta product (GDP) mixers, attention (sparse, with a
 latent MoE — and `tie_word_embeddings`, which vLLM requires `text_config` to declare.
 On vLLM, AISim computes attention KV per token and resident weights on one rank, with routed
 experts in BF16 or MXFP8 as the checkpoint declares them; the configured
-`moe_quant_mode` does not change resident weights. On vLLM it has no operation graph:
-`op_level` estimation is refused, so time Nemotron shortcut with
-`fpm_regression` or `fpm_learned`. The GDP state per request and, with sparse
+`moe_quant_mode` does not change resident weights. On vLLM, `op_level` prices the
+TensorRT-LLM graph's operations (GDP, NVSA, shortcut latent MoE and MTP) with vLLM's
+projections and FlashInfer MoE kernels, and needs vLLM rows for those lookups. It
+also accepts attention-only layers, BF16 residual streams, expert precision that
+differs by layer or in the MTP head, and either MTP block; `moe_kernel_source`
+requires one expert precision. Other layouts, including dense attention (no
+`index_topk`), refuse `op_level` only; use `fpm_regression` or `fpm_learned`.
+The GDP state per request and, with sparse
 attention, the indexer keys per token are not derived, so token capacity from
 a memory budget is refused. Supply an FPM profile with measured resources, or
 for replay set `kv_cache.capacity.blocks`, `kv_cache.bytes_per_token`
 (attention K/V plus any indexer keys) and the
 [state cache](../replay/engine/kv-cache.md#state-cache).
-On vLLM, vision and the MTP layers are not modeled. TensorRT-LLM provides an
+On vLLM, vision is not modeled. TensorRT-LLM provides an
 `op_level` graph for GDP, NVSA, shortcut latent MoE, BF16 MTP and Pixtral ViT.
 It also sizes per-rank KV, index and GDP state and MTP scratch, including through
 `estimate_state_cache(..., backend="trtllm")`.

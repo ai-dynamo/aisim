@@ -4,6 +4,8 @@
 # vLLM geometry adapted from https://github.com/vllm-project/vllm/tree/418af607309d819bf091229bcc3d8ca8e5ce007f
 # vllm/models/nemotron_shortcut/nvidia/{model,gdp}.py, moe/layer.py and
 # vllm/model_executor/layers/quantization/modelopt.py (Apache-2.0).
+# vLLM op graph adapted from https://github.com/vllm-project/vllm/tree/f2f9edcac30d128bc090a3c032e4ba125716a641
+# (v0.34.1rc0) vllm/models/nemotron_shortcut/nvidia/{model,mtp}.py and moe/{runner,flashinfer}.py.
 # Decoder, MTP and weight geometry adapted from NVIDIA TensorRT-LLM:
 # https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2ad76358492413c6e04c6cb436a5d03d79/tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut
 
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from fnmatch import fnmatch
 
 import aisim_core.sdk.operations as ops
@@ -42,17 +45,26 @@ from aisim_core.sdk.nemotron_shortcut import (
 
 _DRAFT_PREFIX = "draft_"
 OP_LEVEL_REFUSAL = (
-    "Nemotron shortcut has no op-level graph (no gated delta product or one-KV-head sparse-attention operator data); "
+    "Nemotron shortcut has an op-level graph for the trtllm and vllm backends only; "
     "time it with a fitted estimator: estimation_mode fpm_regression or fpm_learned"
 )
+# vLLM moe/flashinfer.py: CuTe-DSL fused MoE for MXFP8, CUTLASS fused MoE for BF16 (clamped ReLU2 builds).
+_VLLM_MOE_SOURCES = {
+    common.MoEQuantMode.fp8_block: "vllm_flashinfer_cutedsl_mxfp8",
+    common.MoEQuantMode.bfloat16: "vllm_flashinfer_cutlass_bf16",
+}
 CAPACITY_REFUSAL = (
     "Nemotron shortcut token capacity requires runtime cache reservations: this model does not derive the GDP "
     "state per request or, with sparse attention, the indexer keys per token; supply an fpm_profile with measured "
     "resources, or for replay kv_cache.capacity.blocks, kv_cache.bytes_per_token and kv_cache.state_cache"
 )
+# vLLM sdsa/prefill.py get_sdsa_config (RANK_AND_CAPACITY) serves these index_topk values only.
+_VLLM_INDEX_TOPK = (512, 2048)
 _LAYERS = "model.language_model.layers"
+_MTP_LAYERS = "model.language_model.mtp.layers"
 _BF16 = 2
 _FP32 = 4
+_INT32 = 4
 _GDP_LINEARS = ("mixer.in_proj", "mixer.out_proj")
 _ATTENTION_LINEARS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj")
 _INDEXER_LINEARS = ("self_attn.indexer.q_proj", "self_attn.indexer.k_proj")
@@ -98,6 +110,7 @@ class NemotronShortcutModel(BaseModel):
         backend_name: str,
     ) -> None:
         self._backend_name = backend_name
+        self._op_level_refusal = None if backend_name in ("trtllm", "vllm") else OP_LEVEL_REFUSAL
         super().__init__(*args)
         cfg = self.extra_params
         if not isinstance(cfg, common.NemotronShortcutConfig):
@@ -125,32 +138,39 @@ class NemotronShortcutModel(BaseModel):
         self._moe_inter_size = cfg.moe_inter_size
         if self._backend_name != "trtllm":
             self._init_vllm(raw_config)
+            if self._op_level_refusal is not None:
+                return
+            # A layout vLLM serves outside the graph refuses only op_level, so the fitted estimators keep this
+            # registration; an invalid configuration raises.
+            try:
+                self._validate_graph_layout()
+                modes = self._vllm_expert_modes()
+                # The graph prices the checkpoint as vLLM loads it: BF16 linears and the routed experts' stored
+                # precision. An explicit precision that differs from it is a what-if the graph cannot price.
+                gemm, moe = self.config.gemm_quant_mode, self.config.moe_quant_mode
+                if not allow_checkpoint_split and gemm != common.GEMMQuantMode.bfloat16:
+                    raise NotImplementedError(f"this graph prices the linears as BF16, not gemm_quant_mode {gemm.name}")
+                if not allow_moe_checkpoint_split and modes - {moe}:
+                    raise NotImplementedError(
+                        f"this graph prices the routed experts at the checkpoint's precision, not moe_quant_mode "
+                        f"{moe.name}"
+                    )
+            except NotImplementedError as error:
+                self._op_level_refusal = f"Nemotron shortcut vLLM op-level graph: {error}"
+                return
+            if len(modes) > 1 and self.config.moe_kernel_source is not None:
+                raise InvalidEngineConfigurationError(
+                    "moe_kernel_source names one kernel, but this checkpoint's routed experts mix precisions"
+                )
+            self._build_ops()
             return
-        tp = self.config.tp_size
-        try:
-            validate_trtllm_nemotron_shortcut_config(cfg, nextn=self._nextn, tp_size=tp, num_heads=self._num_heads)
-        except ValueError as error:
-            raise InvalidEngineConfigurationError(str(error)) from error
-        if (
-            self.config.pp_size != 1
-            or self.config.cp_size != 1
-            or tp * self.config.attention_dp_size != self.config.moe_tp_size * self.config.moe_ep_size
-        ):
-            raise InvalidEngineConfigurationError("unsupported Nemotron Shortcut parallelism")
-        if cfg.num_experts % self.config.moe_ep_size or cfg.moe_inter_size % self.config.moe_tp_size:
-            raise InvalidEngineConfigurationError("Nemotron Shortcut expert dimensions must divide MoE parallelism")
+        self._validate_graph_layout()
         self._allow_checkpoint_split = allow_checkpoint_split
         self._allow_moe_checkpoint_split = allow_moe_checkpoint_split
         self._targets, self._targets_only = merged_mixed_precision_targets(raw_config)
         self._targets_only |= any(".layers." in path for path in self._targets)
         self._quant_dynamic = raw_config.get("quant_dynamic")
-        self.context_ops = self._trunk_ops(True)
-        self.generation_ops = self._trunk_ops(False)
-        if self._nextn:
-            self.context_ops.extend(self._draft_ops(True, 1, False))
-            self.generation_ops.extend(self._draft_ops(False, 1, False))
-            if self._nextn > 1:
-                self.generation_ops.extend(self._draft_ops(False, self._nextn - 1, True))
+        self._build_ops()
         if cfg.vision_config is not None:
             self.encoder_config = cfg.vision_config
             if not self.config.language_only:
@@ -169,51 +189,123 @@ class NemotronShortcutModel(BaseModel):
         self._excluded = tuple(dict.fromkeys(quant_exclude_patterns(raw_config)))
         self._excluded_names = frozenset(self._excluded)
         if self._mxfp8:
+            indexer = _INDEXER_LINEARS if self._shortcut.sparse_attention else ()
+            modules = []
             for index, kind in enumerate(self._shortcut.layer_types):
                 names = (
                     (_GDP_LINEARS if kind in GDP_LAYER_KINDS else ())
-                    + (_ATTENTION_LINEARS if kind in ATTENTION_LAYER_KINDS else ())
-                    + (_INDEXER_LINEARS if kind in ATTENTION_LAYER_KINDS and self._shortcut.sparse_attention else ())
+                    + (_ATTENTION_LINEARS + indexer if kind in ATTENTION_LAYER_KINDS else ())
                     + (_MLP_LINEARS if kind in MLP_LAYER_KINDS else ())
                     + (_MOE_LINEARS if kind in MOE_LAYER_KINDS else ())
                 )
-                for name in names:
-                    if not self._is_excluded(f"{_LAYERS}.{index}.{name}"):
-                        raise ValueError(
-                            f"Nemotron shortcut resident weights model MXFP8 routed experts only; "
-                            f"{_LAYERS}.{index}.{name} is quantized in this checkpoint"
-                        )
+                modules += [f"{_LAYERS}.{index}.{name}" for name in names]
+            if self._nextn:
+                # vLLM builds the MTP head with the draft model's quantization (mtp.py get_draft_quant_config), so
+                # eh_proj and the block's attention and MoE linears are quantized unless the checkpoint excludes them.
+                blocks = 1 if self._shortcut.mtp_use_repeated_layer else self._shortcut.num_nextn_predict_layers
+                names = ("eh_proj", *(f"block.{name}" for name in _ATTENTION_LINEARS + indexer + _MOE_LINEARS))
+                modules += [f"{_MTP_LAYERS}.{index}.{name}" for index in range(blocks) for name in names]
+            for module in modules:
+                if not self._is_excluded(module):
+                    raise ValueError(
+                        f"Nemotron shortcut resident weights model MXFP8 routed experts only; "
+                        f"{module} is quantized in this checkpoint"
+                    )
             if not self._shortcut.tie_word_embeddings and not self._is_excluded("lm_head"):
                 raise ValueError(
                     "Nemotron shortcut resident weights model MXFP8 routed experts only; "
                     "lm_head is quantized in this checkpoint"
                 )
 
+    def _validate_graph_layout(self) -> None:
+        cfg, tp = self.extra_params, self.config.tp_size
+        if self._backend_name == "vllm":
+            # vLLM serves every parsed layer type, BF16 or FP32 residual streams and both MTP blocks.
+            if cfg.gdp_num_heads % tp or cfg.gdp_num_groups % tp or self._num_heads % tp:
+                raise InvalidEngineConfigurationError(
+                    "Nemotron Shortcut GDP groups, GDP heads and attention heads must divide TP"
+                )
+            if self._nextn and cfg.num_nextn_predict_layers < 1:
+                raise InvalidEngineConfigurationError("the checkpoint has no MTP layers")
+            if cfg.index_topk not in (None, *_VLLM_INDEX_TOPK):
+                raise InvalidEngineConfigurationError(
+                    f"vLLM sparse attention serves index_topk 512 or 2048, not {cfg.index_topk}"
+                )
+        else:
+            try:
+                validate_trtllm_nemotron_shortcut_config(cfg, nextn=self._nextn, tp_size=tp, num_heads=self._num_heads)
+            except ValueError as error:
+                raise InvalidEngineConfigurationError(str(error)) from error
+        if self.config.pp_size != 1 or self.config.cp_size != 1:
+            raise InvalidEngineConfigurationError("unsupported Nemotron Shortcut parallelism")
+        # Only routed experts, in the MoE layers and the MTP block, use the MoE dimensions; get_model leaves them
+        # unresolved for a layout without MoE layers.
+        if self._shortcut.count(MOE_LAYER_KINDS) or self._nextn:
+            if tp * self.config.attention_dp_size != self.config.moe_tp_size * self.config.moe_ep_size:
+                raise InvalidEngineConfigurationError("unsupported Nemotron Shortcut parallelism")
+            if cfg.num_experts % self.config.moe_ep_size or cfg.moe_inter_size % self.config.moe_tp_size:
+                if self._backend_name == "vllm":
+                    # vLLM splits experts and their rows unevenly, and the busiest rank sizes the weights; the
+                    # graph prices even splits only.
+                    raise NotImplementedError("this graph does not price an uneven expert split")
+                raise InvalidEngineConfigurationError("Nemotron Shortcut expert dimensions must divide MoE parallelism")
+        if self._backend_name == "vllm" and cfg.index_topk is None:
+            raise NotImplementedError("without index_topk vLLM serves dense attention, which this graph does not price")
+
+    def _build_ops(self) -> None:
+        self.context_ops = self._trunk_ops(True)
+        self.generation_ops = self._trunk_ops(False)
+        if self._nextn:
+            self.context_ops.extend(self._draft_ops(True, 1, False))
+            self.generation_ops.extend(self._draft_ops(False, 1, False))
+            if self._nextn > 1:
+                self.generation_ops.extend(self._draft_ops(False, self._nextn - 1, True))
+
+    def _vllm_expert_modes(self) -> set[common.MoEQuantMode]:
+        # vLLM quantizes each experts module unless the checkpoint excludes it, the MTP blocks included (mtp.py
+        # get_draft_quant_config); MXFP8 is priced as fp8_block, as on TRT-LLM.
+        def mode(module: str) -> common.MoEQuantMode:
+            if self._mxfp8 and not self._is_excluded(f"{module}.moe.experts"):
+                return common.MoEQuantMode.fp8_block
+            return common.MoEQuantMode.bfloat16
+
+        kinds = enumerate(self._shortcut.layer_types)
+        self._vllm_expert_layers = Counter(mode(f"{_LAYERS}.{i}") for i, kind in kinds if kind in MOE_LAYER_KINDS)
+        modes = set(self._vllm_expert_layers)
+        if self._nextn:
+            blocks = 1 if self._shortcut.mtp_use_repeated_layer else self._shortcut.num_nextn_predict_layers
+            draft = {mode(f"{_MTP_LAYERS}.{index}.block") for index in range(blocks)}
+            if len(draft) > 1:
+                raise InvalidEngineConfigurationError("inconsistent checkpoint precision for the MTP routed experts")
+            self._vllm_draft_expert_mode = next(iter(draft))
+            modes |= draft
+        return modes
+
     @property
     def context_ops(self):
-        if self._backend_name != "trtllm":
-            raise NotImplementedError(OP_LEVEL_REFUSAL)
+        if self._op_level_refusal is not None:
+            raise NotImplementedError(self._op_level_refusal)
         return self._context_ops
 
     @context_ops.setter
     def context_ops(self, value):
-        if self._backend_name != "trtllm":
+        if self._op_level_refusal is not None:
             if value:
-                raise NotImplementedError(OP_LEVEL_REFUSAL)
+                raise NotImplementedError(self._op_level_refusal)
             return
         self._context_ops = value
 
     @property
     def generation_ops(self):
-        if self._backend_name != "trtllm":
-            raise NotImplementedError(OP_LEVEL_REFUSAL)
+        if self._op_level_refusal is not None:
+            raise NotImplementedError(self._op_level_refusal)
         return self._generation_ops
 
     @generation_ops.setter
     def generation_ops(self, value):
-        if self._backend_name != "trtllm":
+        if self._op_level_refusal is not None:
             if value:
-                raise NotImplementedError(OP_LEVEL_REFUSAL)
+                raise NotImplementedError(self._op_level_refusal)
             return
         self._generation_ops = value
 
@@ -223,6 +315,9 @@ class NemotronShortcutModel(BaseModel):
         )
 
     def _gemm_mode(self, marker: str, *, draft: bool = False) -> common.GEMMQuantMode:
+        if self._backend_name == "vllm":
+            # _init_vllm refuses checkpoints that quantize any linear but the routed experts.
+            return common.GEMMQuantMode.bfloat16
         if not self._allow_checkpoint_split:
             return self.config.gemm_quant_mode
         if draft:
@@ -320,9 +415,15 @@ class NemotronShortcutModel(BaseModel):
         )
         proj_modes = [self._gemm_mode(marker, draft=draft) for _, marker, _ in proj_specs]
         if all(mode == common.GEMMQuantMode.bfloat16 for mode in proj_modes):
+            # vLLM (model.py) runs the indexer q and k as two ReplicatedLinear; TRT-LLM fuses them.
+            d = cfg.index_head_dim
+            indexer = (("idx_q", d), ("idx_k", d)) if self._backend_name == "vllm" else (("idx_qk", 2 * d),)
             layers = [
                 ops.GEMM(f"{prefix}_qkv_proj", count, q + 2 * kv, h, common.GEMMQuantMode.bfloat16),
-                ops.GEMM(f"{prefix}_idx_qk_proj", count, 2 * cfg.index_head_dim, h, common.GEMMQuantMode.bfloat16),
+                *(
+                    ops.GEMM(f"{prefix}_{name}_proj", count, out, h, common.GEMMQuantMode.bfloat16)
+                    for name, out in indexer
+                ),
             ]
         else:
             layers = [
@@ -348,26 +449,44 @@ class NemotronShortcutModel(BaseModel):
                 sparse_kv_offload=self.config.sparse_kv_offload is not None,
                 sparse_kv_miss_rate=(self.config.sparse_kv_offload or {}).get("miss_rate", 0.0),
                 sparse_kv_fetch_overlap=(self.config.sparse_kv_offload or {}).get("fetch_overlap", 0.0),
+                # vLLM's indexer has one head, so its TP ranks split its rows instead (sdsa/attention.py).
+                index_query_split=tp if self._backend_name == "vllm" else 1,
             )
         )
+        if self._backend_name == "vllm" and tp > 1:
+            layers.append(self._indexer_gather(f"{prefix}_idx_ag", count, context))
         layers.append(ops.GEMM(f"{prefix}_o_proj", count, h, q, self._gemm_mode("self_attn.o_proj", draft=draft)))
         if tp > 1:
             layers.append(self._ar(f"{prefix}_attn_ar", count, h, context, draft))
         return layers
 
+    def _indexer_gather(self, name: str, count: int, context: bool):
+        # vLLM's indexer splits its query rows over the TP ranks, which then all-gather the selections into the int32
+        # buffers the core reads (sdsa/attention.py SdsaAttention.forward, sdsa/prefill.py SdsaPrefillPlan.run): each
+        # decode row's Top-K key positions; each prefill group's union of slots and its size, and, for the union core,
+        # each token's mask words, at 32 keys per word. vLLM takes the union core for at most 32 heads per rank, and the
+        # token or FA4 core, one token per group, above that or for NVFP4 K/V (sdsa/backend.py, SdsaConfig.prefill).
+        # Each prefill token carries its share of a full group's full-width union row and size, plus its own mask row:
+        # exact when each request's new tokens fill whole groups and its context holds a group's index_topk keys.
+        # vLLM gathers a whole union row for every group a request uses, so a request that leaves its last group
+        # partly empty sends more per token; a context shorter than a group's index_topk keys sends narrower rows, so
+        # less; and a step whose context passes 64 keys per query row takes the token core. All three depend on the
+        # step's requests, which this per-token size does not see.
+        topk, heads = self.extra_params.index_topk, self._num_heads // self.config.tp_size
+        if not context:
+            words = topk
+        elif heads <= 32 and self.config.kvcache_quant_mode != common.KVCacheQuantMode.nvfp4:
+            group = 1 << ((128 // heads).bit_length() - 1)  # prefill.py union_group
+            words = topk + 1 / group + group * topk / 32
+        else:
+            words = topk + 1
+        # int32 words, whatever comm_quant_mode says, priced as 2-byte elements.
+        half = common.CommQuantMode.half
+        return ops.NCCL(name, count, "all_gather", words * _INT32 / half.value.memory, self.config.tp_size, half)
+
     def _moe_ops(self, prefix: str, count: int, context: bool, draft: bool) -> list:
         cfg, h, tp = self.extra_params, self._hidden_size, self.config.tp_size
         latent, shared = cfg.moe_latent_size, cfg.moe_shared_expert_intermediate_size // tp
-        mode = self._moe_mode(draft)
-        if mode == common.MoEQuantMode.bfloat16 and (draft or self.config.moe_kernel_source is None):
-            source = "torch_grouped_mm_bf16"
-        else:
-            source = self.config.moe_kernel_source
-            if source is None and mode == common.MoEQuantMode.nvfp4:
-                # TODO(trtllm-tolist-fix): once TRT-LLM replaces grouped_quantized_experts (counts.tolist() + masked
-                # tiles) with fused variable-M NVFP4 MoE, switch/version-gate this default to the single fused
-                # kernel_source instead of splitting eager (context) vs graph (generation).
-                source = f"flashinfer_masked_nvfp4_{'eager' if context else 'graph'}"
         layers = [
             ops.GEMM(f"{prefix}_router", count, cfg.num_experts, h, common.GEMMQuantMode.bfloat16),
             self._unfused_ew(f"{prefix}_routing", count, cfg.num_experts, cfg.topk, 5),
@@ -394,26 +513,44 @@ class NemotronShortcutModel(BaseModel):
                     self.config.comm_quant_mode,
                 )
             )
-        layers.append(
-            ops.MoE(
-                f"{prefix}_experts",
-                count,
-                latent,
-                cfg.moe_inter_size,
-                cfg.topk,
-                cfg.num_experts,
-                self.config.moe_tp_size,
-                self.config.moe_ep_size,
-                mode,
-                "power_law_1.2"
-                if self.config.workload_distribution == "power_law"
-                else self.config.workload_distribution,
-                self.config.attention_dp_size,
-                is_context=context,
-                is_gated=False,
-                moe_kernel_source=source,
+        if self._backend_name != "vllm":
+            groups = [("", self._moe_mode(draft), count)]
+        elif draft or len(self._vllm_expert_layers) == 1:
+            groups = [("", self._vllm_draft_expert_mode if draft else next(iter(self._vllm_expert_layers)), count)]
+        else:  # one experts op per precision, each over its own layers
+            groups = [(f"_{mode.name}", mode, layers) for mode, layers in self._vllm_expert_layers.items()]
+        for suffix, mode, layer_count in groups:
+            if self._backend_name == "vllm":
+                source = self.config.moe_kernel_source or _VLLM_MOE_SOURCES[mode]
+            elif mode == common.MoEQuantMode.bfloat16 and (draft or self.config.moe_kernel_source is None):
+                source = "torch_grouped_mm_bf16"
+            else:
+                source = self.config.moe_kernel_source
+                if source is None and mode == common.MoEQuantMode.nvfp4:
+                    # TODO(trtllm-tolist-fix): once TRT-LLM replaces grouped_quantized_experts (counts.tolist() +
+                    # masked tiles) with fused variable-M NVFP4 MoE, switch/version-gate this default to the single
+                    # fused kernel_source instead of splitting eager (context) vs graph (generation).
+                    source = f"flashinfer_masked_nvfp4_{'eager' if context else 'graph'}"
+            layers.append(
+                ops.MoE(
+                    f"{prefix}_experts{suffix}",
+                    layer_count,
+                    latent,
+                    cfg.moe_inter_size,
+                    cfg.topk,
+                    cfg.num_experts,
+                    self.config.moe_tp_size,
+                    self.config.moe_ep_size,
+                    mode,
+                    "power_law_1.2"
+                    if self.config.workload_distribution == "power_law"
+                    else self.config.workload_distribution,
+                    self.config.attention_dp_size,
+                    is_context=context,
+                    is_gated=False,
+                    moe_kernel_source=source,
+                )
             )
-        )
         if self.config.attention_dp_size > 1:
             layers.append(
                 ops.NCCL(
@@ -427,9 +564,11 @@ class NemotronShortcutModel(BaseModel):
             )
         elif tp > 1:
             layers.append(self._ar(f"{prefix}_latent_ar", count, latent, context, draft))
+        # vLLM moe/layer.py: fc2_norm is an Identity unless the checkpoint sets moe_use_norm_before_up_proj.
+        if self._backend_name == "trtllm" or cfg.moe_use_norm_before_up_proj:
+            layers.append(self._unfused_ew(f"{prefix}_fc2_norm", count, 2 * latent, 2 * latent, 4))
         layers.extend(
             [
-                self._unfused_ew(f"{prefix}_fc2_norm", count, 2 * latent, 2 * latent, 4),
                 ops.GEMM(f"{prefix}_fc2_latent", count, h, latent, self._gemm_mode("moe.fc2_latent_proj", draft=draft)),
                 ops.GEMM(
                     f"{prefix}_shared_up", count, shared, h, self._gemm_mode("moe.shared_experts.up_proj", draft=draft)
@@ -452,28 +591,32 @@ class NemotronShortcutModel(BaseModel):
         cfg, h, tp = self.extra_params, self._hidden_size, self.config.tp_size
         phase = "context" if context else "generation"
         gdp = cfg.layer_types.count("linear_attention") + cfg.layer_types.count("shortcut_moe_gdp")
-        attn = cfg.layer_types.count("shortcut_moe_attn")
-        moe = cfg.layer_types.count("shortcut_moe_gdp") + attn
+        attn = self._shortcut.count(ATTENTION_LAYER_KINDS)
+        moe = self._shortcut.count(MOE_LAYER_KINDS)
+        # ElementWise counts BF16 elements; the streams are FP32 with residual_in_fp32 (required on TRT-LLM).
+        streams = (2 if cfg.residual_in_fp32 else 1) * cfg.wide_residual_num_streams * h
         mlp = cfg.layer_types.count("mlp")
         heads, groups = cfg.gdp_num_heads // tp, cfg.gdp_num_groups // tp
         value = heads * cfg.gdp_head_dim
         projection = cfg.gdp_in_proj_rows // tp
         width = 1 if context else self.verify_width
         gdp_phase = "context" if context else ("verify" if self._nextn else "generation")
+        # vLLM model.py ShortcutMoELayer: with moe_shortcut_post_norm, each shortcut-MoE layer norms its MoE output.
+        post_norms = moe if self._backend_name == "vllm" and cfg.moe_shortcut_post_norm else 0
         layers = [
             ops.Embedding(f"{phase}_embedding", 1, self._vocab_size, h),
             self._unfused_ew(
                 f"{phase}_wide_update",
                 len(cfg.layer_types) + moe,
-                2 * cfg.wide_residual_num_streams * h + h,
-                2 * cfg.wide_residual_num_streams * h,
+                streams + h,
+                streams,
                 3,
             ),
             self._serial(
                 self._unfused_ew(
                     f"{phase}_wide_read",
                     len(cfg.layer_types) + 2 * moe + 1,
-                    2 * cfg.wide_residual_num_streams * h,
+                    streams,
                     h,
                     2,
                 ),
@@ -481,11 +624,14 @@ class NemotronShortcutModel(BaseModel):
                 False,
             ),
             self._serial(
-                self._unfused_ew(f"{phase}_rmsnorm", len(cfg.layer_types) + 2 * moe + 1, 2 * h, 2 * h, 4),
+                self._unfused_ew(f"{phase}_rmsnorm", len(cfg.layer_types) + 2 * moe + 1 + post_norms, 2 * h, 2 * h, 4),
                 context,
                 False,
             ),
         ]
+        if self._backend_name == "vllm" and tp > 1:
+            # vLLM model.py: VocabParallelEmbedding all-reduces the rows each rank owns.
+            layers.insert(1, self._ar(f"{phase}_embedding_ar", 1, h, context, False))
         if gdp:
             layers.extend(
                 [
@@ -553,13 +699,30 @@ class NemotronShortcutModel(BaseModel):
         prefix = f"{_DRAFT_PREFIX}{phase}"
         h = self._hidden_size
         width = 1 if context or narrowed else self.verify_width
+        vllm, tp = self._backend_name == "vllm", self.config.tp_size
         layers = [
             self._unfused_ew(f"{prefix}_input_norms", count, 4 * h, 4 * h, 8),
-            ops.GEMM(f"{prefix}_eh_proj", count, h, 2 * h, self._gemm_mode("mtp.eh_proj", draft=True)),
+            ops.GEMM(
+                f"{prefix}_eh_proj", count, h // tp if vllm else h, 2 * h, self._gemm_mode("mtp.eh_proj", draft=True)
+            ),
+        ]
+        if vllm:
+            # vLLM mtp.py: the head has its own VocabParallelEmbedding, and eh_proj is a ColumnParallelLinear with
+            # gather_output=True. Without moe_shortcut_disable_mtp the block is a shortcut-MoE layer, whose experts
+            # read their own norm of the block input and which norms its MoE output with moe_shortcut_post_norm.
+            layers.insert(0, ops.Embedding(f"{prefix}_embedding", count, self._vocab_size, h))
+            if tp > 1:
+                layers.insert(1, self._ar(f"{prefix}_embedding_ar", count, h, context, True))
+                layers.append(ops.NCCL(f"{prefix}_eh_ag", count, "all_gather", h, tp, self.config.comm_quant_mode))
+            if not self.extra_params.moe_shortcut_disable_mtp:
+                layers.append(self._unfused_ew(f"{prefix}_shortcut_norm", count, 2 * h, 2 * h, 4))
+        post_norm = vllm and not self.extra_params.moe_shortcut_disable_mtp and self.extra_params.moe_shortcut_post_norm
+        layers += [
             self._unfused_ew(f"{prefix}_attn_norm", count, 2 * h, 2 * h, 4),
             *self._attention_ops(prefix, count, context, True, width),
             self._unfused_ew(f"{prefix}_moe_norm", count, 2 * h, 2 * h, 4),
             *self._moe_ops(prefix, count, context, True),
+            *([self._unfused_ew(f"{prefix}_post_norm", count, 2 * h, 2 * h, 4)] if post_norm else []),
             self._unfused_ew(f"{prefix}_final_norm", count, 2 * h, 2 * h, 4),
             ops.GEMM(
                 f"{prefix}_logits_gemm", count, self._vocab_size // self.config.tp_size, h, self._gemm_mode("lm_head")

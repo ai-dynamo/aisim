@@ -9,6 +9,7 @@ chosen for hand-checkable arithmetic, not the geometry of a real checkpoint.
 
 import json
 import pickle
+import re
 import shutil
 from importlib import resources
 from pathlib import Path
@@ -79,7 +80,7 @@ def model_path(tmp_path):
     return str(tmp_path)
 
 
-def _model(model_path, tp_size=1, moe_tp_size=1, moe_ep_size=1, attention_dp_size=1):
+def _model(model_path, tp_size=1, moe_tp_size=1, moe_ep_size=1, attention_dp_size=1, backend="vllm"):
     model_config = sdk_config.ModelConfig(
         tp_size=tp_size,
         pp_size=1,
@@ -89,7 +90,7 @@ def _model(model_path, tp_size=1, moe_tp_size=1, moe_ep_size=1, attention_dp_siz
         gemm_quant_mode=common.GEMMQuantMode.bfloat16,
         kvcache_quant_mode=common.KVCacheQuantMode.bfloat16,
     )
-    return get_model(model_path, model_config, "vllm")
+    return get_model(model_path, model_config, backend)
 
 
 def test_architecture_parses_text_config():
@@ -196,15 +197,27 @@ def test_omitted_moe_dimension_is_inferred(model_path):
     assert inferred.get_resident_weights_bytes() == explicit.get_resident_weights_bytes()
 
 
-def test_op_level_timing_is_refused(model_path):
-    model = _model(model_path)
+@pytest.mark.parametrize(
+    "backend,index_topk,message",
+    [
+        ("sglang", 2048, OP_LEVEL_REFUSAL),
+        # Without index_topk vLLM serves dense attention, which the op graph does not price.
+        ("vllm", None, "Nemotron shortcut vLLM op-level graph: without index_topk vLLM serves dense attention"),
+    ],
+)
+def test_op_level_timing_is_refused_outside_the_graph(tmp_path, backend, index_topk, message):
+    text = {**_text_config(), "index_topk": index_topk}
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": [ARCHITECTURE], "text_config": text}))
+    model = _model(str(tmp_path), backend=backend)
     for phase in ("context_ops", "generation_ops"):
         with pytest.raises(NotImplementedError) as error:
             getattr(model, phase)
-        assert str(error.value) == OP_LEVEL_REFUSAL
+        assert str(error.value).startswith(message)
         setattr(model, phase, [])
-        with pytest.raises(NotImplementedError, match="no op-level graph"):
+        with pytest.raises(NotImplementedError):
             setattr(model, phase, [object()])
+    # The refusal covers the op graph only; the registration still sizes weights.
+    assert model.get_resident_weights_bytes() > 0
 
 
 def test_attention_kv_elements_per_token(model_path):
@@ -358,9 +371,17 @@ def test_uneven_moe_tensor_parallelism_sizes_the_busiest_rank(model_path):
     assert _model(model_path, moe_tp_size=3, attention_dp_size=3).get_resident_weights_bytes() == expected
 
 
-# Every non-expert linear, the untied output head included, stays BF16 in a supported MXFP8 checkpoint;
-# these patterns exclude them.
-_NON_EXPERT_EXCLUSIONS = ["*mixer*", "*self_attn*", "*.mlp.*", "*latent_proj", "*shared_experts*", "lm_head"]
+# Every non-expert linear, the untied output head and the MTP eh_proj included, stays BF16 in a supported MXFP8
+# checkpoint; these patterns exclude them.
+_NON_EXPERT_EXCLUSIONS = [
+    "*mixer*",
+    "*self_attn*",
+    "*.mlp.*",
+    "*latent_proj",
+    "*shared_experts*",
+    "*eh_proj",
+    "lm_head",
+]
 
 
 def _mxfp8_model_path(tmp_path, exclusions, quant_algo="MXFP8"):
@@ -675,13 +696,13 @@ def checkpoint(tmp_path):
     return tmp_path
 
 
-def _trtllm_model(checkpoint, tp=1, ep=1, adp=1, nextn=0, language_only=True, **overrides):
+def _trtllm_model(checkpoint, tp=1, ep=1, adp=1, nextn=0, language_only=True, backend="trtllm", pp=1, **overrides):
     from aisim_core.sdk.config import ModelConfig
     from aisim_core.sdk.models import get_model
 
     config = ModelConfig(
         tp_size=tp,
-        pp_size=1,
+        pp_size=pp,
         attention_dp_size=adp,
         moe_tp_size=tp * adp // ep,
         moe_ep_size=ep,
@@ -689,7 +710,7 @@ def _trtllm_model(checkpoint, tp=1, ep=1, adp=1, nextn=0, language_only=True, **
         language_only=language_only,
         **overrides,
     )
-    return get_model(str(checkpoint), config, "trtllm")
+    return get_model(str(checkpoint), config, backend)
 
 
 def _op(model, name, generation=False):
@@ -1376,3 +1397,392 @@ def test_strict_shortcut_config_vision_and_conflicting_config_groups(checkpoint,
         (case_dir / "config.json").write_text(json.dumps(cfg))
         with pytest.raises(ValueError, match=match):
             _get_model_info(str(case_dir))
+
+
+def _vllm_checkpoint(path, quant_algo=None, exclude=(), **text_changes):
+    # Model info is cached by path, so each layout needs its own directory.
+    path.mkdir(exist_ok=True)
+    text = _trtllm_text_config()
+    text["layer_types"] = ["linear_attention"] * 2 + ["shortcut_moe_gdp"] * 3 + ["shortcut_moe_attn"] * 2 + ["mlp"]
+    text.update(
+        {
+            "tie_word_embeddings": False,
+            "wide_residual_learned_retention": True,
+            "moe_use_norm_before_up_proj": True,
+            "moe_shortcut_post_norm": False,
+        }
+        | text_changes
+    )
+    (path / "config.json").write_text(json.dumps({"architectures": [ARCHITECTURE], "text_config": text}))
+    if quant_algo:
+        quantization = {"quant_algo": quant_algo, "exclude_modules": [*_NON_EXPERT_EXCLUSIONS, *exclude]}
+        (path / "hf_quant_config.json").write_text(json.dumps({"quantization": quantization}))
+    return path
+
+
+def _vllm_model(checkpoint, **kwargs):
+    return _trtllm_model(checkpoint, backend="vllm", **kwargs)
+
+
+def test_vllm_graph_follows_vllm_projections_and_kernels(tmp_path):
+    model = _vllm_model(_vllm_checkpoint(tmp_path, "MXFP8"), tp=2, ep=2)
+    assert _op(model, "context_attn_qkv_proj")._n == 32 // 2 * 256 + 2 * 256
+    assert _op(model, "context_attn_idx_q_proj")._n == _op(model, "context_attn_idx_k_proj")._n == 128
+    assert not any(op._name.endswith("_idx_qk_proj") for op in model.context_ops)
+    assert all(
+        op._quant_mode == common.GEMMQuantMode.bfloat16 for op in model.context_ops if op._name.endswith("_proj")
+    )
+    assert _op(model, "generation_embedding_ar", True)._h == 5632
+    experts = _op(model, "generation_moe_experts", True)
+    assert (experts._quant_mode, experts._moe_kernel_source) == (
+        common.MoEQuantMode.fp8_block,
+        "vllm_flashinfer_cutedsl_mxfp8",
+    )
+
+
+def test_vllm_prices_routed_experts_per_precision(tmp_path):
+    from aisim_core.sdk.errors import InvalidEngineConfigurationError
+
+    bf16 = _vllm_checkpoint(tmp_path / "bf16")
+    assert _op(_vllm_model(bf16), "context_moe_experts")._moe_kernel_source == "vllm_flashinfer_cutlass_bf16"
+    lane = _vllm_model(bf16, moe_kernel_source="vllm_triton_bf16")
+    assert _op(lane, "context_moe_experts")._moe_kernel_source == "vllm_triton_bf16"
+    # MoE layers 2-6, with layer 2's experts kept in BF16: one experts op per precision.
+    mixed = _vllm_checkpoint(tmp_path / "mixed", "MXFP8", ["model.language_model.layers.2.moe.experts"])
+    model = _vllm_model(mixed)
+    mxfp8, bf16 = _op(model, "context_moe_experts_fp8_block"), _op(model, "context_moe_experts_bfloat16")
+    assert (mxfp8._scale_factor, mxfp8._moe_kernel_source) == (4, "vllm_flashinfer_cutedsl_mxfp8")
+    assert (bf16._scale_factor, bf16._moe_kernel_source) == (1, "vllm_flashinfer_cutlass_bf16")
+    with pytest.raises(InvalidEngineConfigurationError, match="routed experts mix precisions"):
+        _vllm_model(mixed, moe_kernel_source="vllm_flashinfer_cutedsl_mxfp8")
+
+
+@pytest.mark.parametrize(("residual_in_fp32", "read_bytes"), [(False, 192), (True, 320)])
+def test_vllm_graph_takes_attention_only_layers_and_both_stream_precisions(tmp_path, residual_in_fp32, read_bytes):
+    # Layer 2 is attn: attention without MoE.
+    text = {**_text_config(), "residual_in_fp32": residual_in_fp32}
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": [ARCHITECTURE], "text_config": text}))
+    model = _model(str(tmp_path))
+    assert _op(model, "context_attn_nvsa")._scale_factor == _op(model, "context_moe_experts")._scale_factor == 2
+    assert _op(model, "context_wide_update")._scale_factor == (5 + 2) * 3
+    assert _op(model, "context_wide_read")._scale_factor == (5 + 2 * 2 + 1) * 2
+    # A read takes two streams of 64 to 64 over two kernels: 2 bytes * (128 / 2 + 64 / 2) in BF16, and twice the
+    # stream elements in FP32.
+    read = json.loads(_op(model, "context_wide_read")._spec_json())["Elementwise"]
+    assert read["bytes_per_token"] == read_bytes
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_vllm_mtp_head_embeds_and_gathers_its_projection(tmp_path, tp):
+    model = _vllm_model(_vllm_checkpoint(tmp_path, "MXFP8"), tp=tp, ep=tp, nextn=2)
+    assert _op(model, "draft_generation_embedding", True)._scale_factor == 1
+    assert _op(model, "draft_generation_eh_proj", True)._n == 5632 // tp
+    assert _op(model, "draft_generation_next_eh_proj", True)._draft_token_width == (1, 3)
+    collectives = [op for op in model.generation_ops if op._name.endswith(("_embedding_ar", "_eh_ag"))]
+    assert bool(collectives) == (tp > 1)
+    assert _op(model, "draft_context_experts")._quant_mode == common.MoEQuantMode.fp8_block
+    assert not any(op._name.endswith("_shortcut_norm") for op in model.generation_ops)
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_vllm_indexer_gathers_its_selections_at_tp_above_one(tmp_path, tp):
+    model = _vllm_model(_vllm_checkpoint(tmp_path), tp=tp, ep=tp, nextn=2)
+    gathers = {
+        op._name: op for phase in (model.context_ops, model.generation_ops) for op in phase if "_idx_ag" in op._name
+    }
+    if tp == 1:
+        assert not gathers
+        return
+    # One per NVSA layer: the trunk's 2 and each draft pass's MTP block, in both phases.
+    counts = {name: op._scale_factor for name, op in gathers.items()}
+    assert counts == {
+        "context_attn_idx_ag": 2,
+        "generation_attn_idx_ag": 2,
+        "draft_context_idx_ag": 1,
+        "draft_generation_idx_ag": 1,
+        "draft_generation_next_idx_ag": 1,
+    }
+    assert all(op._num_gpus == tp for op in gathers.values())
+    # int32 words as 2-byte elements. Decode: each row's 2048 Top-K positions. Prefill with 32 / tp heads, the union
+    # core: groups of 8 (TP 2) or 16 (TP 4) tokens, each with a union of 2048 per token and its size, and every
+    # token's mask words at 32 keys per word.
+    group = {2: 8, 4: 16}[tp]
+    assert gathers["generation_attn_idx_ag"]._num_elements_per_token == 2 * 2048
+    assert gathers["context_attn_idx_ag"]._num_elements_per_token == 2 * (2048 + 1 / group + group * 2048 / 32)
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_vllm_nvsa_scores_its_share_of_the_indexer_rows(checkpoint, tmp_path, tp):
+    # vLLM's TP ranks split the one-head indexer's rows; TensorRT-LLM's ranks each score every row.
+    vllm = _vllm_model(_vllm_checkpoint(tmp_path / "vllm"), tp=tp, ep=tp, nextn=2)
+    trtllm = _trtllm_model(checkpoint, tp=tp, ep=tp, nextn=2)
+    for model, split in ((vllm, tp), (trtllm, 1)):
+        phases = (model.context_ops, model.generation_ops)
+        modules = [op for phase in phases for op in phase if op._name.endswith("_nvsa")]
+        assert modules
+        assert all(op._index_query_split == split for op in modules)
+
+
+def test_vllm_indexer_gather_takes_the_token_core_above_32_heads_and_for_nvfp4_kv(tmp_path):
+    model = _vllm_model(_vllm_checkpoint(tmp_path / "wide", num_attention_heads=96), tp=2, ep=2)
+    # 48 heads per rank: one token per group, its 2048 Top-K slots and its size, and no mask.
+    assert _op(model, "context_attn_idx_ag")._num_elements_per_token == 2 * 2049
+    # NVFP4 K/V take the token core at 16 heads per rank too.
+    nvfp4 = common.KVCacheQuantMode.nvfp4
+    model = _vllm_model(_vllm_checkpoint(tmp_path / "nvfp4"), tp=2, ep=2, kvcache_quant_mode=nvfp4)
+    assert _op(model, "context_attn_idx_ag")._num_elements_per_token == 2 * 2049
+
+
+@pytest.mark.parametrize("index_topk", [512, 2048, 1024, None])
+def test_vllm_serves_index_topk_512_and_2048(tmp_path, index_topk):
+    from aisim_core.sdk.errors import InvalidEngineConfigurationError
+
+    checkpoint = _vllm_checkpoint(tmp_path, index_topk=index_topk)
+    if index_topk == 1024:
+        with pytest.raises(InvalidEngineConfigurationError, match="serves index_topk 512 or 2048, not 1024"):
+            _vllm_model(checkpoint)
+        return
+    model = _vllm_model(checkpoint)
+    if index_topk is None:
+        # Without index_topk vLLM runs dense attention, which this graph refuses for op_level only.
+        with pytest.raises(NotImplementedError, match="dense attention"):
+            _ = model.context_ops
+    else:
+        assert _op(model, "context_attn_nvsa")._index_topk == index_topk
+
+
+def test_vllm_mtp_shortcut_block_and_its_own_expert_precision(tmp_path):
+    from aisim_core.sdk.errors import InvalidEngineConfigurationError
+
+    # Two MTP blocks without moe_shortcut_disable_mtp, their experts kept in BF16.
+    blocks = [f"model.language_model.mtp.layers.{index}.block.moe.experts" for index in (0, 1)]
+    layout = {"moe_shortcut_disable_mtp": False, "mtp_use_repeated_layer": False}
+    model = _vllm_model(_vllm_checkpoint(tmp_path / "bf16", "MXFP8", blocks, **layout), nextn=2)
+    assert _op(model, "context_moe_experts")._quant_mode == common.MoEQuantMode.fp8_block
+    draft = _op(model, "draft_context_experts")
+    assert (draft._quant_mode, draft._moe_kernel_source) == (
+        common.MoEQuantMode.bfloat16,
+        "vllm_flashinfer_cutlass_bf16",
+    )
+    assert _op(model, "draft_context_shortcut_norm")._scale_factor == 4
+    assert _op(model, "draft_generation_next_shortcut_norm", True)._draft_token_width == (1, 3)
+    split = _vllm_checkpoint(tmp_path / "split", "MXFP8", blocks[:1], **layout)
+    with pytest.raises(InvalidEngineConfigurationError, match="inconsistent checkpoint precision for the MTP routed"):
+        _vllm_model(split, nextn=2)
+
+
+@pytest.mark.parametrize(
+    ("trunk_only", "module"),
+    [
+        ("*eh_proj", "model.language_model.mtp.layers.0.eh_proj"),
+        ("*self_attn*", "model.language_model.mtp.layers.0.block.self_attn.q_proj"),
+        ("*latent_proj", "model.language_model.mtp.layers.0.block.moe.fc1_latent_proj"),
+    ],
+)
+def test_vllm_mxfp8_quantized_draft_linear_is_refused(tmp_path, trunk_only, module):
+    # vLLM quantizes the MTP head with the draft model's quantization; the graph prices its linears as BF16, so a
+    # checkpoint that quantizes one raises when the draft runs.
+    checkpoint = _vllm_checkpoint(tmp_path, "MXFP8")
+    exclusions = [p if p != trunk_only else f"model.language_model.layers.{p}" for p in _NON_EXPERT_EXCLUSIONS]
+    quantization = {"quant_algo": "MXFP8", "exclude_modules": exclusions}
+    (checkpoint / "hf_quant_config.json").write_text(json.dumps({"quantization": quantization}))
+    with pytest.raises(ValueError, match=rf"MXFP8 routed experts only; {re.escape(module)} is quantized"):
+        _vllm_model(checkpoint, nextn=1)
+    _vllm_model(checkpoint)
+
+
+@pytest.mark.parametrize(
+    ("layout", "parallel", "message"),
+    [
+        ({}, {"pp": 2}, "unsupported Nemotron Shortcut parallelism"),
+        # 40 GDP heads over TP 16; the 32 attention heads divide it.
+        ({}, {"tp": 16}, "heads must divide TP"),
+        ({"num_nextn_predict_layers": 0}, {"nextn": 1}, "no MTP layers"),
+    ],
+)
+def test_vllm_invalid_configuration_raises(tmp_path, layout, parallel, message):
+    # As on TensorRT-LLM, an invalid configuration raises instead of leaving auto to the fitted estimators.
+    from aisim_core.sdk.errors import InvalidEngineConfigurationError
+
+    with pytest.raises(InvalidEngineConfigurationError, match=message):
+        _vllm_model(_vllm_checkpoint(tmp_path, **layout), **parallel)
+
+
+def test_vllm_auto_stops_on_an_invalid_configuration(tmp_path):
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+    config = ForwardPassPerfModelConfig(
+        model=str(_vllm_checkpoint(tmp_path)),
+        system="gb200",
+        backend="vllm",
+        worker_type="aggregated",
+        tp=2,
+        pp=2,
+        moe_tp_size=1,
+        moe_ep_size=2,
+        database_mode="SOL",
+        estimation_mode="auto",
+    )
+    with pytest.raises(ValueError, match="unsupported Nemotron Shortcut parallelism"):
+        RustForwardPassPerfModel.best_available(config)
+
+
+def test_vllm_uneven_expert_split_refuses_op_level_only(tmp_path):
+    # vLLM serves 512 experts over EP 3; the graph prices even splits only.
+    model = _vllm_model(_vllm_checkpoint(tmp_path), adp=3, ep=3)
+    with pytest.raises(NotImplementedError, match="uneven expert split"):
+        _ = model.context_ops
+    assert model.get_resident_weights_bytes() > 0
+
+
+def test_vllm_layout_without_experts_takes_no_moe_dimensions(tmp_path):
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+    # A canonical request leaves the MoE dimensions of a layout without MoE layers at their defaults.
+    config = {
+        "model": str(_vllm_checkpoint(tmp_path, layer_types=["linear_attention", "attn", "mlp"])),
+        "system": "gb200",
+        "backend": "vllm",
+        "worker_type": "aggregated",
+        "tp": 2,
+        "database_mode": "SOL",
+        "estimation_mode": "auto",
+    }
+    perf = RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**config))
+    try:
+        assert perf.diagnostics()["provenance"]["selected_estimation_mode"] == "op_level"
+        assert perf.static_phase_latency(batch_size=1, input_tokens=4096, output_tokens=2, prefill=True) > 0
+    finally:
+        perf.close()
+    # The MTP block routes experts, so MTP still needs MoE dimensions that match the attention width.
+    with pytest.raises(ValueError, match="unsupported Nemotron Shortcut parallelism"):
+        RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**config, nextn=1))
+
+
+@pytest.mark.parametrize(
+    ("quant_algo", "override", "message"),
+    [
+        (None, {"gemm_quant_mode": common.GEMMQuantMode.fp8}, "linears as BF16, not gemm_quant_mode fp8"),
+        ("MXFP8", {"gemm_quant_mode": common.GEMMQuantMode.fp8_block}, "not gemm_quant_mode fp8_block"),
+        (None, {"moe_quant_mode": common.MoEQuantMode.fp8_block}, "not moe_quant_mode fp8_block"),
+        ("MXFP8", {"moe_quant_mode": common.MoEQuantMode.bfloat16}, "not moe_quant_mode bfloat16"),
+    ],
+)
+def test_vllm_precision_override_refuses_op_level_only(tmp_path, quant_algo, override, message):
+    # The graph prices the checkpoint's own precision; an override naming another one is not priced as BF16.
+    model = _vllm_model(_vllm_checkpoint(tmp_path, quant_algo), **override)
+    with pytest.raises(NotImplementedError, match=message):
+        _ = model.context_ops
+    assert model.get_resident_weights_bytes() > 0
+
+
+def test_vllm_precision_override_that_matches_the_checkpoint_is_priced(tmp_path):
+    model = _vllm_model(
+        _vllm_checkpoint(tmp_path, "MXFP8"),
+        nextn=1,
+        gemm_quant_mode=common.GEMMQuantMode.bfloat16,
+        moe_quant_mode=common.MoEQuantMode.fp8_block,
+    )
+    assert _op(model, "context_moe_experts")._quant_mode == common.MoEQuantMode.fp8_block
+    assert all(
+        op._quant_mode == common.GEMMQuantMode.bfloat16 for op in model.context_ops if op._name.endswith("_proj")
+    )
+
+
+@pytest.mark.parametrize("override", [{"gemm_quant_mode": "fp8"}, {"moe_quant_mode": "fp8_block"}])
+def test_vllm_auto_moves_past_a_precision_override(tmp_path, override):
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+    config = ForwardPassPerfModelConfig(
+        model=str(_vllm_checkpoint(tmp_path)),
+        system="gb200",
+        backend="vllm",
+        worker_type="aggregated",
+        tp=2,
+        moe_tp_size=1,
+        moe_ep_size=2,
+        database_mode="SOL",
+        estimation_mode="auto",
+        **override,
+    )
+    perf = RustForwardPassPerfModel.best_available(config)
+    try:
+        provenance = perf.diagnostics()["provenance"]
+        assert provenance["selected_estimation_mode"] != "op_level"
+        assert any("this graph prices" in failure for failure in provenance["selection_failures"])
+    finally:
+        perf.close()
+
+
+@pytest.mark.parametrize("norm", [True, False])
+def test_vllm_prices_fc2_norm_only_when_the_checkpoint_has_it(tmp_path, norm):
+    model = _vllm_model(_vllm_checkpoint(tmp_path, moe_use_norm_before_up_proj=norm))
+    assert any(op._name == "context_moe_fc2_norm" for op in model.context_ops) is norm
+
+
+@pytest.mark.parametrize(("post_norm", "disable_mtp"), [(True, False), (True, True), (False, False)])
+def test_vllm_prices_the_shortcut_post_norm_when_the_checkpoint_has_it(tmp_path, post_norm, disable_mtp):
+    # vLLM model.py ShortcutMoELayer: with moe_shortcut_post_norm each shortcut-MoE layer norms its MoE output, and
+    # so does the MTP block when it is one (without moe_shortcut_disable_mtp).
+    layout = {} if disable_mtp else {"moe_shortcut_disable_mtp": False, "mtp_use_repeated_layer": False}
+    model = _vllm_model(_vllm_checkpoint(tmp_path, moe_shortcut_post_norm=post_norm, **layout), nextn=2)
+    # One norm per layer, two more on each of the 5 shortcut-MoE layers and the final norm, at 4 kernels each.
+    assert _op(model, "context_rmsnorm")._scale_factor == 4 * (8 + 2 * 5 + 1 + (5 if post_norm else 0))
+    assert any(op._name == "draft_context_post_norm" for op in model.context_ops) is (post_norm and not disable_mtp)
+
+
+@pytest.mark.parametrize("backend", ["vllm", "trtllm"])
+def test_empirical_refuses_op_level_and_keeps_the_estimator_search(tmp_path, checkpoint, backend):
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+    config = ForwardPassPerfModelConfig(
+        model=str(_vllm_checkpoint(tmp_path / "vllm") if backend == "vllm" else checkpoint),
+        system="gb200",
+        backend=backend,
+        worker_type="aggregated",
+        tp=2,
+        moe_tp_size=1,
+        moe_ep_size=2,
+        database_mode="EMPIRICAL",
+        estimation_mode="auto",
+    )
+    # GDP and NVSA have no empirical estimate, so auto goes on from op_level to the fitted estimators.
+    perf = RustForwardPassPerfModel.best_available(config)
+    try:
+        provenance = perf.diagnostics()["provenance"]
+        assert provenance["selected_estimation_mode"] != "op_level"
+        assert any("has no empirical estimate" in failure for failure in provenance["selection_failures"])
+    finally:
+        perf.close()
+
+
+def test_vllm_op_level_reaches_the_perf_model(tmp_path):
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+    from aisim_core.sdk.errors import PerfDataNotAvailableError
+
+    config = {
+        "model": str(_vllm_checkpoint(tmp_path, "MXFP8")),
+        "system": "gb200",
+        "backend": "vllm",
+        "worker_type": "aggregated",
+        "tp": 2,
+        "moe_tp_size": 1,
+        "moe_ep_size": 2,
+        "nextn": 2,
+        "estimation_mode": "op_level",
+        "fallback_policy": "deny",
+    }
+    perf = RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**config, database_mode="SOL"))
+    try:
+        assert perf.static_phase_latency(batch_size=1, input_tokens=4096, output_tokens=2, prefill=True) > 0
+        metrics = [{"dp_rank": 0, "scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 4096}}]
+        assert perf.estimate_forward_pass_time_ms(metrics) > 0
+    finally:
+        perf.close()
+    # No vLLM tables ship with the package, so silicon op_level fails closed.
+    with pytest.raises(PerfDataNotAvailableError, match="gdp_perf"):
+        perf = RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**config, database_mode="SILICON"))
+        try:
+            perf.static_phase_latency(batch_size=1, input_tokens=4096, output_tokens=2, prefill=True)
+        finally:
+            perf.close()

@@ -819,6 +819,7 @@ pub(crate) mod tests {
             sparse_kv_offload: false,
             sparse_kv_miss_rate: 0.0,
             sparse_kv_fetch_overlap: 0.0,
+            index_query_split: 1,
         };
         let ops = vec![
             OpSpec::Gemm(gemm()),
