@@ -1997,8 +1997,13 @@ def test_fpm_node_spanning_tdep_rank_leaders_run_the_benchmark_launcher(tmp_path
             assert engine_args[engine_args.index("--data-parallel-address") + 1] == "leader.example"
 
 
-def test_fpm_multinode_mnnvl_keeps_default_placement_without_a_clique_label():
-    workload = _k8s_document(_render(_tdep_params(8, 2)), "LeaderWorkerSet")
+@pytest.mark.parametrize("placement", [{}, dict(fpm_compute_domain_claim_template=None, fpm_nvlink_clique_label=None)])
+def test_fpm_multinode_mnnvl_keeps_default_placement(placement):
+    params = _tdep_params(8, 2)
+    params["K8sConfig"].update(placement)
+    artifacts = _render(params)
+    _k8s_document(artifacts, "ComputeDomain")
+    workload = _k8s_document(artifacts, "LeaderWorkerSet")
     for role in ("leaderTemplate", "workerTemplate"):
         spec = workload["spec"]["leaderWorkerTemplate"][role]["spec"]
         assert "podAffinity" not in (spec.get("affinity") or {})
@@ -2037,8 +2042,10 @@ def test_fpm_multinode_mnnvl_claims_a_configured_compute_domain_template(templat
 @pytest.mark.parametrize(
     ("field", "value"),
     [
+        ("fpm_compute_domain_claim_template", ""),
         ("fpm_compute_domain_claim_template", "Bad_Name"),
         ("fpm_compute_domain_claim_template", "a..b"),
+        ("fpm_nvlink_clique_label", ""),
         ("fpm_nvlink_clique_label", "bad key"),
         ("fpm_nvlink_clique_label", "a..b/clique"),
         ("fpm_nvlink_clique_label", f"{'abc.' * 64}com/clique"),

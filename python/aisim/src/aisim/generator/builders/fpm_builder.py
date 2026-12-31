@@ -31,9 +31,6 @@ from aisim.fpm_contract import (
     FPM_ENV_EXPORTED_VARS,
     FPM_ENV_FILENAME,
     FPM_EXITS_WHEN_DONE_ENV,
-    FPM_K8S_DNS_SUBDOMAIN,
-    FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH,
-    FPM_K8S_LABEL_KEY,
     FPM_LAUNCH_ENV_VARS,
     FPM_MANIFEST_FILENAME,
     FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSIONS,
@@ -44,6 +41,7 @@ from aisim.fpm_contract import (
     fpm_result_schema_version_text,
     fpm_validate_benchmark_output_path,
     fpm_validate_resolved_config_path,
+    validate_fpm_k8s_placement,
 )
 
 from .dgd_model import DGD, ComputeDomainDoc, DGDService, MainContainer, _dump_k8s_yaml
@@ -142,6 +140,11 @@ def build_fpm_artifacts(
         fields = ", ".join(f"DynConfig.{key}" for key in unsupported_dyn_features)
         raise ValueError(f"FPM V1 does not support router or planner configuration: {fields}")
 
+    k8s = context.get("K8sConfig") or {}
+    if not isinstance(k8s, dict):
+        raise TypeError("K8sConfig must be a mapping")
+    validate_fpm_k8s_placement(k8s, executor="k8s", prefix="fpm_")
+
     if launch is not None:
         return _build_declared_artifacts(context, backend, launch, resolved_facts, param_values)
 
@@ -184,6 +187,7 @@ def build_fpm_artifacts(
         env,
         spanning_dp_rank_nodes=topology["nodes_per_data_parallel_rank"] if topology["data_parallel_size"] > 1 else 1,
     )
+    external_claim_template = k8s.get("fpm_compute_domain_claim_template")
     workload = _lower_worker_to_resource(
         context,
         worker,
@@ -192,6 +196,7 @@ def build_fpm_artifacts(
         orchestrator=orchestrator,
         compute_domain=compute_domain,
         preserve_compute_domain=preserve_compute_domain,
+        external_claim_template=external_claim_template,
         efa_resource_name=_efa_resource_name(resolved_facts),
     )
     resource_documents = _resource_documents(
@@ -199,7 +204,7 @@ def build_fpm_artifacts(
         compute_domain,
         topology,
         preserve_compute_domain=preserve_compute_domain,
-        external_claim_template=_external_claim_template(context.get("K8sConfig") or {}),
+        external_claim_template=external_claim_template,
     )
 
     return {
@@ -986,11 +991,11 @@ def _lower_worker_to_resource(
     preserve_compute_domain: bool,
     efa_resource_name: str | None,
     drop_working_dir: bool = False,
+    external_claim_template: str | None = None,
 ) -> dict[str, Any]:
     k8s = context.get("K8sConfig") or {}
     if not isinstance(k8s, dict):
         raise TypeError("K8sConfig must be a mapping")
-    clique_label = _nvlink_clique_label(k8s)
     compute_domain_channel = compute_domain.channel_name if compute_domain is not None else None
     if compute_domain_channel is not None and (
         not isinstance(compute_domain_channel, str) or not compute_domain_channel
@@ -1008,7 +1013,7 @@ def _lower_worker_to_resource(
     )
     metadata = _resource_metadata(context)
     if preserve_compute_domain:
-        _bind_nvlink_domain(pod_spec, k8s, metadata, clique_label)
+        _bind_nvlink_domain(pod_spec, external_claim_template, metadata, k8s.get("fpm_nvlink_clique_label"))
     if topology["node_count"] == 1:
         return {
             "apiVersion": "v1",
@@ -1068,40 +1073,11 @@ def _lower_worker_to_resource(
     }
 
 
-def _external_claim_template(k8s: dict[str, Any]) -> str | None:
-    """Return a configured ResourceClaimTemplate of an existing ComputeDomain, if any."""
-
-    name = k8s.get("fpm_compute_domain_claim_template")
-    if name in (None, ""):
-        return None
-    if (
-        not isinstance(name, str)
-        or len(name) > FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH
-        or not re.fullmatch(FPM_K8S_DNS_SUBDOMAIN, name)
-    ):
-        raise ValueError("K8sConfig.fpm_compute_domain_claim_template must be a Kubernetes resource name")
-    return name
-
-
-def _nvlink_clique_label(k8s: dict[str, Any]) -> str | None:
-    clique_label = k8s.get("fpm_nvlink_clique_label")
-    if clique_label in (None, ""):
-        return None
-    if not isinstance(clique_label, str):
-        raise TypeError("K8sConfig.fpm_nvlink_clique_label must be a node label key")
-    if len(clique_label.rpartition("/")[0]) > FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH or not re.fullmatch(
-        FPM_K8S_LABEL_KEY, clique_label
-    ):
-        raise ValueError("K8sConfig.fpm_nvlink_clique_label must be a Kubernetes label key")
-    return clique_label
-
-
 def _bind_nvlink_domain(
-    pod_spec: dict[str, Any], k8s: dict[str, Any], metadata: dict[str, Any], clique_label: str | None
+    pod_spec: dict[str, Any], template: str | None, metadata: dict[str, Any], clique_label: str | None
 ) -> None:
     """Keep every pod of a multi-node MNNVL worker in one ComputeDomain and one NVLink clique."""
 
-    template = _external_claim_template(k8s)
     if template is not None:
         # The named template belongs to a ComputeDomain the operator created; the workload claims it instead of
         # the generated one, which is then not emitted.
