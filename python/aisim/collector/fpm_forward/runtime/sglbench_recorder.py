@@ -21,8 +21,8 @@ What it does
     result or exception on unchanged. Around these calls it writes a log:
 
     - one header line, after the stock ``__init__`` has returned: which process this is, the admission limits
-      the scheduler holds, the captured graph sizes, the dtype of its KV pool, and the settings a reader tests
-      before it trusts a run;
+      the scheduler holds, its context length, the captured graph sizes, the dtype of its KV pool, the GPU and
+      the torch build of the process, and the settings a reader tests before it trusts a run;
     - one batch line per call of ``process_batch_result``: the forward mode, the request ids, the launch time
       SGLang stamped on the batch, the time at which the output of the batch was on the host, and the token
       counts of all attention-DP ranks in the step, as the batch holds them;
@@ -30,6 +30,12 @@ What it does
 
     A recorder that cannot open its log leaves a working scheduler and no header. A reader must refuse a run
     in which a scheduler process has no header, and must fail a run on any fault line.
+
+Power recorder format 4
+    With AISIM_SGLBENCH_POWER=1, each header adds power_mode and its local GPU UUID. Only the leader writes
+    power lines. A line identifies the tagged run, the opening or closing step, and the local monotonic times
+    around its NVML read. It carries cumulative energy in mJ per GPU or a read error. Batch lines keep their
+    existing format.
 
 Log format 3
     Directory: the value of ``AISIM_SGLBENCH_RECORDER_DIR``, which the launcher creates for each run. One file
@@ -39,21 +45,39 @@ Log format 3
     Header::
 
         {"type": "header", "format": 3, "pid": int, "class": str, "mro": [str, str, str], "sglang_version": str,
-         "leader": bool, "ranks": {...}, "limits": {...}, "decode_graph_sizes": [int, ...],
-         "prefill_graph_sizes": [int, ...], "enable_overlap": bool, "kv_cache_stored_dtype": str,
-         "checks": {...}}
+         "leader": bool, "ranks": {...}, "limits": {...}, "context_length": int,
+         "decode_graph_sizes": [int, ...], "prefill_graph_sizes": [int, ...], "enable_overlap": bool,
+         "kv_cache_stored_dtype": str,
+         "host": {"gpu_model": str, "gpu_count": int, "torch": str, "cuda": str | null}, "checks": {...}}
 
     ``ranks``, ``limits`` and ``checks`` hold the names listed in ``_RANK_NAMES``, ``_LIMIT_NAMES`` and
     ``_CHECK_NAMES``. A value that could not be read is written as ``{"unreadable": "<repr of the error>"}``.
-    It is never left out and never replaced by a default.
+    It is never left out and never replaced by a default. Each of the four values of ``host`` is read on its
+    own, so one of them can be marked while the others are there.
+
+    ``context_length`` is the context length the model worker of this process serves with:
+    ``tp_worker.model_config.context_len`` (srt/managers/tp_worker.py, ``TpModelWorker._init_model_config``;
+    srt/configs/model_config.py, ``ModelConfig._derive_context_length``). It is the configured context length
+    when one was given and otherwise the length the model's own config gives. ``limits`` does not hold it:
+    ``max_req_input_len`` there is derived from it and from the size of the KV pool
+    (``TpModelWorker.get_worker_info``), so it can be lower.
+
+    ``host`` describes the GPU and the torch build of this process, which holds a CUDA context once its model
+    is loaded. Another process that asked for the same would have to create a context of its own:
+    ``gpu_model`` is ``torch.cuda.get_device_name(model_runner.gpu_id)``, the name of the GPU the model runner
+    of this process runs on (srt/model_executor/model_runner.py, ``ModelRunner.__init__``); ``gpu_count`` is
+    ``torch.cuda.device_count()``, the GPUs this process can see; ``torch`` is ``torch.__version__`` and
+    ``cuda`` is ``torch.version.cuda``, which is null for a build without CUDA. torch is taken from
+    ``sys.modules`` and never imported here. SGLang's own environment report reads the same four names
+    (``check_env.py``); the torch source was not read.
 
     ``kv_cache_stored_dtype`` is the torch dtype the KV pool of this process was built with, as text:
     ``str(model_runner.kv_cache_dtype)``, for example ``"torch.bfloat16"`` or ``"torch.float8_e4m3fn"``. It is
     what SGLang made of ``--kv-cache-dtype`` once the model was loaded (srt/model_executor/model_runner.py,
     ``ModelRunner.configure_kv_cache_dtype``; srt/mem_cache/kv_cache_dtype.py, ``configure_kv_cache_dtype``):
     with ``auto`` the dtype of the model, or an FP8 dtype for a model whose quantization config asks for an
-    FP8 KV cache. The argument alone does not say which. It is the only key format 3 adds to format 2; every
-    other key and every batch line is unchanged.
+    FP8 KV cache. The argument alone does not say which. Format 3 adds this key, ``context_length`` and
+    ``host`` to format 2; every other key and every batch line is unchanged.
 
     Batch line::
 
@@ -104,6 +128,29 @@ Steps
     tokens, so batches of one step carry the same number on every rank. That, and not a time, is what a
     reader may hold against another process's log, together with ``global_num_tokens``.
 
+What a result file takes from a log
+    The header of a rank's leader holds what only a scheduler process knows of the ``engine`` block of a
+    result (``aisim.selfbench.result``, runtime/selfbench_contract.py). The header key on the left gives the
+    result key on the right::
+
+        limits.chunked_prefill_size   engine.limits.max_num_batched_tokens (null when chunking is off)
+        limits.max_running_requests   engine.limits.max_num_seqs
+        context_length                engine.limits.context_length
+        limits.max_total_num_tokens   engine.limits.max_kv_tokens
+        limits.page_size              engine.limits.kv_block_tokens
+        limits.max_prefill_tokens     engine.native.limits.max_prefill_tokens (SGLang's own name)
+        kv_cache_stored_dtype         engine.kv_cache.stored_dtype
+        checks.disable_radix_cache    engine.kv_cache.prefix_cache, negated
+        host.gpu_model, host.gpu_count, host.torch, host.cuda
+                                      engine.host, under the same four names
+
+    The stamps of a batch line are the ``start`` and ``end`` of a sample of a result
+    (``results[].fpms[].samples[]``), both on the clock of the rank's leader. A prefill sample runs from
+    ``launch_ts`` to ``out_ts`` of the one extend batch of the measured shot. Decode step ``i`` ends at
+    ``out_ts`` of the ``i``-th decode batch of the run and starts at ``out_ts`` of the batch before it, which
+    for the first step is the last extend batch of the run. sglbench_driver.py takes its samples from these
+    two keys, so a batch line needs no further stamp.
+
 Checked against SGLang v0.5.22 (baa9befa381511cd4d56f83980951e5a45fffc6d) and
 v0.5.23 (297e54fd105e974cdf401e5b4d20253a22c16f90) of ``sgl-project/sglang`` (Apache-2.0), by reading these files
 under ``python/sglang`` at both tags::
@@ -134,7 +181,10 @@ under ``python/sglang`` at both tags::
     srt/managers/scheduler_components/ipc_channels.py  SchedulerIpcChannels.create
     srt/managers/schedule_policy.py      _IS_HIP
     srt/managers/tp_worker.py            TpModelWorker.__init__, TpModelWorker.model_runner,
-                                         TpModelWorker.get_worker_info
+                                         TpModelWorker._init_model_config, TpModelWorker.get_worker_info
+    srt/configs/model_config.py          ModelConfig.from_server_args, ModelConfig._derive_context_length
+    check_env.py                         the torch names it reads for the GPU, the torch version and the CUDA
+                                         version
     srt/model_executor/forward_batch_info.py  ForwardMode (member names), ForwardBatch.prepare_mlp_sync_batch
     srt/model_executor/model_runner.py   ModelRunner.init_cuda_graphs, ModelRunner.__init__,
                                          ModelRunner.initialize, ModelRunner.configure_kv_cache_dtype,
@@ -194,6 +244,10 @@ layers, a model whose ``auto`` pool is not bfloat16, and a value that is marked 
 the tests only, where the scheduler and its model runner are FAKE. The files of the runs are not kept in this
 repository.
 
+The header keys ``context_length`` and ``host`` have not run on an engine: the launches named above wrote
+headers without them. ``context_length`` rests on the source at both tags, and ``host`` on the four torch
+names, with FAKE objects in the tests for both.
+
 No upstream function or block of source is copied. What follows SGLang and Dynamo is named in the header of this
 file and recorded in THIRD_PARTY_NOTICES.md. For this module that is SGLang alone.
 """
@@ -206,11 +260,17 @@ import os
 import sys
 import time
 
-# The one environment variable this module reads. The launcher sets it before it builds the engine, and the
-# scheduler processes inherit it.
+# Scheduler processes inherit the recorder settings before the engine is built.
 ENV_RECORDER_DIR = "AISIM_SGLBENCH_RECORDER_DIR"
+ENV_POWER = "AISIM_SGLBENCH_POWER"
 
 RECORD_FORMAT = 3
+POWER_RECORD_FORMAT = 4
+# The standalone runtime bundle has no dependency on aisim.fpm_contract.
+_POWER_MIN_WINDOW_S = 2.0  # FPM_POWER_MIN_WINDOW_S in the host contract.
+_POWER_MIN_DECODE_INTERVALS = 10  # FPM_POWER_LATENCY_GATE_MIN_STEPS in the host contract.
+_POWER_OPEN_STEP = 3
+_POWER_BATCH_MODES = {"prefill": "EXTEND", "decode": "DECODE"}
 
 # The name of the subclass. A reader compares the header's "class" with it. It is the only sign that the hook
 # was applied: SGLang logs a hook that failed to apply and builds the stock class instead
@@ -296,6 +356,12 @@ _CHECK_PRESENCE_NAMES = (
 # operator gave none. is_hip is the module constant sglang.srt.managers.schedule_policy._IS_HIP.
 _CHECK_NAMES = (*_CHECK_VALUE_NAMES, *_CHECK_PRESENCE_NAMES, "pp_max_micro_batch_size", "is_hip")
 
+# The values of the header's "host": the GPU this scheduler process runs on, the GPUs it can see, and the
+# torch and CUDA versions of its torch build. They are read in the scheduler process, which holds a CUDA
+# context once its model is loaded; the names are those of the result's ``engine.host``
+# (runtime/selfbench_contract.py).
+_HOST_NAMES = ("gpu_model", "gpu_count", "torch", "cuda")
+
 # Every SGLang name this module reaches by an import, as an attribute of an imported class or as a field of
 # the batch and result objects SGLang hands it, as far as the name exists before a scheduler is built:
 # (module, name, kind). sglbench_preflight.py imports each module and looks each name up, so an image whose
@@ -313,10 +379,11 @@ _CHECK_NAMES = (*_CHECK_VALUE_NAMES, *_CHECK_PRESENCE_NAMES, "pp_max_micro_batch
 #   and ``MODE_IDLE``).
 # Not listed, because only an object of a running scheduler holds them: the attributes that
 # ``Scheduler.__init__`` sets (``_LIMIT_NAMES``, ``_CHECK_VALUE_NAMES``, ``_CHECK_PRESENCE_NAMES``,
-# ``recv_from_tokenizer``, ``enable_overlap``, ``tp_worker`` with its model runner, whose graph runners and
-# ``kv_cache_dtype`` exist once the runner has loaded its model), the values of ``get_parallel()``
-# (``_RANK_NAMES``), ``Req.rid`` and ``synchronize`` of the copy event. The header marks a value it cannot
-# read, and a batch that cannot be read gets a fault line.
+# ``recv_from_tokenizer``, ``enable_overlap``, ``tp_worker`` with its model config and its model runner, whose
+# ``gpu_id`` is set when the runner is built and whose graph runners and ``kv_cache_dtype`` exist once it has
+# loaded its model), the values of ``get_parallel()`` (``_RANK_NAMES``), ``Req.rid`` and ``synchronize`` of
+# the copy event. The header marks a value it cannot read, and a batch that cannot be read gets a fault line.
+# The four torch names of the header's "host" are not SGLang's and have no row either.
 SGLANG_SEAM_NAMES = (
     ("sglang", "__version__", "name"),
     ("sglang.srt.managers.scheduler", "Scheduler", "class"),
@@ -517,6 +584,69 @@ def _kv_cache_stored_dtype(scheduler) -> str:
     return str(dtype)
 
 
+def _context_length(scheduler) -> int:
+    # sglang/srt/managers/tp_worker.py, TpModelWorker._init_model_config builds model_config with
+    # ModelConfig.from_server_args inside TpModelWorker.__init__, and ModelConfig._derive_context_length
+    # (sglang/srt/configs/model_config.py) sets context_len on it: the configured context length when one was
+    # given, else the length the model's config gives. TpModelWorker.get_worker_info bounds a request by it
+    # (context_len - 1, or the KV capacity when that is lower), which is where max_req_input_len of the
+    # limits comes from. The Scheduler builds a model config of its own from the same record
+    # (Scheduler.init_model_config); the worker's is read because it is the one that bounds a request.
+    return _whole_number(scheduler.tp_worker.model_config.context_len, "tp_worker.model_config.context_len")
+
+
+def _torch():
+    # A scheduler process has loaded its model when the header is written, so torch is imported. It is taken
+    # from sys.modules: an import here would load torch into a process that has none, and this module must
+    # import where torch is not installed.
+    module = sys.modules.get("torch")
+    if module is None:
+        raise RuntimeError("torch is not imported in this process")
+    return module
+
+
+def _gpu_model(scheduler) -> str:
+    # sglang/srt/model_executor/model_runner.py, ModelRunner.__init__ keeps the index of the GPU it runs on as
+    # gpu_id and selects that device. TpModelWorker.__init__ hands it the index that
+    # Scheduler.init_tp_model_worker took from get_device().gpu_id. The name is asked for that index and not
+    # for the device that is current, which is a state of the calling thread.
+    gpu_id = _whole_number(scheduler.tp_worker.model_runner.gpu_id, "model_runner.gpu_id")
+    name = _torch().cuda.get_device_name(gpu_id)
+    if not isinstance(name, str):
+        raise TypeError(f"torch.cuda.get_device_name({gpu_id}) is a {type(name).__name__}, not a str")
+    return name
+
+
+def _gpu_count() -> int:
+    return _whole_number(_torch().cuda.device_count(), "torch.cuda.device_count()")
+
+
+def _torch_version() -> str:
+    version = _torch().__version__
+    if not isinstance(version, str):
+        raise TypeError(f"torch.__version__ is a {type(version).__name__}, not a str")
+    # torch's version is an object of a subclass of str; the header holds its plain text.
+    return str(version)
+
+
+def _cuda_version():
+    version = _torch().version.cuda
+    if version is not None and not isinstance(version, str):
+        raise TypeError(f"torch.version.cuda is a {type(version).__name__}, not a str or None")
+    return version
+
+
+def _host(scheduler) -> dict:
+    """The GPU of this process and its torch build, each value read on its own (``_HOST_NAMES``)."""
+    readers = {
+        "gpu_model": lambda: _gpu_model(scheduler),
+        "gpu_count": _gpu_count,
+        "torch": _torch_version,
+        "cuda": _cuda_version,
+    }
+    return {name: _guarded(readers[name]) for name in _HOST_NAMES}
+
+
 def _checks(scheduler) -> dict:
     values = _read_each(scheduler, _CHECK_VALUE_NAMES)
     for name in _CHECK_PRESENCE_NAMES:
@@ -541,10 +671,12 @@ def _header(scheduler) -> dict:
         "leader": _guarded(lambda: _is_leader(scheduler)),
         "ranks": _parallel_values(_RANK_NAMES),
         "limits": _read_each(scheduler, _LIMIT_NAMES),
+        "context_length": _guarded(lambda: _context_length(scheduler)),
         "decode_graph_sizes": _guarded(lambda: _decode_graph_sizes(scheduler)),
         "prefill_graph_sizes": _guarded(lambda: _prefill_graph_sizes(scheduler)),
         "enable_overlap": _guarded(lambda: _enable_overlap(scheduler)),
         "kv_cache_stored_dtype": _guarded(lambda: _kv_cache_stored_dtype(scheduler)),
+        "host": _host(scheduler),
         "checks": _checks(scheduler),
     }
 
@@ -552,6 +684,115 @@ def _header(scheduler) -> dict:
 # ---------------------------------------------------------------------------------------------------------------
 # Log of one scheduler process
 # ---------------------------------------------------------------------------------------------------------------
+
+
+def _power_gpu_uuid() -> str:
+    import torch
+
+    # SGLang binds the model runner's CUDA device in the scheduler process.
+    return _cuda_gpu_uuid(torch.cuda, torch.cuda.current_device())
+
+
+def _cuda_gpu_uuid(cuda, device: int) -> str:
+    value = getattr(cuda.get_device_properties(device), "uuid", None)
+    if not value:
+        raise RuntimeError(f"CUDA device {device} has no UUID")
+    uuid = str(value)
+    return uuid if uuid.startswith("GPU-") else f"GPU-{uuid}"
+
+
+def _power_energy_reader():
+    import pynvml
+    import torch
+
+    # The pilot gives one worker exactly two visible devices. The artifact
+    # must compare these UUIDs against the UUID reported by each TP rank.
+    if torch.cuda.device_count() != 2:
+        raise RuntimeError("SGLang power recording requires exactly two visible CUDA devices")
+    uuids = [_cuda_gpu_uuid(torch.cuda, device) for device in range(2)]
+    pynvml.nvmlInit()
+    try:
+        handles = {uuid: pynvml.nvmlDeviceGetHandleByUUID(uuid) for uuid in uuids}
+    except Exception:
+        pynvml.nvmlShutdown()
+        raise
+
+    def read_energy():
+        return [
+            {"gpu_uuid": uuid, "energy_mj": pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)}
+            for uuid, handle in handles.items()
+        ]
+
+    # Like the log file, the handles belong to the scheduler process.
+    return read_energy
+
+
+class _PowerWindow:
+    def __init__(self):
+        self.run = None
+        self.steps = 0
+        self.opened_at = None
+        self.closed = False
+        self.read_energy = None
+
+    def observe(self, *, mode: str, rids: list[str], forward_iter: int, out_ts: float) -> dict | None:
+        # Request IDs use pw-<phase>-<run>-<request>, with no hyphens in the run token.
+        if not rids or not rids[0].startswith("pw-"):
+            return None
+        parts = rids[0].split("-", 3)
+        if len(parts) != 4 or not parts[2] or _POWER_BATCH_MODES.get(parts[1]) != mode:
+            return None
+        run = "-".join(parts[:3])
+        if any(not rid.startswith(run + "-") for rid in rids):
+            return None
+        if self.run != run:
+            self.run = run
+            self.steps = 0
+            self.opened_at = None
+            self.closed = False
+        if self.closed:
+            return None
+
+        self.steps += 1
+        if self.steps == _POWER_OPEN_STEP:
+            event = "open"
+        elif (
+            self.opened_at is not None
+            and out_ts - self.opened_at >= _POWER_MIN_WINDOW_S
+            and (mode != "DECODE" or self.steps - _POWER_OPEN_STEP >= _POWER_MIN_DECODE_INTERVALS)
+        ):
+            event = "close"
+        else:
+            return None
+
+        # Deviation from eager TP2 serving with overlap enabled.
+        # The leader synchronously reads both counters before stock result processing. Initialization
+        # and handle lookup on the first read also delay the scheduler, even though t0 excludes them.
+        # Either delay can shift the launch timing and change the mix of work and idle time in the window.
+        # The H200 pilot recorded the read intervals and compared both modes (AISIM-2519). Their
+        # contribution to serving throughput is uncertain because the pilot used one fixed-order pair.
+        # Retire this intervention once an off-thread sampler can match the same verified GPU windows.
+        record = {"type": "power", "event": event, "run": run, "forward_iter": forward_iter}
+        record["t0"] = time.monotonic()
+        try:
+            if self.read_energy is None:
+                self.read_energy = _power_energy_reader()
+                record["t0"] = time.monotonic()
+            record["gpus"] = self.read_energy()
+        except Exception as error:
+            record["error"] = "nvml_error"
+            record["detail"] = _describe(error)
+            self.closed = True
+        finally:
+            record["t1"] = time.monotonic()
+        if "error" not in record:
+            if event == "open":
+                # Start the minimum-duration test at the end of the opening
+                # read, so setup and counter-read time cannot fill the window.
+                self.opened_at = record["t1"]
+            else:
+                self.closed = True
+        return record
 
 
 class _RecorderLog:
@@ -570,6 +811,11 @@ class _RecorderLog:
         self._seq = 0
         self._run_return: dict[int, float] = {}
         header = _header(scheduler)
+        self._power_window = None
+        if os.environ.get(ENV_POWER) == "1":
+            header.update(format=POWER_RECORD_FORMAT, power_mode=True, gpu_uuid=_guarded(_power_gpu_uuid))
+            if header["leader"] is True:
+                self._power_window = _PowerWindow()
         path = os.path.join(directory, f"{LOG_FILE_PREFIX}{os.getpid()}{LOG_FILE_SUFFIX}")
         # Mode "x": the file must be new. Process ids repeat, and a second header after the lines of another
         # process would break the rule that the header is the first line. The directory is not created here:
@@ -666,6 +912,9 @@ class _RecorderLog:
         for kind in set(map(type, rids)):
             if not issubclass(kind, str):
                 raise TypeError(f"a request id of the batch is a {kind.__name__}, not a str")
+        power = None
+        if self._power_window is not None and copy_done is not None:
+            power = self._power_window.observe(mode=mode, rids=rids, forward_iter=forward_iter, out_ts=out_ts)
         if mode == "EXTEND":
             # ScheduleBatch.prepare_for_extend sets all three: the tokens this extend batch computes, and per
             # request the cached and the computed tokens. ScheduleBatch.prepare_for_decode leaves them as they
@@ -723,6 +972,8 @@ class _RecorderLog:
         # the same number.
         self._seq = seq
         self._write(text)
+        if power is not None:
+            self._write(json.dumps(power, separators=(",", ":"), allow_nan=False))
 
 
 def _report_no_log(error: BaseException) -> None:

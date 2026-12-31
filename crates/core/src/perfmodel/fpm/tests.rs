@@ -132,6 +132,11 @@ pub(crate) fn fixture_engine_config() -> EngineConfig {
         fpm_parquet_path: None,
         decoder_replay: false,
         moe_kernel_source: None,
+        linear_attention_prefill_backend: None,
+        linear_attention_decode_backend: None,
+        linear_attention_verify_backend: None,
+        linear_attention_replayssm_spec: false,
+        cuda_graph_backend_prefill: None,
         kv_block_size: None,
         parallel: ParallelMapping {
             tp_size: 8,
@@ -222,6 +227,7 @@ pub(super) fn direct_coverage_model(dir: &std::path::Path) -> ForwardPassPerfMod
     ));
     let op = |phase: FpmPhase| {
         Op::FpmForward(FpmForwardOp {
+            tgp_cap_w: None,
             name: format!("fpm_forward_{}", phase.as_str()),
             phase,
             model_path: "org/model-a".into(),
@@ -257,14 +263,15 @@ fn direct_coverage_records_real_resolutions_and_mixed_baselines() {
     let mixed = ForwardPassMetrics {
         scheduled_requests: ScheduledRequestMetrics {
             num_prefill_requests: 1,
-            sum_prefill_tokens: 100,
+            sum_prefill_tokens: 88,
             num_decode_requests: 12,
             sum_decode_kv_tokens: 96,
             ..Default::default()
         },
         ..Default::default()
     };
-    // Same graph bracket rows 9/16 give decode=16, floor=12. Prefill=10.
+    // Same graph bracket rows 9/16 give decode=16, floor=12. Prefill=10 at
+    // the pass's 88 + 12 = 100 tokens.
     assert_eq!(
         model.estimate_forward_pass_time_ms(&[mixed]).unwrap(),
         Some(14.0)
@@ -289,7 +296,7 @@ fn direct_coverage_keeps_partial_failures_and_excludes_fake_rows() {
     let mixed = ForwardPassMetrics {
         scheduled_requests: ScheduledRequestMetrics {
             num_prefill_requests: 1,
-            sum_prefill_tokens: 100,
+            sum_prefill_tokens: 92,
             num_decode_requests: 8,
             sum_decode_kv_tokens: 256,
             ..Default::default()
@@ -1123,6 +1130,42 @@ fn fallback_regression_returns_none_until_sufficient_data() {
             .estimate_forward_pass_time_ms(&[ForwardPassMetrics::default()])
             .unwrap(),
         Some(0.0)
+    );
+}
+
+#[test]
+fn mixed_regression_recovers_coverage_after_observing_smaller_passes() {
+    let mut model =
+        regression_model(ForwardPassWorkerType::Aggregated, Default::default()).unwrap();
+    // With fixed decode work, T(P) = P - 5 ms fits the prefill-token axis
+    // exactly. Extrapolating to one prefill token would give -4 ms.
+    for p in 6..=15 {
+        model
+            .tune_with_fpms(&[vec![mixed_fpm(p, 100, f64::from(p - 5) / 1000.0)]])
+            .unwrap();
+    }
+    let small = [mixed_fpm(1, 100, 0.0)];
+    assert_eq!(
+        model.diagnostics().readiness,
+        ForwardPassPerfReadiness::Ready
+    );
+    assert_eq!(model.estimate_forward_pass_time_ms(&small).unwrap(), None);
+    assert_eq!(
+        model
+            .estimate_forward_pass_time_ms(&[ForwardPassMetrics::default()])
+            .unwrap(),
+        Some(0.0)
+    );
+    for p in 1..=5 {
+        model
+            .tune_with_fpms(&[vec![mixed_fpm(p, 100, 0.005)]])
+            .unwrap();
+    }
+    assert!(
+        model
+            .estimate_forward_pass_time_ms(&small)
+            .unwrap()
+            .is_some_and(|ms| ms > 0.0)
     );
 }
 

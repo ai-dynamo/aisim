@@ -343,6 +343,8 @@ def render_backend_templates(
     _context_sink: Optional[Callable[[dict[str, Any]], None]] = None,
     _engine_context_sink: Optional[Callable[[dict[str, dict[str, Any]]], None]] = None,
     resolved_facts: Any = None,
+    *,
+    fpm_launch: Any = None,
 ) -> dict[str, str]:
     """
     Render templates for a specific backend with version-specific template selection.
@@ -363,10 +365,19 @@ def render_backend_templates(
             same model defaults; ``run_pipeline`` passes its already-resolved facts
             to avoid double resolution. A generic model (``model is None``) is a
             strict no-op, leaving the no-fact baseline byte-identical.
+        fpm_launch: Launch description of a self-benchmark backend
+            (``aisim.fpm_contract.FpmLaunchSpec``). Accepted for
+            ``deployment_target='fpm'`` only, where it is handed to the FPM
+            target unread; no rule, mapping or template sees it.
 
     Returns:
         Dictionary mapping template names to rendered content
     """
+    if fpm_launch is not None and deployment_target != "fpm":
+        raise ValueError(
+            f"A launch description is accepted for deployment_target 'fpm' only, not for {deployment_target!r}"
+        )
+
     if templates_dir is None:
         templates_dir = str(_TEMPLATE_ROOT / backend)
 
@@ -670,6 +681,9 @@ def render_backend_templates(
     context["encode_engine_args_inline"] = rendered_templates.get("extra_engine_args_encode.yaml", "")
 
     # Resolve CLI args template (version-specific preferred)
+    from aisim.generator.linear_attention import require_rendered_lanes
+    from aisim.generator.prefill_cuda_graph import require_rendered_prefill_cuda_graph
+
     cli_template_candidates = list(template_path.glob("cli_args*.j2"))
     cli_template_file = _select_versioned_template(cli_template_candidates, "cli_args", ".j2", version)
     _log_versioned_template_selection("CLI args", cli_template_file, "cli_args", ".j2", version)
@@ -686,6 +700,19 @@ def render_backend_templates(
         else:
             cli = _format_cli_args(backend, wc)
         cli_list = shlex.split(cli) if cli else []
+        # A set linear-attention lane or prefill graph backend must reach the
+        # launch line of the version actually rendered, which can differ from
+        # the prediction's data version.
+        rendered_check = {
+            "backend": backend,
+            "version": version,
+            "template": cli_template_file.name if cli_template_file is not None else None,
+            "worker": worker,
+            "worker_params": params_obj.get(worker) or {},
+            "cli_args": cli_list,
+        }
+        require_rendered_lanes(**rendered_check)
+        require_rendered_prefill_cuda_graph(**rendered_check)
         if worker == "prefill":
             context["prefill_cli_args"] = cli
             context["prefill_cli_args_list"] = cli_list
@@ -888,6 +915,9 @@ def render_backend_templates(
         # complete engine launch script. The builder consumes the same fully
         # resolved vLLM context as the normal typed K8s builder, so rule/mapping/
         # versioned-template output remains the source of the base argv.
+        # With a launch description the builder takes the backend's resolved
+        # context for the infrastructure only; the declared command replaces
+        # the argv that rules, mappings and templates produced.
         from aisim.generator.builders.fpm_builder import build_fpm_artifacts
 
         fpm_context = _assemble_k8s_context(context, has_engine_templates)
@@ -898,6 +928,7 @@ def render_backend_templates(
             backend,
             resolved_facts=resolved_facts,
             param_values=param_values,
+            launch=fpm_launch,
         )
     elif deployment_target == "dynamo-python":
         # Dynamo deployment using Dynamo's Python config modifiers

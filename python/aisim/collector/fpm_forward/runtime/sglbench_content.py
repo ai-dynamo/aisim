@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# The text recipe (conversation_texts) and the text chains follow _kvwarm_load_texts and _kvwarm_chain_token_ids of
-# ai-dynamo/dynamo (Apache-2.0, https://github.com/ai-dynamo/dynamo), components/src/dynamo/vllm/
-# instrumented_scheduler.py at b20fe6fe94021b854597965c7305931175e8f482. The docstring also names its content-seed
-# variable; the caller passes its value as the seed. See THIRD_PARTY_NOTICES.md.
+# The text chains that a plan with a pool cuts its prompts from are those of selfbench_content.py, whose header
+# names what they, the text recipe and the dataset of a text run follow of ai-dynamo/dynamo (Apache-2.0,
+# https://github.com/ai-dynamo/dynamo), components/src/dynamo/vllm/instrumented_scheduler.py at
+# b20fe6fe94021b854597965c7305931175e8f482. The docstring of this module names the content-seed variable of
+# that file, whose meaning the seed argument has. See THIRD_PARTY_NOTICES.md.
 
 """Token content and request ids for the SGLang self-benchmark producer.
 
@@ -11,9 +12,11 @@ This module is for timing prefill and decode batches inside a running SGLang eng
 request must find an exact, planned number of its prompt tokens in SGLang's prefix cache. It supplies the
 prompts (lists of token ids) that make that number exact by construction, and request ids that name the
 run, point, stage, attempt, rank and slot of a request, for joining responses to scheduler batches. It
-submits nothing and times nothing; that is the caller's part. It runs inside the SGLang pod: standard
-library only, no import of another ``sglbench_*`` module, no environment variable (the seed is an argument),
-no file access and no tokenizer (dataset records and token ids are arguments).
+submits nothing and times nothing; that is the caller's part. It runs inside the SGLang pod: the standard
+library and, of the folder, the contract module, the grid module and the content that every backend shares
+(``selfbench_contract``, ``sglbench_grid`` and ``selfbench_content``: the token streams, the text pool and its
+chains). It reads no environment variable (the seed is an argument), no file and no tokenizer (token ids are
+arguments).
 
 Content sources
 ---------------
@@ -29,6 +32,17 @@ The caller builds the pool. ``conversation_texts`` turns the parsed records of a
 texts, the caller tokenizes them with the served tokenizer, without special tokens, and ``TextPool`` keeps the
 ids that lie inside the range its caller gives it, which holds the token range and can be wider. Both sources
 share everything else: the slots, the allocated first tokens, the counters and the guards described below.
+
+A request and a result of the self-benchmark (runtime/selfbench_contract.py) name the two sources
+``seeded_token_ids`` and ``dataset_text``. ``content_word`` gives the word of a source and ``content_source``
+the source of a word. The second word names where the tokens come from; the name of this module also says how
+a prompt is cut from them.
+
+The dataset of a text run
+-------------------------
+The file that a text run takes its texts from is found, fetched, hashed and read by the content module that
+every backend shares (selfbench_content.py ``load_dataset``, which says what a ``DatasetError`` stands for).
+The launcher calls it, tokenizes the texts and builds the ``TextPool`` of the plan.
 
 Checked against
 ---------------
@@ -80,21 +94,18 @@ counts. They do not record which tree core was active. They also do not show wha
 after its prompt, because every prompt that was sent again had already been stored by its own seed request.
 So that rule, and the guard under "Known limit" with it, rests on the source alone.
 
-The seed is an argument: the caller must pass, as a string, the value of ``DYN_BENCH_CONTENT_SEED``. That is
-the content-seed variable of Dynamo's vLLM self-benchmark (``ENV_BENCH_CONTENT_SEED``, which
-``InstrumentedScheduler._bench_init`` reads with the default ``"0"``; the header of this file gives the file
-and the revision).
+The seed is an argument, a string. A request of the self-benchmark gives it as ``content.seed``, with the
+default ``"0"``. It has the meaning of the content-seed variable of Dynamo's vLLM self-benchmark,
+``DYN_BENCH_CONTENT_SEED`` (``ENV_BENCH_CONTENT_SEED``, which ``InstrumentedScheduler._bench_init`` reads with
+the default ``"0"``; the header of this file gives the file and the revision).
 
-No upstream function or block of source is copied. What follows SGLang and Dynamo is named in the header of this
-file and recorded in THIRD_PARTY_NOTICES.md. For this module that is, from Dynamo at the revision in the header:
-
-* the text recipe of ``InstrumentedScheduler._kvwarm_load_texts``, restated in ``conversation_texts``, with the
-  name ``conversation_sha256_even`` that Dynamo records for the half of the conversations it keeps
-  (``COLLECTION_POOL``);
-* the construction of ``InstrumentedScheduler._kvwarm_chain_token_ids``, restated in the text chains under
-  "Content layout": whole conversations in a seeded order, each at most once per chain, nothing between two
-  conversations, and an error when the conversations are used up;
-* the name of its content-seed variable, given above for the caller.
+No upstream function or block of source is copied. What follows Dynamo is recorded in THIRD_PARTY_NOTICES.md.
+For this module that is the meaning and the default of its content-seed variable, named above. The text
+recipe, the text chains that "Content layout" describes (whole conversations in a seeded order, each at most
+once per chain, nothing between two conversations, and an error when the conversations are used up) and the
+resolution of the dataset restate ``_kvwarm_load_texts``, ``_kvwarm_chain_token_ids`` and
+``_kvwarm_resolve_dataset`` of Dynamo in selfbench_content.py (``conversation_texts``, ``TextChain`` and
+``resolve_dataset``), whose header names the file and the revision.
 
 SGLang is named in comments and docstrings only.
 
@@ -284,11 +295,20 @@ then the guard never fires.
 
 from __future__ import annotations
 
-import hashlib
 import re
-import struct
 from array import array
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
+
+if __package__:
+    # On the collector host this file is a module of a package, and so are the modules beside it.
+    from . import selfbench_content as core_content
+    from . import selfbench_contract as contract
+    from . import sglbench_grid as grid
+else:
+    # In the pod the files of this folder are staged flat and the folder is on ``sys.path``.
+    import selfbench_content as core_content
+    import selfbench_contract as contract
+    import sglbench_grid as grid
 
 # Versioned domain string of the token streams. It is part of the content identity: together with the seed
 # and the token range (and, for text chains, the pool) it determines every prompt, so a change here needs a
@@ -302,20 +322,14 @@ MIN_VOCAB_SIZE = 4096
 CONTENT_SEEDED_IDS = "seeded_token_ids"
 CONTENT_TEXT_CHAINS = "dataset_text_chains"
 
-# The text recipe of ``conversation_texts``. Both values are Dynamo's (_kvwarm_load_texts, in the file and at
-# the revision the header of this file names): a text below 64 characters is dropped, and the kept half of the
-# conversations is recorded under the name "conversation_sha256_even".
-MIN_TEXT_CHARACTERS = 64
-COLLECTION_POOL = "conversation_sha256_even"
 
-# Staging constants of a decode point, repeated here because this module imports no other sglbench module
-# (tests/unit/collector/test_fpm_sglbench_producer.py pins them to the grid module's values). A decode
-# request has ``context - 3`` prompt tokens and seven output tokens: six decode batches follow the extend
-# batch, and the middle kept one (decode step 4) reads ``context`` past tokens. So the smallest context, a
-# one-token prompt, is 4.
-DECODE_PROMPT_LEAD = 3
-MIN_DECODE_CONTEXT = 4
-DECODE_OUTPUT_TOKENS = 7
+# Staging constants of a decode point, the grid module's (sglbench_grid.py). A decode request has
+# ``context - 3`` prompt tokens and seven output tokens: six decode batches follow the extend batch, and the
+# middle kept one (decode step 4) reads ``context`` past tokens. So the smallest context, a one-token
+# prompt, is 4.
+DECODE_PROMPT_LEAD = grid.DECODE_PROMPT_LEAD
+MIN_DECODE_CONTEXT = grid.MIN_DECODE_CONTEXT
+DECODE_OUTPUT_TOKENS = grid.DECODE_OUTPUT_TOKENS
 
 # Request stages: seed (untimed prefix), warm and meas (the two prefill shots), run (decode), free
 # (prompts outside any slot: global warm-up, self-tests).
@@ -326,8 +340,6 @@ STAGES = ("seed", "warm", "meas", "run", "free")
 # decode step, and mem_cache/common.py release_kv_cache checkpoints up to Req.owned_kv_len().
 _DECODE_STORED_OUTPUT_TOKENS = DECODE_OUTPUT_TOKENS - 1
 
-_WORD_SPACE = 2**32
-_BLOCK_WORDS = struct.Struct(">8I")  # one SHA-256 digest as eight big-endian unsigned 32-bit words
 
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
 _NUMBER = r"(0|[1-9][0-9]*)"  # ASCII digits, no sign, no leading zero: exactly what str(int) prints
@@ -352,332 +364,14 @@ def _check_int(name: str, value: object, minimum: int) -> None:
         raise ValueError(f"{name} must be >= {minimum}, got {value}")
 
 
-def _check_token_range(token_low: object, token_high: object) -> None:
-    """Raise unless ``[token_low, token_high)`` is a range a plan and a pool can use.
+class TextPool(core_content.TextPool):
+    """The text pool of an SGLang run (selfbench_content.py ``TextPool``), whose range holds at least
+    ``MIN_VOCAB_SIZE`` ids, as the range of a ``ContentPlan`` does."""
 
-    The bounds are plain ints with ``0 <= token_low < token_high <= 2**32``, and the range holds at least
-    ``MIN_VOCAB_SIZE`` ids.
-    """
-    _check_int("token_low", token_low, 0)
-    _check_int("token_high", token_high, 0)
-    if token_high > _WORD_SPACE:
-        raise ValueError(f"token_high must be <= 2**32 (ids are stored in 32 bits), got {token_high}")
-    if token_high - token_low < MIN_VOCAB_SIZE:
-        raise ValueError(
-            f"the token range [{token_low}, {token_high}) must hold at least {MIN_VOCAB_SIZE} ids, "
-            f"got {token_high - token_low}"
-        )
-
-
-def _stream_key(kind: str, parts: tuple[int, ...]) -> str:
-    """The key of a stream or a chain as it stands in the hashed text: the kind and the parts, colon-separated."""
-    return ":".join([kind, *(str(part) for part in parts)])
-
-
-def conversation_texts(records: object) -> list[str]:
-    """Turn the parsed records of a ShareGPT-style dataset into the texts a text pool is tokenized from.
-
-    ``records`` is the list a JSON parser returns for the dataset file: one mapping per conversation, whose
-    key ``conversations`` holds the turns, each a mapping with the text of the turn under ``value``. This is
-    the recipe of Dynamo's vLLM self-benchmark (``_kvwarm_load_texts``, in the file and at the revision the
-    header of this file names), so that both producers keep the same conversations of a dataset:
-
-    * the text of a record is the ``value`` of its turns that have one, as ``str``, joined with ``"\\n"``; a
-      record without turns, and a turn without a value, add nothing. No other key is read, so a text holds
-      no role name and no chat template;
-    * a text shorter than ``MIN_TEXT_CHARACTERS`` characters is dropped;
-    * a text is kept when the first byte of the SHA-256 of its UTF-8 form (characters that cannot be encoded
-      are left out of the hashed bytes) is even. The other half is the one Dynamo reserves for evaluation.
-
-    The kept texts are returned in the order of the records. Records that are not a list raise ``ValueError``.
-    A record that is not a mapping, turns that are not a list (a false value such as ``None``, ``0``, ``""`` or
-    ``{}`` counts as no turns, as in Dynamo) and a turn that is not a mapping raise ``ValueError`` naming the
-    first bad record. Dynamo's loop raises ``AttributeError`` or ``TypeError`` for the same inputs, with one
-    exception: given an empty JSON object or an empty JSON string in the place of the list it returns no text,
-    where this function raises. An empty result is legal: the caller decides what a dataset without a kept
-    text means.
-    """
-    if not isinstance(records, list):
-        raise ValueError(f"the dataset must be a list of records, got {type(records).__name__}")
-    texts: list[str] = []
-    for index, record in enumerate(records):
-        if not isinstance(record, Mapping):
-            raise ValueError(f"record {index} of the dataset must be a mapping, got {type(record).__name__}")
-        turns = record.get("conversations") or []
-        if not isinstance(turns, list | tuple):
-            raise ValueError(
-                f"record {index} of the dataset: 'conversations' must be a list of turns, got {type(turns).__name__}"
-            )
-        values: list[str] = []
-        for position, turn in enumerate(turns):
-            if not isinstance(turn, Mapping):
-                raise ValueError(
-                    f"record {index} of the dataset: turn {position} must be a mapping, got {type(turn).__name__}"
-                )
-            value = turn.get("value")
-            if value:
-                values.append(str(value))
-        text = "\n".join(values)
-        if len(text) < MIN_TEXT_CHARACTERS:
-            continue
-        if hashlib.sha256(text.encode("utf-8", "ignore")).digest()[0] % 2 == 0:
-            texts.append(text)
-    return texts
-
-
-class TextPool:
-    """Tokenized conversations of a dataset, for the text chains of a ``ContentPlan``.
-
-    ``conversations`` is an iterable with one list (or tuple, or ``array``) of token ids per conversation, in
-    the order of the texts they were tokenized from. ``[token_low, token_high)`` is the range of ids the pool
-    keeps, validated as ``ContentPlan`` validates its token range. It is not the token range of a plan: a plan
-    takes a pool whose range holds its own, and the range of a pool is usually wider, because a text keeps
-    the special and added ids its tokenizer gave it. The caller gives the ids the served model counts.
-
-    Every id must be a plain ``int`` (``TypeError`` otherwise). An id outside the range is dropped and counted
-    in ``dropped_tokens``: with the caller's range that is an id the model does not have. A conversation that
-    keeps no id is dropped and counted in ``dropped_conversations``. Nothing else is changed: the kept ids
-    keep their order.
-
-    ``add`` appends further conversations by the same rules, so that a caller can build the pool in batches
-    and stop when it is large enough. A pool without any conversation can be built; a plan refuses it. The
-    first plan built on a pool freezes it (``freeze``), because the content of a chain is a function of the
-    pool: ``add`` then raises ``RuntimeError``. A call that raises changes no state.
-
-    The ids are kept as ``array("I")``, four bytes per token.
-    """
-
-    __slots__ = (
-        "_conversations",
-        "_dropped_conversations",
-        "_dropped_tokens",
-        "_frozen",
-        "_token_high",
-        "_token_low",
-        "_tokens",
-    )
+    __slots__ = ()
 
     def __init__(self, conversations: Iterable[object], token_low: int, token_high: int) -> None:
-        _check_token_range(token_low, token_high)
-        self._token_low = token_low
-        self._token_high = token_high
-        self._conversations: list[array] = []
-        self._tokens = 0
-        self._dropped_tokens = 0
-        self._dropped_conversations = 0
-        self._frozen = False
-        self.add(conversations)
-
-    @property
-    def token_low(self) -> int:
-        return self._token_low
-
-    @property
-    def token_high(self) -> int:
-        return self._token_high
-
-    @property
-    def conversations(self) -> int:
-        """The number of conversations kept."""
-        return len(self._conversations)
-
-    @property
-    def tokens(self) -> int:
-        """The number of token ids kept, over all conversations: what one text chain can give."""
-        return self._tokens
-
-    @property
-    def dropped_tokens(self) -> int:
-        """The number of token ids that lay outside the range and were left out."""
-        return self._dropped_tokens
-
-    @property
-    def dropped_conversations(self) -> int:
-        """The number of conversations that kept no token id and were left out."""
-        return self._dropped_conversations
-
-    @property
-    def frozen(self) -> bool:
-        """Whether a plan was built on the pool, after which nothing can be added."""
-        return self._frozen
-
-    def conversation(self, index: int) -> array:
-        """The ids of the kept conversation ``index``, as the stored ``array("I")``: the caller does not change it."""
-        _check_int("index", index, 0)
-        if index >= len(self._conversations):
-            raise ValueError(f"index must be < {len(self._conversations)}, the number of conversations, got {index}")
-        return self._conversations[index]
-
-    def add(self, conversations: Iterable[object]) -> None:
-        """Append conversations, filtered and counted as the class docstring says."""
-        if self._frozen:
-            raise RuntimeError(
-                "the text pool is frozen: a ContentPlan was built on it, and its chains are a function of the pool"
-            )
-        try:
-            iterator = iter(conversations)
-        except TypeError:
-            raise TypeError(
-                f"conversations must be an iterable of lists of token ids, got {type(conversations).__name__}"
-            ) from None
-        token_low, token_high = self._token_low, self._token_high
-        kept_conversations: list[array] = []
-        kept_tokens = 0
-        dropped_tokens = 0
-        dropped_conversations = 0
-        for position, ids in enumerate(iterator):
-            if not isinstance(ids, list | tuple | array):
-                raise TypeError(f"conversations[{position}] must be a list of token ids, got {type(ids).__name__}")
-            # One pass in C over the types; only a conversation that fails it is searched for the bad id.
-            if not set(map(type, ids)) <= {int}:
-                bad = next(token for token in ids if type(token) is not int)
-                raise TypeError(
-                    f"conversations[{position}] holds a token id that is not an int: {type(bad).__name__}: {bad!r}"
-                )
-            kept = array("I", [token for token in ids if token_low <= token < token_high])
-            dropped_tokens += len(ids) - len(kept)
-            if kept:
-                kept_conversations.append(kept)
-                kept_tokens += len(kept)
-            else:
-                dropped_conversations += 1
-        # The iterable ran code of the caller, which may have built a plan on the pool meanwhile.
-        if self._frozen:
-            raise RuntimeError(
-                "the text pool is frozen: a ContentPlan was built on it while the conversations were read"
-            )
-        # Everything was checked: the pool changes only now, so a refused call leaves it as it was.
-        self._conversations.extend(kept_conversations)
-        self._tokens += kept_tokens
-        self._dropped_tokens += dropped_tokens
-        self._dropped_conversations += dropped_conversations
-
-    def freeze(self) -> None:
-        """Refuse every later ``add``. ``ContentPlan`` calls this when it is built on the pool."""
-        self._frozen = True
-
-
-def _check_chain_tokens(key: str, total: int, pool: TextPool) -> None:
-    """Raise unless a text chain can give ``total`` tokens in all.
-
-    A chain uses every conversation of the pool at most once, so it holds exactly ``pool.tokens`` tokens.
-    The comparison needs no draw, which lets a caller check before it changes any state.
-    """
-    if total > pool.tokens:
-        raise ValueError(
-            f"text pool exhausted: the chain {key} needs {total} tokens, but a chain uses each conversation once "
-            f"and the pool holds {pool.tokens} tokens in {pool.conversations} conversations"
-        )
-
-
-class _TokenStream:
-    """One SHA-256 counter-mode stream of token ids, uniform over the token range.
-
-    The ``i``-th token of a stream is fixed by its key: words left over from a block stay with the stream,
-    so it does not matter in how many calls the tokens are taken.
-    """
-
-    __slots__ = ("_accept_below", "_block", "_key_prefix", "_pending", "_token_low", "_vocab_size")
-
-    def __init__(self, key_prefix: str, token_low: int, vocab_size: int) -> None:
-        self._key_prefix = key_prefix
-        self._token_low = token_low
-        self._vocab_size = vocab_size
-        # Rejection sampling: 2**32 is not a multiple of most vocabulary sizes, so "word % vocab_size" alone
-        # would favour low ids. Words at or above the largest multiple of vocab_size are skipped.
-        self._accept_below = _WORD_SPACE // vocab_size * vocab_size
-        self._block = 0
-        self._pending: list[int] = []
-
-    def take(self, count: int) -> list[int]:
-        """Return the next ``count`` tokens of the stream."""
-        tokens = self._pending
-        key_prefix = self._key_prefix
-        token_low = self._token_low
-        vocab_size = self._vocab_size
-        accept_below = self._accept_below
-        block = self._block
-        while len(tokens) < count:
-            digest = hashlib.sha256(f"{key_prefix}{block}".encode()).digest()
-            block += 1
-            tokens.extend(
-                [token_low + word % vocab_size for word in _BLOCK_WORDS.unpack(digest) if word < accept_below]
-            )
-        self._block = block
-        self._pending = tokens[count:]
-        return tokens[:count]
-
-
-class _TextChain:
-    """One chain of pool conversations: whole conversations in a seeded order, each at most once.
-
-    The order is drawn from a ``_TokenStream`` over the conversation indices ``[0, pool.conversations)``, with
-    the same counter construction and rejection sampling as a stream of token ids; an index that was drawn
-    before is skipped. The ``i``-th token of a chain is fixed by its key and the pool: tokens left over from
-    a conversation stay with the chain, so it does not matter in how many calls the tokens are taken.
-
-    This is the construction of Dynamo's ``_kvwarm_chain_token_ids`` (in the file and at the revision the
-    header of this file names), which shuffles the conversations once per chain with ``random.Random``.
-    Drawing indices uniformly and skipping the used ones gives every order the same weight, as a shuffle
-    does, from a stream that is the same on every Python version.
-    """
-
-    __slots__ = ("_conversation", "_given", "_indices", "_key", "_offset", "_pool", "_used")
-
-    def __init__(self, key_prefix: str, key: str, pool: TextPool) -> None:
-        self._indices = _TokenStream(key_prefix, 0, pool.conversations)
-        self._key = key
-        self._pool = pool
-        self._used: set[int] = set()
-        # The conversation the chain is in and how many of its tokens were given. The chain keeps the pool's
-        # own array and a position, not a copy: a run can hold thousands of chains.
-        self._conversation = array("I")
-        self._offset = 0
-        self._given = 0
-
-    def take(self, count: int) -> list[int]:
-        """Return the next ``count`` tokens of the chain, or raise ``ValueError`` and change nothing.
-
-        A pool that no longer holds the tokens it counted raises ``RuntimeError``; the chain is then of no use.
-        """
-        # Checked before anything is drawn. Past this line the conversations not yet used hold at least the
-        # tokens still missing, so the search for an unused index below always ends, as long as nobody changed
-        # a stored array of the pool (see the check in the loop).
-        _check_chain_tokens(self._key, self._given + count, self._pool)
-        tokens: list[int] = []
-        while len(tokens) < count:
-            if self._offset == len(self._conversation):
-                if len(self._used) >= self._pool.conversations:
-                    # Not reached while the pool holds the tokens it counted. ``TextPool.conversation`` hands
-                    # out the stored arrays, and after a caller shortened one the search below would never end.
-                    raise RuntimeError(
-                        f"the text pool no longer holds the {self._pool.tokens} tokens it counted: the chain "
-                        f"{self._key} used every conversation and is {count - len(tokens)} token(s) short"
-                    )
-                index = self._indices.take(1)[0]
-                while index in self._used:
-                    index = self._indices.take(1)[0]
-                self._used.add(index)
-                self._conversation = self._pool.conversation(index)
-                self._offset = 0
-            part = self._conversation[self._offset : self._offset + count - len(tokens)]
-            tokens.extend(part)
-            self._offset += len(part)
-        self._given += count
-        return tokens
-
-
-class _SlotSequence:
-    """The lazily grown token sequence of one ``(rank, slot)``."""
-
-    __slots__ = ("stream", "tokens")
-
-    def __init__(self, first_token: int, stream: _TokenStream | _TextChain) -> None:
-        # array("I") holds 4 bytes per token. One slot can grow up to the engine's input limit
-        # (max_req_input_len, 40954 tokens in every recorder header of the engine probe) and a run can use
-        # thousands of slots, which is too much for lists of Python ints.
-        self.tokens = array("I", [first_token])
-        self.stream = stream
+        super().__init__(conversations, token_low, token_high, min_ids=MIN_VOCAB_SIZE)
 
 
 # Deviation note (collector rule 2, "measure what serving runs"): serving prompts are tokenized text. A plan
@@ -743,7 +437,7 @@ class ContentPlan:
             seed_bytes = len(seed.encode())
         except UnicodeEncodeError as error:
             raise ValueError(f"seed must be encodable as UTF-8: {seed!r}") from error
-        _check_token_range(token_low, token_high)
+        core_content.check_token_range(token_low, token_high, MIN_VOCAB_SIZE)
         if pool is not None:
             if not isinstance(pool, TextPool):
                 raise TypeError(f"pool must be a TextPool or None, got {type(pool).__name__}")
@@ -766,7 +460,7 @@ class ContentPlan:
         # The seed is length-prefixed so that no seed text can imitate the fields that follow it.
         self._key_prefix = f"{STREAM_DOMAIN}:{seed_bytes}:{seed}:"
 
-        self._slots: dict[tuple[int, int], _SlotSequence] = {}
+        self._slots: dict[tuple[int, int], core_content.SlotSequence] = {}
         self._rotations: dict[int, int] = {}  # rank -> a (a memo: the value is a pure function of the seed)
         self._highest_slot: dict[int, int] = {}  # rank -> highest slot index with a sequence
         # rank -> first tokens of zero-cached prompts used up (prefill and free): the prompts issued, and the
@@ -810,20 +504,22 @@ class ContentPlan:
 
     # ------------------------------------------------------------------ streams and allocation
 
-    def _stream(self, kind: str, *parts: int) -> _TokenStream:
-        return _TokenStream(f"{self._key_prefix}{_stream_key(kind, parts)}:", self._token_low, self._vocab_size)
+    def _stream(self, kind: str, *parts: int) -> core_content.TokenStream:
+        return core_content.TokenStream(
+            f"{self._key_prefix}{core_content.stream_key(kind, parts)}:", self._token_low, self._vocab_size
+        )
 
-    def _content_stream(self, kind: str, *parts: int) -> _TokenStream | _TextChain:
+    def _content_stream(self, kind: str, *parts: int) -> core_content.TokenStream | core_content.TextChain:
         """The tokens of one prompt part: a stream of seeded ids, or with a pool the text chain of the same key."""
         if self._pool is None:
             return self._stream(kind, *parts)
-        key = _stream_key(kind, parts)
-        return _TextChain(f"{self._key_prefix}chain:{key}:", key, self._pool)
+        key = core_content.stream_key(kind, parts)
+        return core_content.TextChain(f"{self._key_prefix}chain:{key}:", key, self._pool)
 
     def _check_text_supply(self, kind: str, parts: tuple[int, ...], total: int) -> None:
         """With a pool, raise unless the text chain ``(kind, *parts)`` holds ``total`` tokens. It reads state only."""
         if self._pool is not None:
-            _check_chain_tokens(_stream_key(kind, parts), total, self._pool)
+            core_content.check_chain_tokens(core_content.stream_key(kind, parts), total, self._pool)
 
     def _rotation(self, rank: int) -> int:
         """The rank's rotation ``a`` in ``[0, vocab_size)``: where its first-token allocation starts."""
@@ -860,7 +556,7 @@ class ContentPlan:
         sequence = self._slots.get((rank, slot))
         if sequence is None:
             first_token = self._token_low + (self._rotation(rank) + slot) % self._vocab_size
-            sequence = _SlotSequence(first_token, self._content_stream("slot", rank, slot))
+            sequence = core_content.SlotSequence(first_token, self._content_stream("slot", rank, slot))
             self._slots[(rank, slot)] = sequence
         missing = length - len(sequence.tokens)
         if missing > 0:
@@ -1131,3 +827,39 @@ def parse_request_id(rid: object) -> dict | None:
         # A digit string beyond the interpreter's int conversion limit; request_id cannot format such a
         # number either, so the id is foreign.
         return None
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The words of a request and of a result
+# ---------------------------------------------------------------------------------------------------------------
+
+# The word of each content source in a request and in a result of the self-benchmark: the contract's.
+_CONTENT_WORDS = {
+    CONTENT_SEEDED_IDS: contract.CONTENT_SEEDED_TOKEN_IDS,
+    CONTENT_TEXT_CHAINS: contract.CONTENT_DATASET_TEXT,
+}
+_CONTENT_SOURCES = {word: source for source, word in _CONTENT_WORDS.items()}
+
+
+def content_word(source: str) -> str:
+    """The word of a request and of a result for a content source of this module.
+
+    ``source`` is ``CONTENT_SEEDED_IDS`` or ``CONTENT_TEXT_CHAINS``, as ``ContentPlan.source`` gives it.
+    ``ValueError`` for anything else.
+    """
+    word = _CONTENT_WORDS.get(source) if type(source) is str else None
+    if word is None:
+        raise ValueError(f"{source!r} is not a content source of this module ({', '.join(_CONTENT_WORDS)})")
+    return word
+
+
+def content_source(word: str) -> str:
+    """The content source of this module for a word of a request or of a result; the reverse of ``content_word``.
+
+    ``ValueError`` for anything else. The word ``auto`` of a request is no source: the caller decides what it
+    stands for before it asks here.
+    """
+    source = _CONTENT_SOURCES.get(word) if type(word) is str else None
+    if source is None:
+        raise ValueError(f"{word!r} is not the word of a content source ({', '.join(_CONTENT_SOURCES)})")
+    return source

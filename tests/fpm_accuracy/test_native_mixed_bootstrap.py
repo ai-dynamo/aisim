@@ -142,6 +142,8 @@ def test_scheduled_missing_prior_errors_preserve_native_mixed_bootstrap(
             kv_cache_dtype="bfloat16",
         )
     rows.append({**rows[1], "cell_id": "decode-upper", "batch_size": 4, "total_kv_read_tokens": 128, "latency_ms": 4.0})
+    # The mixed stream computes one prefill and two decode tokens.
+    rows.append({**rows[0], "cell_id": "prefill-mixed", "total_prefill_tokens": 3})
     pq.write_table(pa.Table.from_pylist(rows), parquet)
     sidecar = parquet.with_suffix(".metadata.json")
     metadata = json.loads(sidecar.read_text())

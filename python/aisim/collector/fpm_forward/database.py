@@ -18,7 +18,10 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from aisim.fpm_contract import FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION, FPM_RESOLVED_CONFIG_GLOB
+from aisim.fpm_contract import (
+    FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION,  # noqa: F401  (a name of this module that callers read)
+    FPM_RESOLVED_CONFIG_GLOB,
+)
 from aisim_core.decoder_config import decoder_config_key
 from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
 
@@ -81,6 +84,9 @@ _RUN_IDENTITY_FIELDS = (
 SINGLE_SAMPLE_MEASUREMENT_POLICY = "dynamo_native_single_sample_v1"
 # Schema-8 sidecar and row policy of runs measured with the power window.
 POWER_WINDOW_MEASUREMENT_POLICY = "dynamo_native_single_sample_power_window_v1"
+TGP_MEASUREMENT_POLICY = "dynamo_native_settled_tgp_window_v1"
+_TGP_COLUMNS = ("enforced_tgp_cap_mw", "nominal_tier_bps")
+_TGP_LIMIT_FIELDS = ("default_mw", "min_mw", "max_mw", "increment_mw")
 # Sidecar and row policy of the rows of a GLM-5.3-Flash producer cell: after its warm-ups, the producer measures each
 # point ten times and each row holds the upper median of the repetitions after the first
 # (measurement_evidence.GLM_PRODUCER_PROTOCOL). The FPM table loader of crates/core admits it for schema 7 and vLLM.
@@ -94,10 +100,30 @@ _MEDIAN_PROTOCOLS = {
     ),
 }
 TRTLLM_POWER_MEASUREMENT_POLICY = "trtllm_observer_single_sample_power_window_v1"
+# The power-window policy of the backends outside the self-benchmark registry. A backend of the registry names
+# its own (``Backend.power_measurement_policy``); ``_power_policy`` reads both.
 _POWER_POLICIES = {
     "vllm": POWER_WINDOW_MEASUREMENT_POLICY,
     "trtllm": TRTLLM_POWER_MEASUREMENT_POLICY,
 }
+
+
+def _power_policy(backend: object) -> str | None:
+    """The measurement policy of the rows ``backend`` publishes with power; None for one that publishes none."""
+    from .selfbench_registry import selfbench_backend
+
+    selfbench = selfbench_backend(backend)
+    if selfbench is not None:
+        return selfbench.power_measurement_policy
+    return _POWER_POLICIES.get(backend) if isinstance(backend, str) else None
+
+
+def _power_policies() -> set[str]:
+    """Every measurement policy that says a row was published with power, of any backend."""
+    from .selfbench_registry import BACKENDS
+
+    of_the_registry = {backend.power_measurement_policy for backend in BACKENDS.values()}
+    return {*_POWER_POLICIES.values(), *(policy for policy in of_the_registry if policy is not None)}
 
 
 def _dotted_get(payload: object, path: str) -> object:
@@ -178,6 +204,80 @@ def _full_attention_group(group: object) -> bool:
     return False
 
 
+def _causal_full_attention(config: dict) -> bool:
+    """A full-history manager alone cannot rule out windowed or chunked compute."""
+    return (
+        config.get("sliding_window") is None
+        and config.get("attention_chunk_size") is None
+        and config.get("use_sliding_window", False) is False
+        and config.get("non_causal", False) is False
+        and config.get("is_causal", True) is True
+        and config.get("is_encoder_decoder", False) is False
+        and config.get("use_bidirectional_attention", False) is False
+    )
+
+
+def _full_attention_model_035(source: dict, decoder: object) -> bool:
+    # Full cache retention can hide windowed compute. A checkpoint may omit defaults,
+    # e.g. Gemma2 alternates sliding and full layers when layer_types is absent.
+    # https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/core/kv_cache_planning.py#L606-L651
+    # https://github.com/huggingface/transformers/blob/v5.16.1/src/transformers/models/gemma2/configuration_gemma2.py#L88-L99
+    architectures = source["architectures"]
+    if len(architectures) != 1 or not isinstance(architectures[0], str) or not architectures[0].endswith("ForCausalLM"):
+        return False
+    if not _causal_full_attention(source) or decoder is not None:
+        return False
+    # Only these flat decoder configurations have verified full-attention defaults.
+    # https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/model_executor/models/llama.py#L185-L204
+    # https://github.com/huggingface/transformers/blob/v5.16.1/src/transformers/models/qwen3/configuration_qwen3.py#L77-L98
+    known_defaults = (source["model_type"], architectures[0]) in {
+        ("llama", "LlamaForCausalLM"),
+        ("qwen3", "Qwen3ForCausalLM"),
+    }
+    layer_types = source.get("layer_types")
+    if layer_types is None:
+        return known_defaults
+    layers = source.get("num_hidden_layers")
+    return (
+        (known_defaults or source.get("is_causal") is True)
+        and type(layers) is int
+        and layers > 0
+        and isinstance(layer_types, list)
+        and len(layer_types) == layers
+        and all(t == "full_attention" for t in layer_types)
+    )
+
+
+def _full_attention_group_035(group: object) -> bool:
+    # Dynamo 1.8.0 RC6 emits one spec directly or wraps distinct specs in a SimpleNamespace.
+    # Retention belongs to the group in both cases.
+    # https://github.com/ai-dynamo/dynamo/blob/8fe97173f1399e5e0ec28372d0298fe59a35b023/components/src/dynamo/vllm/instrumented_scheduler.py#L387-L455
+    if (
+        not isinstance(group, dict)
+        or group.get("manager") != "FullAttentionManager"
+        or group.get("manager_params") != {}
+        or type(group.get("sliding_window_reach")) is not int
+        or group["sliding_window_reach"] != 0
+        or not _causal_full_attention(group)
+    ):
+        return False
+    if group.get("type") == "AttentionSpec":
+        return "specs" not in group
+    specs = group.get("specs")
+    return (
+        group.get("type") == "SimpleNamespace"
+        and isinstance(specs, list)
+        and len(specs) > 1
+        and all(
+            isinstance(spec, dict)
+            and spec.get("type") == "AttentionSpec"
+            and not {"specs", "manager", "manager_params", "sliding_window_reach"}.intersection(spec)
+            and _causal_full_attention(spec)
+            for spec in specs
+        )
+    )
+
+
 def _dense_synthetic_kv_eligible(
     plan: FPMCollectionPlan, cell: FPMCell, raw_root: Path, collection: NativeCollection
 ) -> bool:
@@ -210,6 +310,11 @@ def _dense_synthetic_kv_eligible(
     model_type, architectures = source.get("model_type"), source.get("architectures")
     if not isinstance(model_type, str) or not model_type or not isinstance(architectures, list) or not architectures:
         return False
+    full_group = _full_attention_group
+    if collection.backend_version == "0.35.0":
+        if not _full_attention_model_035(source, decoder):
+            return False
+        full_group = _full_attention_group_035
     expected_parallel = {
         "tensor_parallel_size": cell.topology.tp,
         "pipeline_parallel_size": cell.topology.pp,
@@ -250,7 +355,7 @@ def _dense_synthetic_kv_eligible(
         # Initialized group evidence, including vLLM's uniform-spec wrapper:
         # https://github.com/ai-dynamo/dynamo/blob/92cf45e2e6707ac32b1fee275f949270fdd61200/components/src/dynamo/vllm/instrumented_scheduler.py#L291
         groups = cache.get("groups")
-        if not isinstance(groups, list) or not groups or not all(_full_attention_group(group) for group in groups):
+        if not isinstance(groups, list) or not groups or not all(full_group(group) for group in groups):
             return False
     return bool(artifacts)
 
@@ -387,6 +492,7 @@ def aggregate_cell(
         expected_attempt_id=expected_attempt_id,
         expected_moe=plan_is_moe(plan),
         expected_points=plan_points_source(plan),
+        expected_power=bool(getattr(plan.options, "measure_power", False)),
         deployment=deployment or plan_deployment,
         **attempt_pins,
     )
@@ -427,11 +533,16 @@ def aggregate_cell(
         and kvwarm_meta.get("skip_reason") == "dense_model_content_insensitive"
         and _dense_synthetic_kv_eligible(plan, cell, cell_dir / "raw", collection)
     )
-    # Only a validated schema-3 collection selects the power policy (P4).
-    powered = collection.artifact_schema_version == FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION
-    if powered and (plan.backend not in _POWER_POLICIES or not getattr(plan.options, "measure_power", False)):
+    # Only a validated collection that carries power selects the power policy (``NativeCollection.powered``).
+    powered = collection.powered
+    if powered and not getattr(plan.options, "measure_power", False):
         # An image-level DYN_BENCHMARK_POWER_WINDOW_S bypasses the plan's identity.
         raise ValueError(f"{cell.cell_id} wrote power-window artifacts under a plan without measure_power")
+    if powered and _power_policy(plan.backend) is None:
+        raise ValueError(
+            f"{cell.cell_id} wrote power-window artifacts, and backend {plan.backend!r} names no measurement "
+            "policy for rows with power"
+        )
     if powered and collection.execution_mode == "native_graph_policy":
         # The median label holds no power, and the power-window label names a single sample: neither is true here.
         raise ValueError(
@@ -459,8 +570,53 @@ def aggregate_cell(
         policy_columns = {
             "warmup_repeats": 0,
             "measurement_repeats": 1,
-            "measurement_policy": _POWER_POLICIES[plan.backend] if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY,
+            "measurement_policy": _power_policy(plan.backend) if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY,
         }
+        from .selfbench_registry import selfbench_backend
+
+        selfbench = selfbench_backend(plan.backend)
+        if selfbench is not None:
+            # A backend of the self-benchmark registry says how its rows publish a point. The latency of a row
+            # is the largest wall time of its ranks, so a backend that publishes another time is refused, and
+            # so is a collection whose times are another time than the wall time: a collection holds the one
+            # time its results name (``NativeCollection.measurement_metric``).
+            # The sidecar of a publication states the policy and the repeats of rows without a power window
+            # and without a median itself (``write_formal_database``) and asks no backend: a backend that
+            # returned others here would publish rows that the sidecar contradicts. The sidecar of rows with a
+            # power window holds the backend's own power policy (``Backend.power_measurement_policy``) and
+            # one sample without a warm-up, so the rows of a collection with power must say the same.
+            published = selfbench.published_measurement(collection)
+            if not powered and published.measurement_policy in _power_policies():
+                raise ValueError(
+                    f"{cell.cell_id}: backend {plan.backend!r} publishes the points of a collection without "
+                    f"power under {published.measurement_policy!r}, which is the policy of rows with power"
+                )
+            if powered and (
+                published.measurement_policy != selfbench.power_measurement_policy
+                or published.warmup_repeats != 0
+                or published.measurement_repeats != 1
+            ):
+                raise ValueError(
+                    f"{cell.cell_id}: backend {plan.backend!r} publishes the points of a collection with power "
+                    f"under {published.measurement_policy!r} with {published.warmup_repeats} warm-up and "
+                    f"{published.measurement_repeats} measurement repeats, and the sidecar of such a publication "
+                    f"holds {selfbench.power_measurement_policy!r}, no warm-up and one repeat"
+                )
+            if published.metric != "wall_time":
+                raise ValueError(
+                    f"{cell.cell_id}: backend {plan.backend!r} publishes the time {published.metric!r} of a point, "
+                    "and a collection holds the wall time of each rank only"
+                )
+            if collection.measurement_metric != published.metric:
+                raise ValueError(
+                    f"{cell.cell_id}: the results of the cell name the time {collection.measurement_metric!r}, and "
+                    f"backend {plan.backend!r} publishes the time {published.metric!r} of a point"
+                )
+            policy_columns = {
+                "warmup_repeats": published.warmup_repeats,
+                "measurement_repeats": published.measurement_repeats,
+                "measurement_policy": published.measurement_policy,
+            }
 
     def _kv_seed_regime(point: dict[str, Any], phase: str, native_regime: str | None) -> str:
         if phase == "prefill" and (not cell.execution_identity[0] or int(point["total_kv_read_tokens"]) == 0):
@@ -663,13 +819,94 @@ def _validate_kv_seed_classification(metadata: dict[str, Any], rows: list[dict[s
         raise ValueError("FPM KV seed classification policy differs from published rows")
 
 
+def _validate_tgp_limits(limits: Any) -> None:
+    if not isinstance(limits, dict) or set(limits) != set(_TGP_LIMIT_FIELDS):
+        raise ValueError("FPM tgp_limits must specify default_mw, min_mw, max_mw and increment_mw")
+    if any(type(value) is not int or not 0 < value < 2**31 for value in limits.values()):
+        raise ValueError("FPM tgp_limits must contain positive INT32 milliwatt values")
+    if (
+        not limits["min_mw"] <= limits["default_mw"] <= limits["max_mw"]
+        or (limits["default_mw"] - limits["min_mw"]) % limits["increment_mw"]
+    ):
+        raise ValueError("invalid FPM tgp_limits bounds or increment")
+
+
+def _tgp_row_key(row: dict[str, Any]) -> tuple:
+    return (*[row[name] for name in _ROW_KEY], row.get("dcp", 0), row["enforced_tgp_cap_mw"] or 0)
+
+
+def _validate_tgp_rows(rows: list[dict[str, Any]], limits: dict[str, int], *, require_baselines: bool) -> None:
+    keys = set()
+    has_dcp = bool(rows) and "dcp" in rows[0]
+    for row in rows:
+        # In Parquet, DCP is an optional column with a required value in each row when present.
+        if ("dcp" in row) != has_dcp:
+            raise ValueError("cap-aware FPM DCP must be recorded for every row or omitted from every row")
+        if has_dcp:
+            dcp, tp = row["dcp"], row["tp"]
+            if type(dcp) is not int or not 0 < dcp <= 0xFFFFFFFF or type(tp) is not int or tp <= 0 or tp % dcp:
+                raise ValueError("cap-aware FPM DCP must be a positive integer that divides TP")
+        if any(name not in row for name in _TGP_COLUMNS):
+            raise ValueError("cap-aware FPM rows require enforced_tgp_cap_mw and nominal_tier_bps")
+        cap, tier = (row[name] for name in _TGP_COLUMNS)
+        if cap is not None and (
+            type(cap) is not int
+            or not limits["min_mw"] <= cap <= limits["default_mw"]
+            or (cap - limits["min_mw"]) % limits["increment_mw"]
+        ):
+            raise ValueError(f"FPM row has unsupported enforced TGP cap {cap!r}")
+        if tier is not None and (cap is None or type(tier) is not int or not 1 <= tier <= 10_000):
+            raise ValueError("FPM row has invalid nominal_tier_bps")
+        regime = row.get("kv_seed_regime")
+        if regime == "fake_fallback" or (
+            (row["workload_kind"] == "decode" or row["total_kv_read_tokens"] > 0) and regime != "real_kv"
+        ):
+            raise ValueError("cap-aware FPM rows require measured KV provenance")
+        key = _tgp_row_key(row)
+        if key in keys:
+            raise ValueError(f"duplicate cap-aware FPM physical row key: {key}")
+        keys.add(key)
+    if require_baselines and any(cap and (*identity, 0) not in keys for *identity, cap in keys):
+        raise ValueError("capped FPM rows require matching baseline rows")
+
+
+def _validate_cap_aware_measurement_rows(rows: list[dict[str, Any]]) -> None:
+    """Reject rows the commit check and Rust loader would refuse after a replace.
+
+    Cap and power checks still accept a non-positive latency or a non-vLLM
+    backend. Sealing those rows makes the previously valid baseline unreadable.
+    """
+    for row in rows:
+        if row.get("backend") != "vllm":
+            raise ValueError("cap-aware FPM rows require the vLLM backend")
+        latency = row.get("latency_ms")
+        if (
+            isinstance(latency, bool)
+            or not isinstance(latency, int | float)
+            or not math.isfinite(latency)
+            or latency <= 0
+        ):
+            raise ValueError("cap-aware FPM rows require finite positive latency_ms")
+
+
 def _validate_power_schema(metadata: dict[str, Any], schema: Any) -> None:
-    """Check a sealed schema-8 pair before interpreting or republishing rows."""
-    if metadata.get("schema_version") != 8:
-        return
+    """Check a sealed pair before interpreting or republishing power rows."""
     import pyarrow as pa
 
-    policy = _POWER_POLICIES.get(metadata.get("backend"))
+    cap_aware = metadata.get("measurement_policy") == TGP_MEASUREMENT_POLICY
+    if cap_aware:
+        if metadata.get("backend") != "vllm" or metadata.get("schema_version") != 8:
+            raise ValueError("the cap-aware FPM measurement policy requires schema 8 and vLLM")
+        _validate_tgp_limits(metadata.get("tgp_limits"))
+        for column in _TGP_COLUMNS:
+            if column not in schema.names or not pa.types.is_int32(schema.field(column).type):
+                raise ValueError(f"cap-aware FPM {column} must be a nullable Parquet INT32 column")
+    elif "tgp_limits" in metadata or set(_TGP_COLUMNS).intersection(schema.names):
+        raise ValueError("FPM TGP settings require the cap-aware measurement policy")
+    if metadata.get("schema_version") != 8:
+        return
+
+    policy = TGP_MEASUREMENT_POLICY if cap_aware else _power_policy(metadata.get("backend"))
     if policy is None or metadata.get("measurement_policy") != policy:
         raise ValueError("schema-8 FPM sidecar measurement_policy must be the power-window policy")
     if not pa.types.is_float64(schema.field("power_w").type):
@@ -685,6 +922,39 @@ def _validate_power_rows(rows: list[dict[str, Any]], policy: str) -> None:
             isinstance(power, bool) or not isinstance(power, int | float) or not math.isfinite(power) or power <= 0
         ):
             raise ValueError("schema-8 FPM power_w must be null or finite and greater than zero")
+
+
+def _json_uint(value: Any) -> int | None:
+    """Accept a nonnegative integral JSON number the way Rust `json_uint` does.
+
+    Bools are not integers here. An integral float is accepted because the
+    loader compares sidecar numbers by value, then the value is saturated to ``u64``.
+    """
+    if type(value) is int:
+        return value if value >= 0 else None
+    if type(value) is not float or not math.isfinite(value) or value < 0 or value != math.trunc(value):
+        return None
+    # `u64::MAX as f64` is 2**64; `f as u64` saturates at u64::MAX.
+    if value > 2**64:
+        return None
+    return min(int(value), 2**64 - 1)
+
+
+def _declared_prefill_cuda_graph_max_tokens(metadata: dict[str, Any], backend: str) -> int | None:
+    """Return the declared vLLM prefill capture limit, or None when the key is absent.
+
+    This is the Rust sidecar contract. Key presence is distinct from JSON null:
+    ``dict.get`` collapses both to None, and treating null as absent would drop
+    the boundary on republish. A present value must be a positive ``u32`` on vLLM.
+    """
+    if "prefill_cuda_graph_max_tokens" not in metadata:
+        return None
+    if backend != "vllm":
+        raise ValueError("FPM prefill_cuda_graph_max_tokens requires backend=vllm")
+    value = _json_uint(metadata["prefill_cuda_graph_max_tokens"])
+    if value is None or value == 0 or value > 0xFFFFFFFF:
+        raise ValueError("FPM prefill_cuda_graph_max_tokens must be a positive integer")
+    return value
 
 
 def validate_formal_database_commit(
@@ -735,6 +1005,7 @@ def validate_formal_database_commit(
         raise ValueError(f"FPM database commit record does not match the frozen plan: {mismatches}")
     if payload.get("parquet_sha256") != _sha256(parquet_path):
         raise ValueError(f"FPM database does not match its commit record: {parquet_path}")
+    _declared_prefill_cuda_graph_max_tokens(payload, plan.backend)
 
     try:
         import pyarrow.parquet as pq
@@ -756,6 +1027,9 @@ def validate_formal_database_commit(
     _validate_median_publication(payload, rows, plan.backend)
     if payload["schema_version"] == 8:
         _validate_power_rows(rows, payload["measurement_policy"])
+    tgp_limits = payload.get("tgp_limits")
+    if tgp_limits is not None:
+        _validate_tgp_rows(rows, tgp_limits, require_baselines=True)
     _validate_kv_seed_classification(payload, rows)
     identities = _run_identities_by_cell(rows, source="committed")
     grouped: dict[str, list[dict[str, Any]]] = {}
@@ -819,14 +1093,19 @@ def validate_formal_database_commit(
                 cell.cell_id
             ):
                 raise ValueError(f"committed FPM cell has a different Collector attempt: {cell.cell_id}")
+        baselines = [row for row in selected if row.get("enforced_tgp_cap_mw") is None]
         coordinates = {
-            (row["batch_size"], row["total_prefill_tokens"], row["total_kv_read_tokens"]) for row in selected
+            (row["batch_size"], row["total_prefill_tokens"], row["total_kv_read_tokens"]) for row in baselines
         }
-        if len(coordinates) != len(selected):
+        # Cap-aware rows already passed physical-key validation, which includes DCP.
+        if tgp_limits is None and len(coordinates) != len(baselines):
             raise ValueError(f"committed FPM cell contains duplicate coordinates: {cell.cell_id}")
         # New checkpoints bind the actually achieved native coordinates,
         # including legal context clamping. Legacy explicit checkpoints and
         # first-publisher reuse must prove requested coverage from the table.
+        # Recorded DCP values are separate lookup identities, so a reused
+        # cap-aware cell must cover the request inside one DCP group. The
+        # comparison stays on the three workload coordinates.
         if explicit is not None and (
             cell.cell_id in reused_cell_ids or (expected_attempt_ids is not None and expected_cell_rows is None)
         ):
@@ -834,7 +1113,16 @@ def validate_formal_database_commit(
                 (point["batch_size"], point.get("total_prefill_tokens", 0), point["total_kv_read_tokens"])
                 for point in explicit[cell.workload_kind]
             }
-            if not requested <= coordinates:
+            if tgp_limits is not None and baselines and "dcp" in baselines[0]:
+                groups: dict[Any, set[tuple[Any, ...]]] = {}
+                for row in baselines:
+                    groups.setdefault(row["dcp"], set()).add(
+                        (row["batch_size"], row["total_prefill_tokens"], row["total_kv_read_tokens"])
+                    )
+                covered = any(requested <= group for group in groups.values())
+            else:
+                covered = requested <= coordinates
+            if not covered:
                 raise ValueError(f"committed FPM cell does not cover requested coordinates: {cell.cell_id}")
         # A null power_w is the column a schema-8 republish adds to older rows;
         # omitting it keeps cell digests sealed before that republish valid.
@@ -952,6 +1240,7 @@ def write_formal_database(
     rows: list[dict[str, Any]],
     *,
     systems_root: Path | None = None,
+    tgp_limits: dict[str, int] | None = None,
 ) -> tuple[Path, Path, tuple[str, ...]]:
     """Atomically merge conflict-free native-grid rows into the AIC data tree.
 
@@ -965,6 +1254,18 @@ def write_formal_database(
 
     if not rows:
         raise ValueError("refusing to write an empty FPM database")
+    cap_aware = tgp_limits is not None
+    if cap_aware:
+        if plan.backend != "vllm":
+            raise ValueError("the cap-aware FPM measurement policy requires vLLM")
+        _validate_tgp_limits(tgp_limits)
+        _validate_tgp_rows(rows, tgp_limits, require_baselines=False)
+        rows = [dict(row, power_w=row.get("power_w")) for row in rows]
+        _validate_power_rows(rows, TGP_MEASUREMENT_POLICY)
+    elif any(
+        row.get("measurement_policy") == TGP_MEASUREMENT_POLICY or set(_TGP_COLUMNS).intersection(row) for row in rows
+    ):
+        raise ValueError("cap-aware FPM publication requires tgp_limits")
     incoming_identities = _run_identities_by_cell(rows, source="incoming")
     try:
         import pyarrow as pa
@@ -1009,6 +1310,7 @@ def write_formal_database(
     lock_path = destination / ".fpm_forward_perf.lock"
     with _publication_lock(lock_path):
         merged = []
+        prefill_graph_limit = None
         if parquet_path.exists():
             # The metadata sidecar is the commit record of the last successful
             # publication: refuse to merge onto a parquet whose bytes it does
@@ -1037,7 +1339,15 @@ def write_formal_database(
                     f"contract (missing columns: {missing}); publish to a clean destination: {parquet_path}"
                 )
             _validate_power_schema(committed, table.schema)
+            if committed.get("tgp_limits") != tgp_limits:
+                raise ValueError(
+                    "cannot merge FPM profiles with different TGP contracts; publish to a clean destination"
+                )
+            # Reject a malformed limit before either published file is replaced.
+            prefill_graph_limit = _declared_prefill_cuda_graph_max_tokens(committed, plan.backend)
             existing_rows = table.to_pylist()
+            if cap_aware:
+                _validate_tgp_rows(existing_rows, tgp_limits, require_baselines=True)
             _validate_median_publication(committed, existing_rows, plan.backend)
             if committed.get("schema_version") == 8:
                 _validate_power_rows(existing_rows, committed["measurement_policy"])
@@ -1076,8 +1386,8 @@ def write_formal_database(
         # Schema 8 binds every row to the power-window policy, so one pair
         # cannot hold power-window and latency-only rows. Refuse the merge
         # before anything is written; the existing pair stays as committed.
-        policy = _POWER_POLICIES.get(plan.backend)
-        powered = bool(policies.intersection(_POWER_POLICIES.values()))
+        policy = TGP_MEASUREMENT_POLICY if cap_aware else _power_policy(plan.backend)
+        powered = cap_aware or bool(policies.intersection(_power_policies()))
         if powered and (policy is None or policies != {policy}):
             raise ValueError(
                 "cannot mix power-window and latency-only FPM rows in one database: schema 8 requires every "
@@ -1097,15 +1407,32 @@ def write_formal_database(
                 "identity; database left unchanged"
             )
             return parquet_path, metadata_path, tuple(skipped_cells)
+        # The sidecar declares one capture limit for every prefill row. The plan hash covers the capture
+        # settings, so prefill rows of another plan cannot be assumed to share it.
+        if prefill_graph_limit is not None:
+            published, incoming = (
+                {row["source_plan_sha256"] for row in group if row["workload_kind"] == "prefill"}
+                for group in (merged, rows)
+            )
+            if not incoming <= published:
+                raise ValueError(
+                    "cannot merge prefill rows from another collection plan into an FPM profile that declares "
+                    f"prefill_cuda_graph_max_tokens={prefill_graph_limit}. Publish to a clean destination: "
+                    f"{parquet_path}"
+                )
         if powered:
             for row in [*merged, *rows]:
                 row.setdefault("power_w", None)
-            _validate_power_rows(rows, _POWER_POLICIES[plan.backend])
-        index = {tuple(row[key] for key in _ROW_KEY): row for row in merged}
+            _validate_power_rows(rows, policy)
+
+        def row_key(row: dict[str, Any]) -> tuple:
+            return _tgp_row_key(row) if cap_aware else tuple(row[name] for name in _ROW_KEY)
+
+        index = {row_key(row): row for row in merged}
         if len(index) != len(merged):
             raise ValueError(f"existing FPM database contains duplicate physical keys: {parquet_path}")
         for row in rows:
-            key = tuple(row[name] for name in _ROW_KEY)
+            key = row_key(row)
             existing = index.get(key)
             if existing is not None:
                 if existing != row:
@@ -1113,7 +1440,10 @@ def write_formal_database(
                 continue
             index[key] = row
             merged.append(row)
-        merged.sort(key=lambda row: tuple(row[name] for name in _ROW_KEY))
+        merged.sort(key=row_key)
+        if cap_aware:
+            _validate_tgp_rows(merged, tgp_limits, require_baselines=True)
+            _validate_cap_aware_measurement_rows(merged)
 
         # Additive schema evolution: rows merged from a parquet written before
         # kv_seed_regime existed lack the key, and pyarrow's from_pylist
@@ -1143,14 +1473,16 @@ def write_formal_database(
                     )
                 elif not pa.types.is_float64(table.schema.field(column).type):
                     raise ValueError("schema-8 FPM power_w must be a nullable Parquet DOUBLE column")
+            if cap_aware:
+                for name in _TGP_COLUMNS:
+                    index = table.schema.get_field_index(name)
+                    table = table.set_column(index, pa.field(name, pa.int32()), table[name].cast(pa.int32()))
             pq.write_table(table, temporary, compression="zstd")
             metadata = {
                 "schema_name": "aic_fpm_forward_perf",
                 "schema_version": 8 if powered else 7,
                 "coordinate_system": "iteration_totals_balanced_v1",
-                "measurement_policy": (
-                    median or (_POWER_POLICIES[plan.backend] if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY)
-                ),
+                "measurement_policy": (median or (policy if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY)),
                 "warmup_repeats": GLM_PRODUCER_PROTOCOL["warmup_repeats"] if median else 0,
                 "measurement_repeats": GLM_PRODUCER_PROTOCOL["measurement_repeats"] if median else 1,
                 "row_count": len(merged),
@@ -1165,6 +1497,10 @@ def write_formal_database(
                 "backend": plan.backend,
                 "backend_version": version,
             }
+            if cap_aware:
+                metadata["tgp_limits"] = tgp_limits
+            if prefill_graph_limit is not None:
+                metadata["prefill_cuda_graph_max_tokens"] = prefill_graph_limit
             _validate_median_publication(metadata, merged, plan.backend)
             dense_cells = sorted(
                 {

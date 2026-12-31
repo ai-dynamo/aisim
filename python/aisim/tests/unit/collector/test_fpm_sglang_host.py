@@ -4,9 +4,9 @@
 """Host side of an SGLang self-benchmark collection: entry gates, plan, staging, provenance and validation.
 
 No SGLang, no GPU and no cluster are involved. The tests that run cells on the in-process cluster replace the
-whole render (``runner._render_cell``, see ``_run_cells``), so the cell builder (``sglang_fpm_builder.py``) is not
-reached there; the campaign test renders with the real one. Every result file is a FAKE of
-``test_fpm_sglbench_artifact.py``.
+whole render (``selfbench_host.render_cell`` for an SGLang plan and ``runner._render_cell`` for a vLLM plan, see
+``_run_cells``), so the Generator is not reached there; the campaign test renders with the real one. Every
+result file is a FAKE of ``test_fpm_sglbench_artifact.py``.
 """
 
 from __future__ import annotations
@@ -22,29 +22,35 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pyarrow.parquet as pq
 import pytest
-from collector.fpm_forward import cli, planner, runner, slurm
+from collector.fpm_forward import cli, planner, runner, selfbench_host, slurm
 from collector.fpm_forward.config import FPMCollectionOptions
 from collector.fpm_forward.database import aggregate_cell
-from collector.fpm_forward.native_artifact import validate_native_collection
+from collector.fpm_forward.native_artifact import _InvalidGlmMeasurement, validate_native_collection
 from collector.fpm_forward.planner import build_collection_plan
 from collector.fpm_forward.repeatability import load_repeatability_source
+from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
 from collector.fpm_forward.runtime.sglbench_compat import TESTED_VERSIONS
 from collector.fpm_forward.runtime_memory import saved_plan_identity
+from collector.fpm_forward.selfbench_api import REQUEST_FILENAME
+from collector.fpm_forward.selfbench_registry import selfbench_backend
 from collector.fpm_forward.types import ParallelTopology
 
 from aisim_core.sdk.fpm_identity import LEGACY_EXECUTION_IDENTITY
 
 from .test_fpm_runner import _cell, _native_payload, _plan, _write_provenance
 from .test_fpm_sglbench_artifact import (
-    LAUNCHER_PRODUCER,
-    POD_KV_CACHE,
+    FAKE_ATTEMPT_ID,
+    FAKE_PLAN_SHA256,
     POD_SGLANG_VERSION,
     _pod,
     _points,
     _rank_artifacts,
+    _run_points,
     _sglang_plan,
+    _write_points_file,
 )
 
 pytestmark = pytest.mark.unit
@@ -86,9 +92,13 @@ MOE_CONFIG = {
 VLLM_PLAN_SHA256 = "4ce0a4bad64ad2381905bae7a2f416107cd6adacfccdf0c5904d090da85c14ca"
 VLLM_CELL_IDS = ["fpm-f28a6836df315638", "fpm-b80365929b21ac58", "fpm-f3124a62ef358b3e", "fpm-a7b1dd3127d7797a"]
 
-# What every cell stages before its backend's own files, and the launcher's files as the pattern finds them.
+# What every cell stages before its backend's own files, and what an SGLang cell stages as the two patterns find
+# them: the modules of the request and the result, then the launcher's files.
 STAGED_FOR_EVERY_CELL = ["run.sh", "fpm_env.sh", "collector-runtime-env.sh", "fpm_exec.sh"]
-SGLBENCH_FILES = sorted(path.name for path in RUNTIME.glob("sglbench_*.py"))
+SGLBENCH_FILES = [
+    *sorted(path.name for path in RUNTIME.glob("selfbench_*.py")),
+    *sorted(path.name for path in RUNTIME.glob("sglbench_*.py")),
+]
 
 
 @pytest.fixture(autouse=True)
@@ -100,6 +110,15 @@ def _hermetic_plans(monkeypatch):
 
     monkeypatch.setattr(planner, "_git_revision", lambda: "test-revision")
     monkeypatch.setattr("collector.fpm_forward.memory_admission.KVCacheEstimator.from_request", unavailable)
+
+
+@pytest.fixture(autouse=True)
+def _no_retired_name_in_the_environment(monkeypatch):
+    """Take the names that a request replaces out of the environment of a test. A plan of the Slurm executor is
+    refused for such a name in the environment of the collector, so no test here depends on the shell that runs
+    it."""
+    for name in contract.RETIRED_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
 
 
 def _options(**overrides) -> FPMCollectionOptions:
@@ -246,7 +265,7 @@ def test_readiness_and_holdout_validation_are_given_the_backend_and_expert_flag_
 
 
 def test_a_backend_other_than_vllm_and_sglang_is_still_refused(tmp_path):
-    with pytest.raises(ValueError, match="supports only backend=vllm and backend=sglang, got 'trtllm'"):
+    with pytest.raises(ValueError, match="supports only these backends: sglang, vllm; got 'trtllm'"):
         build_collection_plan(**_plan_inputs(tmp_path, backend="trtllm"))
 
 
@@ -264,13 +283,25 @@ def test_profile_free_collection_renders_without_operation_data(tmp_path, monkey
     monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-operation-cache"))
+    from collector.fpm_forward import selfbench_host
+
     plan = build_collection_plan(**_plan_inputs(tmp_path, backend=backend))
     assert plan.fpm_profile is None and plan.system_spec is None
     before = plan.to_dict()
+    overrides = {"K8sConfig": {"k8s_image": "example.invalid/collection:test"}}
     for cell in plan.cells:
         directory = tmp_path / cell.cell_id
         directory.mkdir()
-        runner._render_cell(plan, cell, directory, {"K8sConfig": {"k8s_image": "example.invalid/collection:test"}})
+        if backend == "vllm":
+            runner._render_cell(plan, cell, directory, overrides)
+        else:
+            # A cell of a registry backend is rendered from its request, as the cell loop of the runner does.
+            entries = selfbench_host.operator_entries(selfbench_backend(backend), plan, cell, overrides)
+            values = selfbench_host.request_values(
+                plan, cell, entries.generator_overrides, smoke=False, entries=entries.request_values
+            )
+            request = selfbench_host.build_request(plan, cell, values, attempt_id="attempt-1")[0]
+            selfbench_host.render_cell(plan, cell, directory, request=request, entries=entries)
         assert runner._expected_nodes(directory / "k8s_deploy.yaml") == 1
         assert "export FPM_NODE_COUNT=1" in (directory / "fpm_env.sh").read_text()
     assert plan.to_dict() == before
@@ -359,8 +390,12 @@ def test_a_dense_tp_plan_builds_and_its_saved_form_is_accepted(tmp_path):
 def test_admitting_sglang_leaves_the_vllm_plan_of_the_same_inputs_as_it_was(tmp_path, monkeypatch):
     sglang_plan = build_collection_plan(**_plan_inputs(tmp_path))
     # A vLLM plan never enters the SGLang checks.
-    for name in ("_require_sglang_launcher_inputs", "_require_sglang_launcher_cells"):
-        monkeypatch.setattr(planner, name, lambda **_kwargs: pytest.fail("a vLLM plan entered an SGLang check"))
+    for name in ("check_plan_inputs", "check_plan"):
+        monkeypatch.setattr(
+            type(selfbench_backend("sglang")),
+            name,
+            lambda *_args, **_kwargs: pytest.fail("a vLLM plan entered an SGLang check"),
+        )
 
     vllm_plan = build_collection_plan(**_plan_inputs(tmp_path, backend="vllm"))
 
@@ -390,6 +425,10 @@ def test_each_tested_release_is_admitted_and_is_part_of_the_plan_hash(tmp_path):
     ]
 
     assert [plan.runtime_backend_version for plan in plans] == ["0.5.22", "0.5.23"]
+    # The request of a cell names the release of its plan as the one the pod is to run.
+    assert [
+        selfbench_host.request_values(plan, plan.cells[0], {}, smoke=False)["target.backend_version"] for plan in plans
+    ] == ["0.5.22", "0.5.23"]
     # The data label is the user's and need not be a release.
     assert {(plan.backend_version, plan.capability.aic_database_version) for plan in plans} == {
         ("my-label", "my-label")
@@ -446,6 +485,14 @@ def test_the_vllm_only_inputs_of_a_plan_are_refused_by_name(tmp_path, inputs, fl
     [
         ({"fpm_prefill_cudagraph_policy": None}, "requires --fpm-prefill-cudagraph-policy runtime"),
         ({"fpm_prefill_cudagraph_policy": "explicit"}, "requires --fpm-prefill-cudagraph-policy runtime"),
+        # A plan without graphs that measures no power is refused by a row of the table of its own, also
+        # beside the engine's own policy.
+        (
+            {"fpm_enforce_eager": True},
+            "^SGLang FPM eager collection is supported only with --fpm-measure-power: a plan without CUDA graphs "
+            "is the plan of a power collection; leave --fpm-enforce-eager out, or give --fpm-measure-power with a "
+            "points file$",
+        ),
         ({"fpm_worker_type": "aggregated", "fpm_cudagraph_mode": "NONE"}, "^--fpm-cudagraph-mode is a vLLM"),
         (
             {"fpm_worker_type": "aggregated", "fpm_cudagraph_capture_sizes": [1, 2]},
@@ -455,16 +502,15 @@ def test_the_vllm_only_inputs_of_a_plan_are_refused_by_name(tmp_path, inputs, fl
             {"fpm_worker_type": "aggregated", "fpm_max_cudagraph_capture_size": 8},
             "^--fpm-max-cudagraph-capture-size is a vLLM",
         ),
-        ({"fpm_enforce_eager": True}, "^--fpm-enforce-eager is a vLLM engine setting"),
         ({"fpm_decoder_replay": True}, "^--fpm-decoder-replay is a vLLM engine setting"),
     ],
     ids=[
         "default-graph-policy",
         "explicit-graph-policy",
+        "enforce-eager",
         "cudagraph-mode",
         "capture-sizes",
         "max-capture-size",
-        "enforce-eager",
         "decoder-replay",
     ],
 )
@@ -491,7 +537,7 @@ def test_the_power_option_is_off_by_default_for_sglang_alone(arguments, measured
     assert FPMCollectionOptions.from_args(argparse.Namespace(**values)).measure_power is measured
 
 
-def test_an_sglang_plan_measures_no_power_and_refuses_to_be_asked_for_it(tmp_path):
+def test_an_sglang_plan_measures_no_power_unless_it_is_asked_for_it_without_graphs_and_with_a_points_file(tmp_path):
     plan = build_collection_plan(**_plan_inputs(tmp_path))
     # No power in the plan, so no power window in a cell and the plan identity of a plan without the option.
     assert plan.options.measure_power is False
@@ -500,11 +546,21 @@ def test_an_sglang_plan_measures_no_power_and_refuses_to_be_asked_for_it(tmp_pat
     switched_off = build_collection_plan(**_plan_inputs(tmp_path, options=_options(fpm_measure_power=False)))
     assert switched_off.sha256 == plan.sha256
 
+    # A plan that measures power runs without graphs on the points of a file: each is asked for by name.
+    # The first refusal is given under the capture policy a command line has by default: the plan is not
+    # sent to the graphs of the engine first.
+    without = "leave --fpm-measure-power out to collect the cell without power"
     _refused(
         tmp_path,
-        "^--fpm-measure-power is not supported with --backend sglang: the launcher has no power window, so an "
-        "SGLang plan measures no power and its rows carry no power_w; leave the option out$",
-        options=_options(fpm_measure_power=True),
+        "^SGLang FPM power requires --fpm-enforce-eager and an explicit points file: "
+        rf"engine\.graphs\.policy = explicit; give both options, or {without}$",
+        options=_options(fpm_measure_power=True, fpm_prefill_cudagraph_policy="explicit"),
+    )
+    _refused(
+        tmp_path,
+        "^SGLang FPM power requires --fpm-enforce-eager and an explicit points file: "
+        rf"workload\.points\.source = generated; give both options, or {without}$",
+        options=_options(fpm_measure_power=True, fpm_enforce_eager=True),
     )
 
 
@@ -647,13 +703,19 @@ def test_a_content_variable_of_the_deployment_inputs_is_part_of_the_plan_hash(tm
         overrides = {"K8sConfig": {"k8s_image": "example/sglang:test", "extra_env": list(environment)}}
         return build_collection_plan(**_moe_plan_inputs(tmp_path, generator_overrides=overrides))
 
-    name = "DYN_BENCH_PREFILL_CONTENT"
-    # FAKE values: the planner does not read them, it freezes them. The launcher reads them in the pod.
-    plans = [plan(), plan({"name": name, "value": "first"}), plan({"name": name, "value": "second"})]
+    name = "DYN_BENCH_CONTENT_SEED"
+    # FAKE seeds. A seed is taken as it is given: the request of each cell holds it, and the plan freezes it in
+    # the digest of its inputs. The content word is the one that a cell of a model with expert layers takes.
+    plans = [
+        plan(),
+        plan({"name": name, "value": "first"}),
+        plan({"name": name, "value": "second"}),
+        plan({"name": "DYN_BENCH_PREFILL_CONTENT", "value": "sharegpt_chain"}),
+    ]
 
-    # K8sConfig.extra_env is the one way such a value reaches a cell, and each value is another plan.
-    assert len({saved.sha256 for saved in plans}) == 3
-    assert len({saved.generator_config_sha256 for saved in plans}) == 3
+    # Each seed is another plan, and so is the plan with the content word.
+    assert len({saved.sha256 for saved in plans}) == 4
+    assert len({saved.generator_config_sha256 for saved in plans}) == 4
     # The cells are the same cells: their ids name the backend, the model, the topology and the dtypes.
     assert len({tuple(cell.cell_id for cell in saved.cells) for saved in plans}) == 1
 
@@ -672,17 +734,29 @@ def test_a_model_with_an_execution_identity_is_refused(tmp_path, monkeypatch):
     )
 
 
+def _check_cells(document: dict, topologies: tuple[ParallelTopology, ...]) -> None:
+    """Hold the topologies of a model against the SGLang check of the cells of a plan (``check_plan``)."""
+    capability = SimpleNamespace(
+        architecture=document["architectures"][0],
+        is_moe="n_routed_experts" in document,
+        model_config=SimpleNamespace(payload=document),
+        dtype=SimpleNamespace(kv_cache_dtypes=("bfloat16",)),
+    )
+    selfbench_backend("sglang").check_plan(
+        backend_version="0.5.23", capability=capability, execution=LEGACY_EXECUTION_IDENTITY, topologies=topologies
+    )
+
+
 @pytest.mark.parametrize("axis", ["pp", "dp", "moe_tp", "moe_ep", "cp"])
 def test_only_tensor_parallel_topologies_of_a_dense_model_are_admitted(axis):
     sizes = {"tp": 2, "pp": 1, "dp": 1, "moe_tp": 1, "moe_ep": 1, "cp": 1}
-    dense = {"is_moe": False, "execution": LEGACY_EXECUTION_IDENTITY}
     tensor_parallel = tuple(ParallelTopology(**{**sizes, "tp": tp}) for tp in (1, 2, 4, 8))
 
-    planner._require_sglang_launcher_cells(**dense, topologies=tensor_parallel)
+    _check_cells(DENSE_CONFIG, tensor_parallel)
 
     other = ParallelTopology(**{**sizes, axis: 2})
     with pytest.raises(ValueError, match=rf"supports tensor-parallel cells only .*got topology .*'{axis}': 2"):
-        planner._require_sglang_launcher_cells(**dense, topologies=(*tensor_parallel, other))
+        _check_cells(DENSE_CONFIG, (*tensor_parallel, other))
 
 
 def _moe_topology(**sizes: int) -> ParallelTopology:
@@ -724,7 +798,6 @@ NEITHER_LAYOUT = (
     ],
 )
 def test_every_other_topology_of_a_moe_model_is_refused(sizes, message):
-    moe = {"is_moe": True, "execution": LEGACY_EXECUTION_IDENTITY}
     # The four kinds of cell planning admits: the one-GPU cell and, on two GPUs, TEP, pure TP and DEP.
     admitted = (
         _moe_topology(tp=1),
@@ -732,10 +805,10 @@ def test_every_other_topology_of_a_moe_model_is_refused(sizes, message):
         _moe_topology(tp=2, moe_tp=2, moe_ep=1),
         _moe_topology(tp=1, dp=2, moe_ep=2),
     )
-    planner._require_sglang_launcher_cells(**moe, topologies=admitted)
+    _check_cells(MOE_CONFIG, admitted)
 
     with pytest.raises(ValueError, match=message):
-        planner._require_sglang_launcher_cells(**moe, topologies=(*admitted, _moe_topology(**sizes)))
+        _check_cells(MOE_CONFIG, (*admitted, _moe_topology(**sizes)))
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -761,7 +834,7 @@ def test_the_vllm_observers_stay_off_for_an_sglang_plan():
         assert (observes(plan("vllm"), cell), observes(plan("sglang"), cell)) == (True, False)
 
 
-def test_repeatability_refuses_an_sglang_campaign(tmp_path):
+def test_the_guided_reader_of_a_campaign_refuses_an_sglang_campaign(tmp_path):
     campaigns = {}
     for backend in ("vllm", "sglang"):
         plan = build_collection_plan(**_plan_inputs(tmp_path, backend=backend))
@@ -770,7 +843,8 @@ def test_repeatability_refuses_an_sglang_campaign(tmp_path):
         (campaigns[backend] / "collection-plan.json").write_text(json.dumps(plan.to_dict()))
 
     assert load_repeatability_source(campaigns["vllm"]).sha256 == VLLM_PLAN_SHA256
-    with pytest.raises(ValueError, match="supports only vLLM campaigns; the source has backend 'sglang'"):
+    # A caller that names no reader is a part of the guided route, which reads vLLM's campaigns.
+    with pytest.raises(ValueError, match="the onboard reader of a collected campaign does not read a campaign of"):
         load_repeatability_source(campaigns["sglang"])
 
 
@@ -779,19 +853,47 @@ def test_repeatability_refuses_an_sglang_campaign(tmp_path):
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def _run_cells(monkeypatch, root: Path, plan):
-    """Run every cell of ``plan`` on an in-process cluster.
+def _run_cells(monkeypatch, root: Path, plan, *, resume: bool = False):
+    """Run every cell of ``plan`` on an in-process cluster, or resume the campaign of an earlier call.
 
-    Return, per cell id, the names it staged and the keywords of its attempt; the backends the collection
-    summary was asked for; and the cells of the checkpoint.
+    Return, per cell id, the names it staged, the keywords of its attempt and the time the launch of a cell
+    of a registry backend names for its execution; the backends the collection summary was asked for; and the
+    cells of the checkpoint.
+
+    The cluster collects no file, so the two places that read the collected files of a cell are replaced
+    through their module attributes: the collection summary, and the check that a cell of a registry backend
+    left a result file (``selfbench_host.require_results``). The double holds how the cell loop asks for a
+    result: a cell of a registry backend is collected without the runner's own check by a pattern of names
+    and is then asked for its result files, and every other cell is collected with the runner's check alone.
     """
-    seen = SimpleNamespace(staged={}, attempts={}, summary_backends=[])
+    from collector.fpm_forward import selfbench_host
+    from collector.fpm_forward.selfbench_api import REQUEST_FILENAME, Infrastructure
+
+    from aisim.fpm_contract import FpmLayout
+
+    seen = SimpleNamespace(staged={}, attempts={}, host_timeouts={}, summary_backends=[], collected={}, asked=[])
 
     def render_cell(_plan, _cell, cell_dir, _overrides, **_kwargs):
         (cell_dir / "k8s_deploy.yaml").write_text("apiVersion: v1\nkind: Pod\nmetadata:\n  name: cell\n")
         for name in ("run.sh", "collector-runtime-env.sh"):
             (cell_dir / name).write_text("#!/bin/sh\n")
         (cell_dir / "fpm_env.sh").write_text("export FPM_WAIT_TIMEOUT_SECONDS=20000\n")
+
+    def render_selfbench_cell(_plan, _cell, cell_dir, *, request, entries, **_kwargs):
+        # The four files of the Generator are FAKE. The launch is the one the backend makes of the request that
+        # the cell loop built, and the request file and the record of the launch are written as the render
+        # writes them.
+        assert entries.generator_overrides == {}
+        render_cell(_plan, _cell, cell_dir, {})
+        infrastructure = Infrastructure(
+            staging_dir=runner.REMOTE_WORKDIR,
+            layout=FpmLayout(**request["target"]["layout"]),
+            executor=plan.options.executor,
+        )
+        launch = selfbench_backend(plan.backend).render(request, infrastructure)
+        selfbench_host.write_cell_documents(cell_dir, launch)
+        seen.host_timeouts[_cell.cell_id] = launch.host_timeout_seconds
+        return launch
 
     class FakeResource:
         def __init__(self, _manifest, cell_dir, **_slurm_settings):
@@ -810,13 +912,11 @@ def _run_cells(monkeypatch, root: Path, plan):
             seen.attempts[self.cell_id] = keywords
 
         def execute(self, _pods, *, timeout_seconds=None):
-            if plan.backend == "sglang":
-                assert timeout_seconds > 20000
-            else:
-                assert timeout_seconds is None
+            # The time of the launch for a cell that was rendered from its request, and no time for any other.
+            assert timeout_seconds == seen.host_timeouts.get(self.cell_id)
 
         def collect(self, _pods, *, require_benchmark=True):
-            pass
+            seen.collected[self.cell_id] = require_benchmark
 
         def cleanup(self):
             pass
@@ -825,7 +925,17 @@ def _run_cells(monkeypatch, root: Path, plan):
         seen.summary_backends.append(keywords["backend"])
         return {"measured_point_count": 3, "measured_new_token_axis_count": 2}
 
+    def require_results(cell, cell_dir, raw_root, pods):
+        # The names of the result files are those of the request file in the cell folder, and the files are
+        # looked for in the folder the runner collects the pods into: the raw folder of the cell, for a
+        # campaign without a private delivery.
+        assert (cell_dir / REQUEST_FILENAME).is_file()
+        assert (raw_root, pods) == (cell_dir / "raw", ["pod-0"])
+        seen.asked.append(cell.cell_id)
+
     monkeypatch.setattr(runner, "_render_cell", render_cell)
+    monkeypatch.setattr(selfbench_host, "render_cell", render_selfbench_cell)
+    monkeypatch.setattr(selfbench_host, "require_results", require_results)
     monkeypatch.setattr(runner, "KubernetesCellRunner", FakeResource)
     monkeypatch.setattr(slurm, "SlurmCellRunner", FakeResource)
     monkeypatch.setattr(runner, "_runtime_collection_summary", summary)
@@ -834,12 +944,16 @@ def _run_cells(monkeypatch, root: Path, plan):
         generator_overrides={},
         checkpoint_dir=str(root / "checkpoints"),
         artifact_root=str(root / "artifacts"),
-        resume=False,
+        resume=resume,
         retry_failed=False,
         cell_limit=len(plan.cells),
         publish_database=False,
     )
     assert errors == []
+    if selfbench_backend(plan.backend) is not None:
+        assert sorted(seen.asked) == sorted(seen.collected) and set(seen.collected.values()) <= {False}
+    else:
+        assert seen.asked == [] and set(seen.collected.values()) <= {True}
     checkpoint = json.loads((root / "checkpoints" / "fpm_forward.json").read_text())
     return seen, checkpoint["cells"]
 
@@ -847,6 +961,8 @@ def _run_cells(monkeypatch, root: Path, plan):
 def test_the_pattern_finds_the_launcher():
     # The staging test compares with this list, so the list must not be empty of what a pod needs.
     assert "sglbench_launcher.py" in SGLBENCH_FILES
+    # The launcher's rules import this module by its bare name, so a pod without it fails its preflight.
+    assert "selfbench_contract.py" in SGLBENCH_FILES
 
 
 @pytest.mark.parametrize("executor", ["kubernetes", "slurm"])
@@ -859,10 +975,16 @@ def test_an_sglang_cell_stages_the_launcher_in_the_place_of_the_vllm_preflight(t
 
     # The gate runs a CPU observation on every Slurm cell and loads this one file for it.
     slurm_observer = ["fpm_memory_observer.py"] if executor == "slurm" else []
+    # The files of the backend come last, as its launch names them: its modules, then the request file of the cell.
     assert seen.staged == {
-        cell.cell_id: [*STAGED_FOR_EVERY_CELL, *slurm_observer, *SGLBENCH_FILES] for cell in plan.cells
+        cell.cell_id: [*STAGED_FOR_EVERY_CELL, *slurm_observer, *SGLBENCH_FILES, "request.json"] for cell in plan.cells
     }
     assert not any("preflight.py" in names for names in seen.staged.values())
+    # The host gives the execution of a cell the time its launch names (held by the cluster double): the wait
+    # of the gate and an hour, and four hours at least.
+    assert seen.host_timeouts == {
+        cell.cell_id: {"prefill": 20580, "decode": 18720}[cell.workload_kind] for cell in plan.cells
+    }
     # The pod is told which distribution to record, and the plan's two versions as for any plan.
     for cell in plan.cells:
         keywords = dict(seen.attempts[cell.cell_id])
@@ -885,6 +1007,17 @@ def test_an_sglang_cell_stages_the_launcher_in_the_place_of_the_vllm_preflight(t
         records[prefill.cell_id]["measured_new_token_axis_count"],
     ) == (8192, 2)
     assert records[decode.cell_id]["decode_radix_cache"] == "enabled"
+
+    # A resume starts no passed cell again and reads its record from the request values of the cell once more:
+    # a cap that the checkpoint holds with another value gets the value of the request.
+    assert records[prefill.cell_id]["prefill_max_kv_read_token_samples"] == 29
+    path = tmp_path / "checkpoints" / "fpm_forward.json"
+    checkpoint = json.loads(path.read_text())
+    checkpoint["cells"][prefill.cell_id]["prefill_max_kv_read_token_samples"] = 1
+    path.write_text(json.dumps(checkpoint))
+    resumed, records = _run_cells(monkeypatch, tmp_path, plan, resume=True)
+    assert resumed.staged == {}
+    assert records[prefill.cell_id]["prefill_max_kv_read_token_samples"] == 29
 
 
 def test_a_vllm_cell_stages_what_it_staged_and_its_pod_is_told_no_backend(tmp_path, monkeypatch):
@@ -985,14 +1118,27 @@ def test_both_runners_hand_the_backend_of_an_attempt_to_the_program():
 # ---------------------------------------------------------------------------------------------------------------
 
 
+def _edit_file(path: Path, edit) -> None:
+    """Change the JSON document of ``path`` on disk."""
+    document = json.loads(path.read_text())
+    edit(document)
+    path.write_text(json.dumps(document))
+
+
 def _collected(root: Path, phase: str = "prefill", *, installed: str = POD_SGLANG_VERSION, edit=None):
-    """A collected SGLang cell with FAKE times: the provenance file of the pod and one complete rank artifact."""
+    """A collected SGLang cell with FAKE times in the cell folder ``root``.
+
+    The folder holds the request file and the record of the launch of the cell. Its pod folder holds the
+    provenance file of a pod with the SGLang release ``installed`` and the result files of one complete rank.
+    ``edit`` changes the rank result on disk: the writer of the pod refuses what the contract validator
+    refuses, so a result that the validator must refuse is made of a written one.
+    """
     cell = _cell(phase=phase, strategy="tp")
     pod = _pod(root, cell, sglang_version=installed)
-    (payload,) = _rank_artifacts(phase, _points(phase))
+    output_path = str(pod / "benchmark.json")
+    artifact.write_artifacts(output_path, _rank_artifacts(phase, _points(phase), output_path=output_path, cell=cell))
     if edit is not None:
-        edit(payload)
-    artifact.atomic_write_json(str(pod / "benchmark.json"), payload)
+        _edit_file(pod / "benchmark.json", edit)
     return cell
 
 
@@ -1023,57 +1169,60 @@ def test_the_validator_accepts_sglang_provenance_only_when_it_is_asked_for(tmp_p
         validate_native_collection(vllm_cell, tmp_path / "vllm", expected_backend="sglang")
 
 
-def _drop_producer(payload: dict) -> None:
-    del payload["producer"]
-
-
-def _differs(installed: str, launcher: str) -> str:
-    return re.escape(
-        "native SGLang producer.sglang_version differs from the Collector provenance runtime: "
-        f"expected {installed!r}, found {launcher!r}: "
-    )
-
-
-NO_RELEASE = re.escape("native SGLang rank artifact has no producer.sglang_version: ")
-VERSION_MISMATCHES = {
-    # name -> (the release installed in the pod, an edit of the launcher's artifact or None, the refusal)
-    "another-installed-release": ("0.5.22", None, _differs("0.5.22", "0.5.23")),
-    "another-launcher-release": (
-        "0.5.23",
-        lambda payload: payload["producer"].update(sglang_version="0.5.22"),
-        _differs("0.5.23", "0.5.22"),
+# The row that SGLang's rules give for the release of an engine block that names 0.5.22 under a request for
+# 0.5.23 (runtime/sglbench_rules.py, ``release_check``), as the contract validator shows it. Typed in.
+_ANOTHER_RELEASE_ROW = (
+    '{"detail": "SGLang 0.5.22 is installed, the cell is for 0.5.23", "requested": "0.5.23", '
+    '"resolved": "0.5.22", "rule": "release", "verdict": "fail"}'
+)
+RELEASE_REFUSALS = {
+    # name -> (the release installed in the pod, an edit of the rank result on disk or None, the text of
+    # ``selfbench_host.refusal`` that the host puts its refusal into, the refusal)
+    "another-installed-release": (
+        "0.5.22",
+        None,
+        "evidence",
+        selfbench_host.refusal("release", rank=0, found="0.5.23", expected="0.5.22"),
     ),
-    "no-release-in-the-producer-block": (
+    "another-release-in-the-result": (
         "0.5.23",
-        lambda payload: payload["producer"].pop("sglang_version"),
-        NO_RELEASE,
+        lambda result: result["engine"].update(version="0.5.22"),
+        "contract",
+        f"rank results[0]: result.checks: holds no row equal to {_ANOTHER_RELEASE_ROW}, which the rules give for "
+        "the engine block",
+    ),
+    "no-release-in-the-engine-block": (
+        "0.5.23",
+        lambda result: result["engine"].pop("version"),
+        "contract",
+        "rank results[0]: result.engine.version: is required",
     ),
     "release-is-not-a-string": (
         "0.5.23",
-        lambda payload: payload["producer"].update(sglang_version=523),
-        NO_RELEASE,
+        lambda result: result["engine"].update(version=523),
+        "contract",
+        "rank results[0]: result.engine.version: must be text, got 523",
     ),
-    "release-is-empty": ("0.5.23", lambda payload: payload["producer"].update(sglang_version=""), NO_RELEASE),
-    "no-producer-block": ("0.5.23", _drop_producer, NO_RELEASE),
 }
 
 
-@pytest.mark.parametrize("name", sorted(VERSION_MISMATCHES))
+@pytest.mark.parametrize("name", sorted(RELEASE_REFUSALS))
 def test_the_validator_wants_the_launchers_release_to_be_the_installed_one(tmp_path, name):
-    installed, edit, refusal = VERSION_MISMATCHES[name]
-    # The unedited artifact carries the release of the FAKE pod, and the KV cache of the fp8 cell it is held
-    # against, so that only the release is what a case of this test refuses.
-    assert LAUNCHER_PRODUCER == {
-        "sglang_version": POD_SGLANG_VERSION,
-        "kv_cache_dtype": "fp8_e4m3",
-        "kv_cache_stored_dtype": "torch.float8_e4m3fn",
-        "points_file": None,
-    }
+    installed, edit, kind, error = RELEASE_REFUSALS[name]
     assert POD_SGLANG_VERSION == "0.5.23"
+    # The release of a run is ``engine.version`` of its rank result. The unedited result names the release of
+    # the FAKE pod, which is the one its request names.
     cell = _collected(tmp_path, installed=installed, edit=edit)
+    pod = tmp_path / "raw" / "pod-0"
 
-    with pytest.raises(ValueError, match=refusal):
+    with pytest.raises(ValueError) as refused:
         validate_native_collection(cell, tmp_path / "raw", expected_backend="sglang")
+
+    # The whole text, so that the release is all a case is refused for: the provenance file holds the release
+    # that is installed, and the contract validator holds the engine block to the request with SGLang's rules.
+    assert str(refused.value) == selfbench_host.refusal(kind, cell_id=cell.cell_id, folder=pod, error=error)
+    # The files are there and contradict the cell: the error on which a resume fails a passed cell.
+    assert type(refused.value) is _InvalidGlmMeasurement
 
 
 # Config keys by which a checkpoint declares an NVFP4 KV cache of its own, as AISim reads them. Typed in.
@@ -1086,8 +1235,9 @@ _NO_NVFP4_IN_A_PLAN = re.escape("unsupported FPM KV-cache dtype 'nvfp4'")
 
 @pytest.mark.parametrize("name", sorted(NVFP4_KV_CACHE_DECLARATIONS))
 def test_no_plan_carries_the_kv_cache_dtype_nvfp4_that_the_validator_has_a_rule_for(tmp_path, name):
-    # The validator holds an nvfp4 cell against the FP4 dtype and the argument nvfp4. No plan hands it such a
-    # cell: planning refuses the checkpoint AISim infers the dtype for, and the option cannot name it.
+    # The rules the validator runs know the label nvfp4: its KV cache is stored in the FP4 dtype and built for
+    # the argument nvfp4, and the capability table refuses a request that names the label. No plan carries
+    # such a cell: planning refuses the checkpoint AISim infers the dtype for, and the option cannot name it.
     document = {**DENSE_CONFIG, **NVFP4_KV_CACHE_DECLARATIONS[name]}
     # A folder of its own: ``_plan_inputs`` writes the plain config under the same file name.
     folder = tmp_path / "declares-an-nvfp4-kv-cache"
@@ -1110,11 +1260,15 @@ def test_no_plan_carries_the_kv_cache_dtype_nvfp4_that_the_validator_has_a_rule_
 def test_publication_and_the_collection_summary_validate_with_the_backend_of_the_plan(tmp_path):
     cell = _collected(tmp_path, "decode")
 
-    rows = aggregate_cell(_sglang_plan(cell), cell, tmp_path, expected_attempt_id="attempt")
+    rows = aggregate_cell(_sglang_plan(cell), cell, tmp_path, expected_attempt_id=FAKE_ATTEMPT_ID)
     assert {(row["backend"], row["runtime_backend_version"]) for row in rows} == {("sglang", POD_SGLANG_VERSION)}
     assert len(rows) == len(_points("decode"))
+    # The same plan with the backend vllm: the provenance check holds the plan and the attempt of the pod before
+    # the backend it recorded, so the plan carries the hash of the fixture.
+    as_vllm = _plan(cell)
+    as_vllm.sha256 = FAKE_PLAN_SHA256
     with pytest.raises(ValueError, match="Collector provenance has invalid runtime identity"):
-        aggregate_cell(_plan(cell), cell, tmp_path, expected_attempt_id="attempt")
+        aggregate_cell(as_vllm, cell, tmp_path, expected_attempt_id=FAKE_ATTEMPT_ID)
 
     summary = runner._runtime_collection_summary(cell, tmp_path / "raw", backend="sglang")
     assert summary["measured_point_count"] == len(_points("decode"))
@@ -1123,15 +1277,26 @@ def test_publication_and_the_collection_summary_validate_with_the_backend_of_the
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# A whole campaign: the real cell builder, the files a pod leaves, publication and resume
+# A whole campaign: the render of the host, the files a pod leaves, publication and resume
 # ---------------------------------------------------------------------------------------------------------------
+
+_RERUN = "a resume ran an SGLang cell again"
+
+
+def _fail_on_a_render(monkeypatch) -> None:
+    """Make the test fail when a cell of a registry backend is rendered: the cell loop renders a cell just before
+    it runs it, so a resume that renders one runs it again."""
+    monkeypatch.setattr(selfbench_host, "render_cell", lambda *_args, **_keywords: pytest.fail(_RERUN))
 
 
 def _fake_cluster(plan):
-    """A cluster double for ``plan``: one pod per cell, which leaves the files of a complete FAKE launcher run.
+    """A cluster double for ``plan``: one pod per cell, which leaves the files of a complete FAKE run.
 
-    Unlike ``_run_cells`` it replaces neither the render nor the validation: a cell is rendered by the real
-    builder and its files are read by the real validator. Returns the class and the list of the pods it made.
+    Unlike ``_run_cells`` it replaces neither the render nor the validation: a cell is rendered by
+    ``selfbench_host.render_cell`` with the Generator and its files are read by the validation of the host.
+    The run of a pod is that of the request file that was staged for it, so its results, the request file of
+    the cell folder and the record of the launch are of one attempt. Returns the class and the list of the
+    pods it made.
     """
     cells = {cell.cell_id: cell for cell in plan.cells}
     created = []
@@ -1139,8 +1304,10 @@ def _fake_cluster(plan):
     class FakeCluster:
         def __init__(self, _manifest, cell_dir, **_slurm_settings):
             self.cell = cells[cell_dir.name]
+            self.cell_dir = cell_dir
             self.pod = cell_dir / "raw" / "pod-0"
             self.staged: list[str] = []
+            self.request: dict = {}
             created.append(self)
 
         def apply(self):
@@ -1154,6 +1321,8 @@ def _fake_cluster(plan):
 
         def stage(self, _pods, files):
             self.staged = [path.name for path in files]
+            (request_file,) = [path for path in files if path.name == REQUEST_FILENAME]
+            self.request = json.loads(request_file.read_text())
 
         def prepare_attempt(self, _pods, **keywords):
             # What the provenance program writes in a pod whose installed release is the one the plan names
@@ -1170,21 +1339,19 @@ def _fake_cluster(plan):
             }
             (self.pod / "collector-provenance.json").write_text(json.dumps(provenance))
 
+        def _exec(self, _pod, command, *, timeout):
+            # The receipt of the points file of a plan with one: the collector has the pod write it beside its
+            # results before and after the run, once the staged file has the digest of the plan.
+            receipt, target = command[3], command[5]
+            (self.pod / Path(target).name).write_text(json.dumps(json.loads(receipt), sort_keys=True))
+
         def execute(self, _pods, *, timeout_seconds):
+            # The results of a run that resolved what the staged request asks for: they echo the request, and
+            # their engine block is that of an engine started with the arguments of its launch
+            # (test_fpm_sglbench_artifact.py, ``_rank_artifacts``).
             phase = self.cell.workload_kind
-            # What the launcher records of the layout in a pod of a dense cell (sglbench_launcher.py,
-            # _start_up_checks and _resolved_settings): SGLang's TP size, one attention-DP rank and no block of
-            # expert layers. The host holds the three against the cell of a dense plan. It holds the dtype of
-            # the KV pool against the KV-cache label of the cell, so the FAKE pod records the one of its label.
-            producer = {
-                **LAUNCHER_PRODUCER,
-                **POD_KV_CACHE[self.cell.kv_cache_dtype],
-                "tp_size": self.cell.topology.tp,
-                "attn_dp_size": 1,
-                "moe": None,
-            }
-            (payload,) = _rank_artifacts(phase, _points(phase), producer=producer)
-            artifact.atomic_write_json(str(self.pod / "benchmark.json"), payload)
+            payloads = _rank_artifacts(phase, _run_points(self.request), dp=self.cell.topology.dp, request=self.request)
+            artifact.write_artifacts(str(self.pod / "benchmark.json"), payloads)
 
         def collect(self, _pods, *, require_benchmark=True):
             pass
@@ -1192,12 +1359,18 @@ def _fake_cluster(plan):
     return FakeCluster, created
 
 
-def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(tmp_path, monkeypatch):
+def _one_gpu_campaign(tmp_path: Path, monkeypatch, *, generated: bool = False):
+    """Plan the dense collection on one GPU and put the cluster double in the place of the Kubernetes runner.
+    The plan has a points file that lists the points of the FAKE run, which the pods of the double measure.
+    ``generated`` leaves the file out: the pods then measure the grid that the rules generate for each cell.
+
+    Returns the plan, the keywords of ``runner.run_collection`` for a campaign under ``tmp_path`` that
+    publishes its table there, and the list the double adds a pod to for every cell it is asked to run.
+    """
     overrides = {"K8sConfig": {"k8s_image": "example/sglang:test"}}
-    plan = build_collection_plan(
-        **_plan_inputs(tmp_path, options=_options(fpm_max_gpus=1), generator_overrides=overrides)
-    )
-    prefill, decode = plan.cells
+    points_file = {} if generated else {"fpm_benchmark_points_file": _write_points_file(tmp_path)}
+    options = _options(fpm_max_gpus=1, **points_file)
+    plan = build_collection_plan(**_plan_inputs(tmp_path, options=options, generator_overrides=overrides))
     cluster, pods = _fake_cluster(plan)
     monkeypatch.setattr(runner, "KubernetesCellRunner", cluster)
     campaign = {
@@ -1207,35 +1380,57 @@ def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(
         "retry_failed": False,
         "database_root": str(tmp_path / "systems"),
     }
+    return plan, campaign, pods
+
+
+def test_an_sglang_campaign_renders_with_the_generator_publishes_and_resumes(tmp_path, monkeypatch):
+    plan, campaign, pods = _one_gpu_campaign(tmp_path, monkeypatch, generated=True)
+    prefill, decode = plan.cells
 
     assert runner.run_collection(plan, resume=False, **campaign) == []
 
-    # Each cell went through the branch of _render_cell to sglang_fpm_builder.py and staged the launcher.
-    root = tmp_path / "artifacts" / plan.sha256[:16]
+    # Each cell was rendered by the host from its request: the command of the gate starts the launcher with the
+    # request file, and the request file is staged after the launcher's files.
     assert [pod.cell for pod in pods] == [prefill, decode]
-    commands = {}
     for pod in pods:
-        run_script = (root / "cells" / pod.cell.cell_id / "run.sh").read_text()
+        run_script = (pod.cell_dir / "run.sh").read_text()
         (line,) = [line for line in run_script.splitlines() if line.startswith("engine_command=(")]
-        commands[pod.cell.cell_id] = shlex.split(line[len("engine_command=(") : -1])
-        assert commands[pod.cell.cell_id][:2] == ["python3", "/tmp/fpm-bench/sglbench_launcher.py"]
-        assert pod.staged == [*STAGED_FOR_EVERY_CELL, *SGLBENCH_FILES]
+        command = shlex.split(line[len("engine_command=(") : -1])
+        launch = json.loads((pod.cell_dir / selfbench_host.LAUNCH_FILENAME).read_text())
+        assert command[:5] == [
+            "python3",
+            "/tmp/fpm-bench/sglbench_launcher.py",
+            "--request",
+            "/tmp/fpm-bench/request.json",
+            "--",
+        ]
+        assert command[5:] == launch["engine_argv"]
+        assert pod.staged == [*STAGED_FOR_EVERY_CELL, *SGLBENCH_FILES, REQUEST_FILENAME]
+        # The request of the pod is the one the cell folder keeps, and it is the request of this cell.
+        assert json.loads((pod.cell_dir / REQUEST_FILENAME).read_text()) == pod.request
+        assert pod.request["run"]["cell_id"] == pod.cell.cell_id
+        assert pod.request["workload"]["phases"] == [pod.cell.workload_kind]
     # The files of both pods were validated as SGLang files and published under the data label of the plan.
     checkpoint_path = tmp_path / "checkpoints" / "fpm_forward.json"
     checkpoint = json.loads(checkpoint_path.read_text())
     assert {record["status"] for record in checkpoint["cells"].values()} == {"passed"}
-    # The two caps in the record of the prefill cell are the ones in the command the builder wrote.
-    for flag, key in (
-        ("--prefill-max-new-token-samples", "prefill_max_new_token_samples"),
-        ("--prefill-max-kv-read-token-samples", "prefill_max_kv_read_token_samples"),
+    # The two caps in the record of the prefill cell are those of the request that its pod was given.
+    caps = pods[0].request["workload"]["points"]["caps"]
+    for name, key in (
+        ("prefill_new_token_samples", "prefill_max_new_token_samples"),
+        ("prefill_cached_token_samples", "prefill_max_kv_read_token_samples"),
     ):
-        command = commands[prefill.cell_id]
-        assert command[command.index(flag) + 1] == str(checkpoint["cells"][prefill.cell_id][key])
+        assert caps[name] == checkpoint["cells"][prefill.cell_id][key]
+    assert (caps["prefill_new_token_samples"], caps["prefill_cached_token_samples"]) == (8192, 29)
     assert checkpoint["database"]["status"] == "passed"
     table = tmp_path / "systems" / SYSTEM / "sglang" / "0.5.23"
     metadata = json.loads((table / "fpm_forward_perf.metadata.json").read_text())
     assert (metadata["backend"], metadata["backend_version"]) == ("sglang", "0.5.23")
-    assert metadata["row_count"] == len(_points("prefill")) + len(_points("decode"))
+    # Each pod measured the grid that the rules generate for its request, and every point is a row.
+    measured = {pod.cell.cell_id: len(_run_points(pod.request)) for pod in pods}
+    assert metadata["row_count"] == sum(measured.values()) > len(_points("prefill")) + len(_points("decode"))
+    assert metadata["schema_version"] == 7
+    assert "power_w" not in pq.read_schema(table / "fpm_forward_perf.parquet").names
 
     # A resume reads the files of both cells again, with no cluster work: it recovers the attempt whose record
     # says it was interrupted and refreshes the record of the passed one.
@@ -1244,15 +1439,16 @@ def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(
     del checkpoint["cells"][prefill.cell_id]["measured_point_count"]
     del checkpoint["database"]
     checkpoint_path.write_text(json.dumps(checkpoint))
-    monkeypatch.setattr(runner, "_render_cell", lambda *_a, **_k: pytest.fail("a resume ran an SGLang cell again"))
+    _fail_on_a_render(monkeypatch)
 
     assert runner.run_collection(plan, resume=True, **campaign) == []
 
     resumed = json.loads(checkpoint_path.read_text())
     assert resumed["cells"][decode.cell_id]["status"] == "passed"
     assert resumed["cells"][decode.cell_id]["artifact_recovery"]["original_status"] == "interrupted"
-    assert resumed["cells"][prefill.cell_id]["measured_point_count"] == len(_points("prefill"))
+    assert resumed["cells"][prefill.cell_id]["measured_point_count"] == measured[prefill.cell_id]
     assert resumed["database"]["status"] == "passed"
+    assert len(pods) == 2
 
 
 # ---------------------------------------------------------------------------------------------------------------

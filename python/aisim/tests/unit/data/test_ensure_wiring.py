@@ -14,6 +14,7 @@ import pytest
 from aisim.main import main
 from aisim_core.data import default_systems
 from aisim_core.data import ensure as ensure_mod
+from aisim_core.data.config import resolve_source
 from aisim_core.sdk import perf_database
 from aisim_core.sdk import rust_engine_step as res
 from tests.unit.data.test_ensure_op_latency import native_dataset  # noqa: F401
@@ -25,6 +26,8 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture(autouse=True)
 def isolated_dataset_environment(monkeypatch, tmp_path):
+    monkeypatch.delenv("AISIM_OP_LATENCY_DATASET", raising=False)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
     for name in list(os.environ):
         if name.startswith("AISIM_DATA"):
             monkeypatch.delenv(name)
@@ -53,6 +56,55 @@ def test_pin_from_environment_reaches_ensure(monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_LOCAL", str(tmp_path))
     with pytest.raises(ensure_mod.MissingDataError):  # empty local root: precise error, no fallback
         res._ensure_dataset({"system": "h200", "backend": "vllm", "backend_version": "0.1", "model": "m"}, None)
+
+
+def test_operation_pin_precedes_saved_source_and_conflicts_fail_consistently(monkeypatch):
+    assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
+    monkeypatch.setenv("AISIM_OP_LATENCY_DATASET", f"{REPO}@{SHA2}")
+    pin = ensure_mod.pin_from_environment()
+    assert (pin.repo, pin.revision, pin.saved_source) == (REPO, SHA2, False)
+    assert resolve_source(category="op-latency") == (REPO, SHA2)
+    monkeypatch.setenv("AISIM_DATASET", f"{REPO}@{SHA}")
+    for read in (ensure_mod.pin_from_environment, lambda: resolve_source(category="op-latency")):
+        with pytest.raises(ValueError, match="AISIM_OP_LATENCY_DATASET.*AISIM_DATASET"):
+            read()
+    assert resolve_source(REPO, SHA, category="op-latency") == (REPO, SHA)
+    monkeypatch.setenv("AISIM_DATA_CATEGORIES", "fpm")
+    pin = ensure_mod.pin_from_environment()
+    assert (pin.repo, pin.revision, pin.categories) == (REPO, SHA, ("fpm",))
+    assert resolve_source(category="op-latency") == (REPO, SHA2)
+
+
+@pytest.mark.parametrize("legacy,operation_local", [(True, False), (True, True), (False, True)])
+def test_operation_only_pin_cannot_silently_select_fpm(monkeypatch, tmp_path, legacy, operation_local):
+    monkeypatch.setenv("AISIM_DATA_CATEGORIES", "op-latency, fpm")
+    if legacy:
+        monkeypatch.setenv("AISIM_OP_LATENCY_DATASET", f"{REPO}@{SHA}")
+    if operation_local:
+        monkeypatch.setenv("AISIM_OP_LATENCY_LOCAL", str(tmp_path))
+    with pytest.raises(ValueError, match="set AISIM_DATASET for multiple categories"):
+        ensure_mod.pin_from_environment()
+    monkeypatch.setenv("AISIM_DATASET", f"{REPO}@{SHA}")
+    pin = ensure_mod.pin_from_environment()
+    assert (pin.repo, pin.revision, pin.categories) == (REPO, SHA, ("op-latency", "fpm"))
+
+
+def test_shared_local_dataset_overrides_legacy_pin_for_mixed_categories(monkeypatch, tmp_path):
+    monkeypatch.setenv("AISIM_DATA_CATEGORIES", "op-latency,fpm")
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(tmp_path))
+    monkeypatch.setenv("AISIM_OP_LATENCY_DATASET", f"{REPO}@{SHA}")
+    pin = ensure_mod.pin_from_environment()
+    assert pin.local_root == tmp_path and pin.categories == ("op-latency", "fpm")
+    assert pin.repo is None and pin.revision is None
+    monkeypatch.setenv("AISIM_DATASET", f"{REPO}@{SHA2}")
+    with pytest.raises(ValueError, match="AISIM_OP_LATENCY_DATASET.*AISIM_DATASET"):
+        ensure_mod.pin_from_environment()
+
+
+def test_operation_directory_precedes_saved_source(monkeypatch, tmp_path):
+    assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
+    monkeypatch.setenv("AISIM_OP_LATENCY_LOCAL", str(tmp_path))
+    assert ensure_mod.pin_from_environment() is None
 
 
 def test_reentrancy_guard_skips(monkeypatch, tmp_path):

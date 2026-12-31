@@ -21,7 +21,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from pydantic import ValidationError
 
-from aisim_core.data import CategoryIndex, DatasetIndex, Entry, Manifest
+from aisim_core.data import Artifact, CategoryIndex, DatasetIndex, Entry, Manifest
 from aisim_core.data.fetch import (
     Cache,
     DataFetchError,
@@ -30,7 +30,7 @@ from aisim_core.data.fetch import (
     fetch,
     load_category_index,
 )
-from aisim_core.data.fpm_layout import logical_path, physical_path
+from aisim_core.data.fpm_layout import logical_path, storage_path
 from aisim_core.data.loaders import FpmLoader
 from scripts.fpm_accuracy.contract import HF_REPO, LEGACY_HF_REPO, strict_json
 from scripts.fpm_accuracy.exceptions import ConfigurationError, DataError
@@ -74,11 +74,12 @@ _SNAPSHOT_STATUSES = frozenset({"current", "historical"})
 _FPM_SCHEMA_NAMES = frozenset({"aic_fpm_forward_perf", "fpm_forward_perf"})
 # Schema 8 adds per-row power_w and keeps the v7 execution identity.
 _FPM_SCHEMA_VERSIONS = frozenset({6, 7, 8})
-# Schema-8 measurement policy of each backend that publishes power, as the collector writes it
-# (collector/fpm_forward/database.py _POWER_POLICIES).
+# Ordinary schema-8 power policies supported by the Gym accuracy dataset.
+# Settled-TGP profiles use cap-aware Replay qualification instead.
 _FPM_POWER_MEASUREMENT_POLICIES = {
     "vllm": "dynamo_native_single_sample_power_window_v1",
     "trtllm": "trtllm_observer_single_sample_power_window_v1",
+    "sglang": "sglbench_single_sample_power_window_v1",
 }
 _FPM_V7_SELECTOR_FIELDS = frozenset(
     {
@@ -151,7 +152,9 @@ class HfDataset:
         # ``unified``: catalog/dataset.json + envelope manifests under data/fpm/ (logical paths inside the
         # moved files are mapped to physical ones). ``legacy``: catalog/index.json, paths used as written.
         self.layout = "unified" if (self.root / UNIFIED_CATALOG).is_file() else "legacy"
+        self._category_roots: dict[str, str] = {}
         self._measurement_hashes: dict[str, dict[str, str]] = {}
+        self._metadata_pins: dict[str, dict[str, tuple[str, int]]] = {}
         if self.layout == "unified":
             self._index = self._unified_index(configuration_ids)
         else:
@@ -266,6 +269,7 @@ class HfDataset:
             raise DataError(
                 f"HF catalog dataset_id {dataset.dataset_id!r} does not match requested repo {self.repo_id!r}"
             )
+        self._category_roots = {name: ref.root for name, ref in dataset.categories.items()}
         reference = dataset.categories.get("fpm")
         if reference is None:
             raise DataError("HF dataset has no fpm category")
@@ -281,9 +285,22 @@ class HfDataset:
             raise ConfigurationError(f"unknown FPM configuration IDs: {sorted(wanted - known)}")
         current: list[str] = []
         history: dict[str, str] = {}
+        # Match the Hub fetch planner and mirror, including aliases in the category support list.
+        pins: dict[str, tuple[str, int, str, str, int | None]] = {}
+
+        def check_declaration(artifact: Artifact) -> None:
+            physical = self._physical(artifact.path)
+            pin = (artifact.sha256, artifact.bytes, artifact.format, artifact.artifact_schema, artifact.rows)
+            if pins.setdefault(physical, pin) != pin:
+                raise DataError(f"conflicting FPM declarations for {physical}")
+
+        check_declaration(reference.index)
+        for artifact in index.support:
+            check_declaration(artifact)
         for entry in index.entries:
             if wanted is not None and entry.configuration_id not in wanted:
                 continue
+            check_declaration(entry.manifest)
             envelope_path = self._safe_path(entry.manifest.path)
             self._verify_file(envelope_path, entry.manifest.sha256, description=entry.manifest.path)
             envelope = Manifest.model_validate_json(envelope_path.read_bytes())
@@ -293,29 +310,41 @@ class HfDataset:
             if len(leaves) != 1:
                 raise DataError(f"envelope {entry.manifest.path} must declare one {_LEGACY_LEAF_ROLE} artifact")
             leaf = leaves[0]
-            self._verify_file(self._safe_path(leaf.path), leaf.sha256, description=leaf.path)
-            logical = logical_path(leaf.path)
-            try:
-                self._measurement_hashes[logical] = {
-                    logical_path(artifact.path): artifact.sha256
-                    for artifact in envelope.artifacts
-                    if artifact.role.startswith("measurement-")
-                }
-            except ValueError as exc:
-                raise DataError(
-                    f"envelope {entry.manifest.path} declares a measurement file outside the FPM layout"
-                ) from exc
+            for artifact in envelope.artifacts:
+                check_declaration(artifact)
+            logical = _logical_fpm_path(leaf.path, self._category_roots)
+            self._verify_file(self._safe_path(logical), leaf.sha256, description=leaf.path)
+            self._measurement_hashes[logical] = {
+                _logical_fpm_path(artifact.path, self._category_roots): artifact.sha256
+                for artifact in envelope.artifacts
+                if artifact.role.startswith("measurement-")
+            }
             current.append(logical)
             document = self._read_json(logical)
-            libraries = {logical_path(a.path): a.sha256 for a in envelope.artifacts if a.role == "fpm-library"}
+            libraries = {
+                _logical_fpm_path(a.path, self._category_roots): a.sha256
+                for a in envelope.artifacts
+                if a.role == "fpm-library"
+            }
+            # Compare the paths the reader opens. A physical FPM sidecar can have a
+            # legacy spelling that points at a different category.
+            metadata = {
+                self._physical(a.path): (a.sha256, a.bytes)
+                for a in envelope.artifacts
+                if a.role == "fpm-library-metadata"
+            }
+            self._metadata_pins[logical] = metadata
             for value in document.get("fpm") or ():
                 if isinstance(value, Mapping) and isinstance(value.get("path"), str):
-                    library = PurePosixPath(value["path"]).as_posix()
+                    library = _logical_fpm_path(value["path"], self._category_roots)
                     declared = libraries.get(library)
                     if declared is None:
                         raise DataError(f"FPM library {library} is not declared by envelope {entry.manifest.path}")
                     if declared != value.get("sha256"):
                         raise DataError(f"leaf {leaf.path} FPM library {library} digest differs from its envelope")
+                    sidecar = self._physical(_required_str(value, "metadata_path", leaf.path))
+                    if sidecar not in metadata:
+                        raise DataError(f"FPM metadata {sidecar} is not declared by envelope {entry.manifest.path}")
             for value in document.get("history") or ():
                 if isinstance(value, Mapping) and isinstance(value.get("manifest_path"), str):
                     history[value["manifest_path"]] = str(value.get("manifest_sha256"))
@@ -617,6 +646,12 @@ class HfDataset:
         path = _required_str(value, "path", manifest_path)
         metadata_path = _required_str(value, "metadata_path", manifest_path)
         local_metadata_path = self._safe_path(metadata_path)
+        metadata_sha256 = _content_sha256(local_metadata_path)
+        if self.layout == "unified" and manifest_path in self._metadata_pins:
+            key = self._physical(metadata_path)
+            pin = self._metadata_pins[manifest_path].get(key)
+            if pin is None or pin != (metadata_sha256, local_metadata_path.stat().st_size):
+                raise DataError(f"FPM metadata {metadata_path} differs from its envelope")
         phases = value.get("phases")
         if not isinstance(phases, list) or not phases or not all(isinstance(phase, str) for phase in phases):
             raise DataError(f"configuration manifest {manifest_path} contains invalid FPM phases")
@@ -630,7 +665,7 @@ class HfDataset:
             path=path,
             metadata_path=metadata_path,
             sha256=_required_sha256(value, "sha256", manifest_path),
-            metadata_sha256=_content_sha256(local_metadata_path),
+            metadata_sha256=metadata_sha256,
             role=role,
             phases=tuple(phases),
             row_count=_required_positive_int(value, "row_count", manifest_path),
@@ -861,6 +896,8 @@ class HfDataset:
         ):
             raise DataError(f"FPM sidecar {artifact.metadata_path} declares an unsupported schema")
         has_power = metadata["schema_version"] == 8
+        if has_power and metadata.get("measurement_policy") == "dynamo_native_settled_tgp_window_v1":
+            raise DataError(f"FPM sidecar {artifact.metadata_path} requires cap-aware Replay qualification")
         power_policy = _FPM_POWER_MEASUREMENT_POLICIES.get(configuration.framework)
         if has_power and (
             power_policy is None
@@ -1142,15 +1179,17 @@ class HfDataset:
         """A measurement file's leaf-pinned digest must equal the one its authenticated envelope declares."""
         if self.layout != "unified":
             return
-        declared = self._measurement_hashes.get(leaf_path, {}).get(PurePosixPath(relative).as_posix())
+        declared = self._measurement_hashes.get(_logical_fpm_path(leaf_path, self._category_roots), {}).get(
+            _logical_fpm_path(relative, self._category_roots)
+        )
         if declared is not None and declared != sha256:
             raise DataError(f"leaf {leaf_path} measurement file {relative} digest differs from its envelope")
 
     def _physical(self, relative: str) -> str:
         """Repository path of a dataset path; the moved files still embed the legacy ``data/`` spelling."""
         normalized = PurePosixPath(relative).as_posix()  # "./data/x" names the same file as "data/x"
-        if self.layout == "unified" and normalized.startswith("data/"):
-            return physical_path(normalized)
+        if self.layout == "unified":
+            return storage_path(normalized, self._category_roots)
         return relative
 
     def _provenance_url(self, relative: str) -> str:
@@ -1158,9 +1197,23 @@ class HfDataset:
         return f"https://huggingface.co/datasets/{self.repo_id}/blob/{self.revision}/{physical}"
 
 
+def _logical_fpm_path(path: str, category_roots: Mapping[str, str] | None = None) -> str:
+    """Return the logical key only when it resolves back to the declared file."""
+    roots = {"fpm": "data/fpm"} if category_roots is None else category_roots
+    physical = storage_path(PurePosixPath(path).as_posix(), roots)
+    try:
+        key = logical_path(physical)
+    except ValueError as exc:
+        raise DataError(f"path outside the FPM layout: {path}") from exc
+    # Stripping data/fpm/ can expose another category root or a second fpm/ prefix.
+    if storage_path(key, roots) != physical:
+        raise DataError(f"ambiguous FPM path: {path}")
+    return key
+
+
 def _entry_configuration_path(entry: Entry) -> str:
     """Logical ``configuration_path`` of a catalog entry (the envelope's directory)."""
-    return logical_path(entry.manifest.path.rsplit("/", 1)[0])
+    return _logical_fpm_path(entry.manifest.path.rsplit("/", 1)[0])
 
 
 def _select_entries(
@@ -1202,7 +1255,8 @@ def _select_ids_from_local(
         raise ConfigurationError("configuration selection needs the unified FPM layout")
     dataset = DatasetIndex.model_validate_json((root / UNIFIED_CATALOG).read_bytes())
     reference = dataset.categories["fpm"]
-    index = CategoryIndex.model_validate_json((root / reference.index.path).read_bytes())
+    category_roots = {name: ref.root for name, ref in dataset.categories.items()}
+    index = CategoryIndex.model_validate_json((root / storage_path(reference.index.path, category_roots)).read_bytes())
     entries = _select_entries(index, models, hardware, configuration_paths)
     if not entries:
         raise ConfigurationError("no FPM configuration matches the requested selection")
@@ -1270,7 +1324,17 @@ def _worker_config_record(configuration_id: str, manifest: Mapping[str, Any]) ->
     moe_ep = _required_positive_int(manifest, "moe_ep", configuration_id) if "moe_ep" in manifest else 1
     moe_tp = _required_positive_int(manifest, "moe_tp", configuration_id) if "moe_tp" in manifest else 1
     dcp = _required_positive_int(manifest, "dcp", configuration_id) if "dcp" in manifest else 1
-    model_kind = "moe" if moe_ep > 1 or moe_tp > 1 else None
+    # The rows of a dense TP configuration carry moe_tp 1 or moe_tp = tp.
+    # The collector's strategy distinguishes that identity from expert sharding.
+    strategy = manifest.get("parallel_strategy")
+    if strategy == "tp":
+        model_kind = "dense"
+    else:
+        model_kind = "moe" if moe_ep > 1 or moe_tp > 1 else None
+    # With both widths at 1 the engine config of a dense TP configuration names neither: without an FPM profile
+    # the SDK refuses two widths whose product is not tp * attention_dp * cp_size, and without the widths it
+    # reads the rows of a dense model under moe_tp 1, the value these rows carry.
+    names_expert_widths = not (strategy == "tp" and moe_tp == 1 and moe_ep == 1)
     engine = {
         "schema_version": 1,
         "model_name": manifest.get("model_id"),
@@ -1280,8 +1344,8 @@ def _worker_config_record(configuration_id: str, manifest: Mapping[str, Any]) ->
         "tp_size": manifest.get("tp"),
         "pp_size": manifest.get("pp"),
         "attention_dp_size": manifest.get("dp"),
-        "moe_tp_size": moe_tp,
-        "moe_ep_size": moe_ep,
+        "moe_tp_size": moe_tp if names_expert_widths else None,
+        "moe_ep_size": moe_ep if names_expert_widths else None,
         "cp_size": manifest.get("cp"),
         "weight_dtype": manifest.get("weight_quantization"),
         "kv_cache_dtype": manifest.get("kv_cache_dtype"),
@@ -1416,6 +1480,8 @@ def _membership_sha256(observations: Sequence[MeasurementObservation]) -> str:
 def _configuration_identity(configuration: ConfigurationSnapshot) -> dict[str, str | int]:
     config = configuration.worker_config_record.config
     embedded = config.aic_engine_config or {}
+    # A dense TP configuration with both expert widths at 1 keeps them out of its engine config.
+    unnamed_width = 1 if configuration.parallel_strategy == "tp" else None
     values: dict[str, Any] = {
         "model_path": configuration.model_id,
         "system": configuration.system,
@@ -1427,8 +1493,8 @@ def _configuration_identity(configuration: ConfigurationSnapshot) -> dict[str, s
         "tp": config.parallelism.tensor_parallel_size,
         "pp": config.parallelism.pipeline_parallel_size,
         "dp": config.parallelism.attention_dp_size,
-        "moe_tp": embedded.get("moe_tp_size"),
-        "moe_ep": embedded.get("moe_ep_size"),
+        "moe_tp": embedded.get("moe_tp_size", unnamed_width),
+        "moe_ep": embedded.get("moe_ep_size", unnamed_width),
         "cp": config.parallelism.context_parallel_size,
         "dcp": config.parallelism.decode_context_parallel_size,
     }

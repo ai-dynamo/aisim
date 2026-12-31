@@ -100,6 +100,8 @@ appends fused all-reduce at tag 51 and fused MoE at tag 52. Under schema 33,
 `HostEmbedding` appends at tag 53 and TRT-LLM Nemotron Shortcut appends `Gdp`
 (tag 54), `NvsaContext` (tag 55), and `NvsaGeneration` (tag 56) while preserving
 existing v33 encodings (older v33 readers reject unknown tail tags on decode).
+Schema 35 adds nullable `FpmForwardOp.tgp_cap_w`. Its reader rejects schema 34
+payloads.
 
 ## Hybrid FPM/OP deprecation and migration
 
@@ -252,7 +254,7 @@ checkpoint, so an `mtp` deployment records the profile `model` and
 enforce this, but selectors compare these fields exactly. A table recorded with
 other draft values fails with `No FPM cell matches`.
 
-The initial identity contract permits vLLM pure TP with DP1/PP1/CP1 and 1–5
+The initial identity contract permits vLLM pure TP with DP1/PP1/CP1 and 1–16
 draft tokens. Acceptance length belongs to replay progress, not this timing
 selector. Omitting `execution_profile` preserves existing AR profile JSON and
 cell keys. Consumption requires explicit `estimation_mode: fpm_interpolation`,
@@ -393,6 +395,20 @@ Direct prefill first uses an exact measurement or interpolates new-token counts 
 
 Both orders stay within measured bounds at the same batch size and selected cell. Neither uses SOL, synthetic `fake_fallback` rows, or extrapolation. The fallback is part of `method: direct` and needs no extra setting; decode interpolation is unchanged. Detailed evidence reports `cross_kv_interpolation` for the usual token-first order and `kv_first_interpolation` for the fallback, with weights flattened to original measurements. Additional query coverage does not establish interpolation accuracy or matching CUDA graph execution regimes.
 
+A vLLM profile measured with a fixed prefill CUDA Graph limit can declare it
+in its parquet sidecar as `prefill_cuda_graph_max_tokens`, a positive integer.
+Use the inclusive limit from the measured serving configuration. The limit
+applies only to `method: direct`. Both direct interpolation orders use only
+measurements on the query's side of the limit. Exact rows still resolve, and a
+query with missing same-regime support returns unsupported coverage. For mixed
+steps, the limit applies to the `P + B` token coordinate. SOL ignores the field.
+All prefill rows in the table must share the limit, so the collector refuses to
+add prefill rows from another collection plan to a table that declares one.
+Publication and sealed-commit validation accept the field only for vLLM, and
+only as a positive integer that fits in a 32-bit unsigned value. A present null
+or any other value is rejected before either published file changes. Profiles
+that omit the field keep their existing lookup behavior.
+
 Readiness is phase-specific: prefill needs real prefill rows, decode needs real
 decode rows, and aggregated needs both. A ready table still can lack an individual
 query's measured domain. Missing timing and pending [resource memory](../memory.md)
@@ -484,9 +500,15 @@ Ordinary replay uses this returned model for FPM timing and emits
 pass with one `estimate_forward_pass_time_ms()` query over every attention-DP
 rank (see [engine replay timing](../configuration.md#engine-replay-timing)).
 A vLLM or TensorRT-LLM rank that computes prefill alongside decode steps runs
-as one forward: the prefill at the rank's exact totals plus only the latency
-the decode requests add, `max(0, decode - decode_pass_baseline)` at their
-totals. A tuned model applies the online correction of that mixed iteration,
+as one forward: a prefill lookup at every token the pass computes, plus
+`max(0, decode - decode_pass_baseline)` at the decode totals. With `P` new
+prefill tokens and `B` decode requests, the prefill lookup uses `P + B` tokens
+and the rank's own prefill request and KV totals. The pass baseline is a decode
+pass of the same `B` requests at their smallest measured KV, so the difference
+keeps only their added KV cost; the `B` in the prefill lookup carries their
+token cost. The static mixed step uses the same composition. The prefill table
+must therefore cover `P + B`, and a prefill curve without points near a CUDA
+graph boundary interpolates across it. A tuned model applies the online correction of that mixed iteration,
 so the pass costs what `estimate_forward_pass_time_ms()` returns for it.
 Measured SD-round profiles define no such decode share: their mixed rank costs
 the prefill plus a full decode round as one forward. Without online corrections
@@ -630,23 +652,24 @@ Detailed per-query support and weights are described in the [Python API](../api/
 
 ## Measured power (schema 8)
 
-Schema 8 adds measured GPU power to vLLM self-benchmark tables and to the
-pinned TRT-LLM 1.3.0rc29 observer tables. It is the only whole-forward table
+Schema 8 adds measured GPU power to vLLM and SGLang self-benchmark tables
+and to the pinned TRT-LLM 1.3.0rc29 observer tables. It is the only whole-forward table
 that supplies operation energy. Where V1 publishes that power, and where it
 does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
 
 ### Table contract
 
 - The sidecar declares `schema_version: 8` and the power-window policy of its
-  `backend`; no other sidecar field is added. Each backend has exactly one
-  schema-8 policy:
+  `backend`. The supported policies are listed by backend.
 
   | `backend` | `measurement_policy` |
   |---|---|
   | `vllm` | `dynamo_native_single_sample_power_window_v1` |
+  | `sglang` | `sglbench_single_sample_power_window_v1` |
   | `trtllm` | `trtllm_observer_single_sample_power_window_v1` |
+  | `vllm` | `dynamo_native_settled_tgp_window_v1` |
 
-  A schema-8 pair with any other backend, or with the other backend's policy,
+  A schema-8 pair with any other backend, or with another backend's policy,
   is rejected. Every other policy stays at schema 6 or 7 and is latency-only.
 - Every row must also declare the sidecar's `measurement_policy`; missing,
   null, legacy, unknown or another backend's row policies are rejected. One
@@ -659,6 +682,12 @@ does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
   it as NaN rather than inventing a zero-watt measurement.
 - Units are ms, W and W-ms. Power is never derived from latency, TDP or power
   limits.
+- For `aic_fpm_forward_perf/v8`, the Python data library and `aisim data validate`
+  currently accept only `vllm` with `dynamo_native_single_sample_power_window_v1`.
+  The native reader also supports the TRT-LLM observer pair above. The CLI checks
+  the sidecar backend and policy, each row's policy and execution identity, and
+  the `power_w` column type and values. The Python schema snapshots are
+  `aic_fpm_forward_perf.v8.json` and `aic_fpm_forward_perf.metadata.v8.json`.
 
 Schema 6 and 7 pairs load as before, do not read `power_w`, and their latency
 is unchanged. A loader that predates schema 8 rejects a schema-8 pair instead
@@ -671,15 +700,59 @@ rows into an existing schema-6 or 7 pair, or latency-only rows into a schema-8
 pair, before writing anything; publish to a clean destination or collect every
 cell with the same `--fpm-measure-power` setting.
 
-The accuracy dataset gate selects the expected schema-8 policy from the
+For ordinary power-window pairs, the accuracy dataset gate selects the expected schema-8 policy from the
 configuration's backend, then validates the sidecar policy, the selector and
 row bindings, the DOUBLE column and the power values before it admits a pair. Its Gym worker adapter still
 rejects schema 7 and 8 execution identities as unsupported, so passing artifact
 validation does not establish predictor support or measured serving accuracy.
 
+#### Cap-aware vLLM profiles
+
+vLLM profiles with the `dynamo_native_settled_tgp_window_v1` policy provide
+default-TGP energy from the baseline rows when measured draw is available.
+The usual [Replay power coverage gate](../power.md#supported-paths) applies.
+Only the native reader loads these pairs; the Python data library and
+`aisim data validate` reject the policy.
+Synthetic contract tests verify baseline latency and power readback. The
+direct method also supports Replay lookup at a requested cap through
+`estimator_config.fpm_interpolation.tgp_cap_w`. Its qualification is tracked in
+[AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
+The Gym accuracy dataset gate rejects the settled-TGP policy.
+
+The settled-window policy is the discriminator for cap-aware pairs. Readers
+that lack this policy reject the pair. The sidecar also requires
+`tgp_limits` as one JSON object, with positive integer `default_mw`,
+`min_mw`, `max_mw`, and `increment_mw` fields. These describe the verified
+common GPU power settings in milliwatts. The default must be within the
+bounds and on the setting grid starting at the minimum.
+
+| Parquet column | Type | Meaning |
+| --- | --- | --- |
+| `enforced_tgp_cap_mw` | Nullable INT32 | Verified setting in mW per GPU. Null identifies the baseline run at default TGP. A measured cap can equal default TGP and remains a separate row. |
+| `nominal_tier_bps` | Nullable INT32 | Target fraction of baseline draw in basis points, from 1 through 10,000. Leave null for baseline and explicit watt targets. |
+| `power_w` | Nullable DOUBLE | Observed mean draw in W per GPU, including valid measurements above default TGP. |
+
+The enforced cap extends the physical row key. Each capped observation must
+share an execution identity and workload coordinate with a baseline row.
+When a pair records DCP, every row must record a positive DCP size that
+divides its TP size. Pairs may also omit the DCP column entirely. When DCP
+is recorded, reuse and legacy explicit checkpoints require a single DCP group
+to contain every requested workload point. Lookup selects one DCP identity,
+so separate groups cannot cover the request together.
+Only baselines populate the ordinary workload indexes. Capped observations
+are indexed by workload and enforced setting. Cached prefill and decode rows
+require real KV provenance.
+
+Apply and verify the setting on each GPU before active warmup. Collect the
+median iteration latency and average draw over the same settled window. For
+decode, discard the warmup requests and use a fresh scored request set seeded
+to the target KV.
+
 ### Measurement method
 
-The latency sample is unchanged: one synchronized iteration defines
+#### Dynamo vLLM self-benchmark
+
+One synchronized iteration defines
 `latency_ms`. Power comes from a separate window that follows it:
 
 1. Dynamo repeats the same point in synchronized iterations until the measured
@@ -712,17 +785,33 @@ window unavailable, for example `nvml_error`, `nvml_permission`,
 sliding-window and Mamba KV-warmup shadow layouts always report power
 unavailable (`kvwarm_shadow_headroom`). The DeepSeek-V4.1 real-KV and
 GLM-5.3-Flash prefix-seed adapters stay on their pinned runtime without the
-window, and the SGLang native-FPM client writes no power. Collection details
-and the opt-out are in the
+window. Collection details and the opt-out are in the
 [onboarding guide](../fpm-self-service/implementation.md#how-the-collection-grid-is-determined).
+
+#### SGLang self-benchmark
+
+On the opt-in SGLang 0.5.23 eager TP2 pilot points, the leader scheduler
+reads both GPUs' cumulative NVML energy at the opening and closing results
+in its tagged batch stream. The window spans at least two seconds and the
+collector verifies the ordered batches on both TP ranks. Prefill uses fresh
+prompts with no cached prefix. Decode repeats grow real KV on the same
+requests. Each rank must record at least ten intervals and pass the latency
+stability gate. With
+overlap enabled, a boundary read can occur after the next batch has already
+launched. Qualified rows use the same per-GPU `power_w` calculation. The
+latency sample precedes the power window and remains available if the window
+cannot be qualified. The separate SGLang native-FPM client writes latency
+only.
 
 ### From rows to operation energy
 
-The SOL and direct methods blend each row's power with the same weights as its
-latency, using the anchors selected by that method: exact hits, curve
-interpolation, SOL transfer, decode brackets and the decode pass baseline. The FPM operation then returns
-`energy_wms = power_w * latency_ms` for the query. A prefill clamp scales
-latency and energy and leaves power unchanged.
+The SOL and direct methods use the anchors selected by that method: exact
+hits, curve interpolation, SOL transfer, decode brackets and the decode pass
+baseline. The SOL method blends each row's power with the same weights as its
+latency, then returns `energy_wms = power_w * latency_ms` for the query. The
+direct method blends energy instead: each contributing endpoint adds
+`weight * latency_ms * power_w`, and `energy_wms` is the sum. A prefill clamp
+scales latency and energy and leaves power unchanged.
 
 A query that touches a row without power, whether as an exact hit, an
 interpolation neighbour, a bracket side or a boundary-hold anchor, returns
@@ -730,7 +819,8 @@ energy 0. Its latency is unchanged. Energy 0 is the missing-data sentinel, so
 the query counts as uncovered and coverage drops by exactly its latency.
 Queries whose rows all carry power stay covered.
 
-In a non-speculative mixed step, the prefill contributes its own energy.
+In a non-speculative mixed step, the prefill lookup at `P + B` tokens
+contributes its own energy.
 Effective decode energy is `max(0, E_target - E_floor)` only when the marginal
 latency is positive and both target and KV-floor baseline queries have power;
 otherwise it is zero. Coverage is tracked per component, so powered prefill

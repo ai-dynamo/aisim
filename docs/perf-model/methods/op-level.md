@@ -101,7 +101,9 @@ listed in `retained_files`. The compiler reads the tables present in its root
 discovers), so a basis compiled from a fuller collection root does not match
 the consumer's compile from the prepared root, and admission fails naming the
 first differing field. Compiler/schema changes that alter the basis require
-requalification and a new profile pin.
+requalification and a new profile pin. A profile with an engine basis at schema 34
+is rejected by the schema-35 runtime. Recompile and requalify its basis at
+schema 35, then pin the regenerated profile SHA-256.
 
 `MeasuredComposite` represents a measured scope, which may contain multiple
 kernels or operations, as one operation. Its internal operations are not modeled
@@ -121,9 +123,14 @@ multiplies the measured scope latency by its repetition factor. It performs
 no interpolation, extrapolation, correction, or SOL substitution. Missing
 cells fail explicitly. Exact measured results report `silicon` source and zero
 energy to indicate missing energy evidence. Existing operations keep their
-own lookup rules. Profiles may use `Overlap` for parallel operation groups;
-fallback graphs, speculative token scaling, whole-forward, vision and other
-nested stage wrappers are rejected.
+own lookup rules. Profiles may use `Overlap` for parallel operation groups
+and `TokenSwitch` for work whose implementation changes with the forward's
+token count (`at_most` up to `max_tokens` tokens, the sequential `above`
+operations past it; both branches are validated and must hold the same
+weights). The switch reads the token count the step is priced at: a
+prefill-only step of `n` requests is priced at `n x floor(tokens / n)`, up to
+`n - 1` below the forward's count. Fallback graphs, speculative token scaling,
+whole-forward, vision and other nested stage wrappers are rejected.
 
 Construction verifies the profile pin, compares the actual compiled basis,
 and copies verified retained-file bytes into engine-owned storage. Configuration

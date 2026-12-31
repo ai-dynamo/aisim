@@ -10,7 +10,9 @@ import argparse
 import json
 import math
 import re
+import zipfile
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from pathlib import Path
 
 PHASES = {"prefill", "decode_start", "decode_end", "mixed"}
@@ -42,6 +44,16 @@ STATUSES = {
 }
 
 
+def _read_archive(path: Path) -> dict:
+    """Read only the producer's root report, without extracting any archive paths."""
+    report = "fpe_support_matrix.json"
+    with zipfile.ZipFile(path) as archive:
+        reports = [name for name in archive.namelist() if name.split("/")[-1] == report]
+        if reports != [report]:
+            raise ValueError(f"expected exactly one root {report} in {path}")
+        return json.loads(archive.read(report))
+
+
 def qualify(
     root: Path,
     *,
@@ -49,7 +61,10 @@ def qualify(
     expected_sha: str,
     expected_wheel_sha256: str,
     required_probes: list[dict[str, str]],
+    on_shard: Callable[[list[dict], dict], None] | None = None,
+    report_archives: bool = False,
 ) -> dict:
+    """Validate all shards. Consumers may summarize a shard but must wait for success before publishing."""
     if not re.fullmatch(r"[0-9a-f]{40}", expected_sha):
         raise ValueError("expected source SHA must be a full commit")
     if not re.fullmatch(r"[0-9a-f]{64}", expected_wheel_sha256):
@@ -66,8 +81,11 @@ def qualify(
     qualified: set[tuple] = set()
     counts: Counter = Counter()
     shared_metadata = None
-    for path in sorted(root.rglob("fpe_support_matrix.json")):
-        payload = json.loads(path.read_text())
+    # download-artifact may use a suffixless fallback filename. In archive
+    # mode every downloaded file must be a valid shard archive.
+    paths = root.rglob("*" if report_archives else "fpe_support_matrix.json")
+    for path in sorted(p for p in paths if p.is_file()):
+        payload = _read_archive(path) if report_archives else json.loads(path.read_text())
         metadata, rows = payload["metadata"], payload["results"]
         if metadata.get("schema_version") != 1 or metadata.get("source_sha") != expected_sha:
             raise ValueError(f"wrong source/schema identity: {path}")
@@ -123,6 +141,10 @@ def qualify(
         if metadata["plan_count"] != len(phases):
             raise ValueError(f"plan count does not match probe results: {path}")
         qualified.update(k[: len(IDENTITY)] for k, p in passed.items() if p == PHASES)
+        if on_shard is not None:
+            on_shard(rows, metadata)
+        # Free this shard before decoding the next one, including the phase maps.
+        del payload, rows, phases, passed
     if found != expected:
         raise ValueError(f"missing shards: {sorted(expected - found)}")
     if missing := required - qualified:

@@ -418,6 +418,12 @@ def test_fp8_qsa_module_keys_on_the_bf16_kernels_the_runtime_runs(backend):
         assert model.config.kvcache_quant_mode == common.KVCacheQuantMode.bfloat16
         assert model.config.fmha_quant_mode == common.FMHAQuantMode.bfloat16
 
+        if backend == "sglang":
+            # SGLang prices QSA with its own module op (qwen4_exp_sglang.py).
+            spec = json.loads(_by_name(model.context_ops)["context_qsa"]._spec_json())["Qwen38Qsa"]
+            assert spec["kv_cache_dtype"] == "bfloat16"
+            assert spec["indexer_dtype"] == "bfloat16"
+            continue
         module = _by_name(model.context_ops)["context_qsa_attention"]
         spec = json.loads(module._spec_json())["MsaContext"]
         assert spec["kv_cache_dtype"] == "bfloat16"
@@ -670,7 +676,7 @@ def test_sol_prices_both_phases_through_the_rust_engine(model_path, backend):
     assert prefill / decode > 10
 
 
-@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+@pytest.mark.parametrize("backend", ["vllm"])
 def test_qsa_module_ops_read_the_checkpoint_architecture(backend):
     """MSA tables are keyed by architecture, so QSA must not read the M3 slice.
 
@@ -679,7 +685,8 @@ def test_qsa_module_ops_read_the_checkpoint_architecture(backend):
     ``MiniMaxM3ForCausalLM`` default would miss them (and, if the tables shared a
     slice, interpolate M3 head geometry). The rows reach a default install once
     an ``ai-dynamo/aisim-data`` revision carries them; this test pins the key,
-    not the publication state.
+    not the publication state. SGLang builds no MSA op: it prices QSA from its
+    own qwen38_module rows (``test_qwen4_exp_sglang.py``).
     """
     model = models.get_model(BF16, _model_config(), backend)
     qsa = [
@@ -871,14 +878,18 @@ def test_trtllm_ple_parser_and_placement_validation(tmp_path):
     with pytest.raises(ValueError, match="ple_offload_embedding must be a boolean"):
         _parse_hf_config_json(bad_offload)
 
-    for bad_backend in ("file", False, 0, "", []):
+    for bad_backend in ("dram", False, 0, "", []):
         for offload_flag in (True, None):
             bad_offload_backend = json.loads(json.dumps(base))
             if offload_flag is not None:
                 bad_offload_backend["text_config"]["ple_offload_embedding"] = offload_flag
             bad_offload_backend["text_config"]["ple_offload_backend"] = bad_backend
-            with pytest.raises(ValueError, match="ple_offload_backend only supports 'pinned'"):
+            with pytest.raises(ValueError, match="ple_offload_backend must be 'pinned' or 'file'"):
                 _parse_hf_config_json(bad_offload_backend)
+    # SGLang's file-backed table parses; the placement check below rejects it here.
+    file_backed = json.loads(json.dumps(base))
+    file_backed["text_config"]["ple_offload_backend"] = "file"
+    assert _parse_hf_config_json(file_backed)["extra_params"].ple_placement == "file"
 
     # Positional Qwen4ExpConfig construction keeps vision_config/image/video_token_id order intact.
     parsed_cfg = _parse_hf_config_json(base)["extra_params"]
@@ -978,6 +989,15 @@ def test_trtllm_ple_parser_and_placement_validation(tmp_path):
         )
         assert pinned_model._ple_placement == "pinned"
         ctx = _by_name(pinned_model.context_ops)
+        if backend == "sglang":
+            # SGLang builds its own PLE op (qwen4_exp_sglang.py); the pinned table stays in host memory.
+            ple = [
+                json.loads(op._spec_json())["Qwen38Ple"] for name, op in ctx.items() if name.startswith("context_ple")
+            ]
+            assert ple
+            assert {spec["placement"] for spec in ple} == {"pinned"}
+            assert pinned_model.ple_host_table_bytes() > 0
+            continue
         assert isinstance(ctx["context_ple_ngram_embedding"], HostEmbedding)
         assert ctx["context_ple_ngram_embedding"].get_weights() == 0.0
 

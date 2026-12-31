@@ -86,6 +86,42 @@ FPM_KV_WARMUP_DEFAULTS = {"DYN_BENCH_KV_WARMUP": "on", "DYN_BENCH_PREFILL_REAL_S
 PARALLEL_AXES = ("tp", "pp", "dp", "moe_tp", "moe_ep", "cp")
 PARALLEL_PRESETS = ("auto", "tp", "tep", "dep", "pure_tp")
 
+# The words of --fpm-graph-policy, --fpm-content and --fpm-state. Each tuple holds a vocabulary of the
+# self-benchmark request (runtime/selfbench_contract.py ``GRAPH_POLICIES``, ``CONTENT_SOURCES`` and
+# ``STATE_REQUESTS``); the words are written out because this module loads without that one.
+GRAPH_POLICIES = ("explicit", "engine", "disabled")
+CONTENT_SOURCES = ("auto", "seeded_token_ids", "dataset_text")
+STATE_REQUESTS = ("real", "synthetic", "auto")
+# What FPMCollectionOptions.prefill_cudagraph_policy holds for a word of --fpm-graph-policy. The word disabled
+# has no entry: a run without graphs is the field enforce_eager.
+_GRAPH_POLICY_FIELD = {"explicit": "explicit", "engine": "runtime"}
+
+
+def graph_policy_word(options: FPMCollectionOptions) -> str:
+    """The word of ``GRAPH_POLICIES`` that the options of a plan stand for: ``engine.graphs.policy`` of a request.
+
+    A run without graphs comes first: ``enforce_eager`` is ``disabled``, whatever the policy field holds. Then
+    the policy field decides: ``runtime`` leaves the graphs to the engine, and every other policy asks for a list
+    of capture sizes. The plan check of a backend of the self-benchmark registry and the builder of a request
+    both ask this function, so a plan is refused for the word that the request of its cells would hold.
+    """
+    if options.enforce_eager:
+        return "disabled"
+    return "engine" if options.prefill_cudagraph_policy == _GRAPH_POLICY_FIELD["engine"] else "explicit"
+
+
+# The fields of FPMCollectionOptions that ask something of the self-benchmark request: the field, the request
+# field it stands for (runtime/selfbench_contract.py ``REQUEST_FIELDS``, in the order of a request) and the
+# option that sets it.
+SELFBENCH_PLAN_FIELDS = (
+    ("time_budget_seconds", "run.time_budget_seconds", "--fpm-time-budget"),
+    ("engine_options_json", "engine.options", "--fpm-engine-option"),
+    ("content_source", "content.source", "--fpm-content"),
+    ("content_seed", "content.seed", "--fpm-content-seed"),
+    ("state_prefill_prefix", "state.prefill_prefix", "--fpm-state"),
+    ("state_decode_context", "state.decode_context", "--fpm-state"),
+)
+
 
 def semantic_generator_overrides(overrides: dict[str, Any], *, archive_environment: bool = True) -> dict[str, Any]:
     """Freeze launch settings without treating declared versions as compatibility."""
@@ -94,9 +130,11 @@ def semantic_generator_overrides(overrides: dict[str, Any], *, archive_environme
     return normalized
 
 
+PREFILL_CONTENT_ENV = "DYN_BENCH_PREFILL_CONTENT"
+TEXT_PREFILL_CONTENT = "sharegpt_chain"
 COLLECTION_CONTROL_NAMES = {
     "DYN_BENCH_CONTENT_SEED",
-    "DYN_BENCH_PREFILL_CONTENT",
+    PREFILL_CONTENT_ENV,
     "DYN_BENCH_POOL_TAG",
     "DYN_BENCH_GIANT_KV_THRESHOLD",
     "DYN_BENCH_GIANT_KV_REPEATS",
@@ -104,13 +142,13 @@ COLLECTION_CONTROL_NAMES = {
     "FPM_RESULT_WAIT_TIMEOUT_SECONDS",
     "FPM_FINALIZATION_TIMEOUT_SECONDS",
 }
-CONTENT_MODES = ("", "random", "sharegpt", "sharegpt_chain")
+CONTENT_MODES = ("", "random", "sharegpt", TEXT_PREFILL_CONTENT)
 
 
 def validate_collection_control(name, value):
     if not isinstance(value, str) or any(ord(char) < 32 for char in value):
         raise ValueError(f"collection control {name} requires one literal string value")
-    if name == "DYN_BENCH_PREFILL_CONTENT" and value not in CONTENT_MODES:
+    if name == PREFILL_CONTENT_ENV and value not in CONTENT_MODES:
         raise ValueError(f"collection control {name} has an unsupported content mode")
     if name in {"DYN_BENCH_GIANT_KV_THRESHOLD", "DYN_BENCH_GIANT_KV_REPEATS"} and not re.fullmatch(
         r"0|[1-9][0-9]*", value
@@ -305,6 +343,194 @@ def _optional_size_list(values: list[int] | None) -> tuple[int, ...] | None:
     if values is None:
         return None
     return tuple(sorted(set(values)))
+
+
+def _flag(dest: str) -> str:
+    """The option of a parser destination."""
+    return "--" + dest.replace("_", "-")
+
+
+def _typed(value: object) -> str:
+    """The value of an option as the command line holds it, for a message."""
+    return " ".join(str(item) for item in value) if isinstance(value, (list, tuple)) else str(value)
+
+
+# The options below have no ``type`` on their parser action, so a value reaches from_args as the text the
+# command line holds, and a refusal of it names the option that was typed. Each function also takes the value a
+# caller put into the namespace itself.
+
+
+def _positive_count(value: object, flag: str, *, what: str = "") -> int:
+    """A positive integer, written in decimal digits alone. ``what`` ends the name of the value in a refusal."""
+    if type(value) is int:
+        parsed = value
+    else:
+        parsed = int(value) if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value) else 0
+    if parsed < 1:
+        raise ValueError(f"{flag} must be a positive integer{what}, got {_typed(value)!r}")
+    return parsed
+
+
+def _context_length_value(value: object, flag: str) -> int:
+    """--fpm-context-length as --fpm-max-model-len holds it: the word auto is -1, the engine's own limit."""
+    if value == "auto":
+        return VLLM_AUTO_FIT_MAX_MODEL_LEN
+    return _positive_count(value, flag, what=" or auto")
+
+
+def _memory_fraction_value(value: object, flag: str) -> float:
+    """--fpm-memory-fraction as --fpm-gpu-memory-utilization holds it: what ``_memory_fraction`` accepts."""
+    if type(value) in (int, float):
+        parsed = value
+    else:
+        try:
+            parsed = float(value) if isinstance(value, str) else math.nan
+        except ValueError:
+            parsed = math.nan
+    if not math.isfinite(parsed) or not 0 < parsed <= 1:
+        raise ValueError(f"{flag} must be finite and in (0, 1], got {_typed(value)!r}")
+    return parsed
+
+
+def _graph_sizes_value(value: object, flag: str) -> list[int]:
+    """--fpm-graph-sizes as --fpm-cudagraph-capture-sizes holds it: positive integers in the order given."""
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ValueError(f"{flag} must be one or more positive integers, got {_typed(value)!r}")
+    return [_positive_count(item, flag) for item in value]
+
+
+def _one_setting(args: argparse.Namespace, dest: str, alias: str, read: Any, typed: dict[str, str]) -> Any:
+    """The value of a setting that two options spell: the option of ``dest`` and its alias, the option ``alias``.
+
+    The value of the alias comes back as its own parser action left it. The value of ``dest`` is read into
+    that form by ``read``. Both options with two values are refused. ``typed`` is given the alias with the
+    option that was typed in its place, for the refusals that name the alias (``_in_typed_spellings``).
+    """
+    given = getattr(args, dest, None)
+    aliased = getattr(args, alias, None)
+    if given is None:
+        return aliased
+    value = read(given, _flag(dest))
+    if aliased is None:
+        typed[_flag(alias)] = _flag(dest)
+    elif (tuple(aliased) if isinstance(aliased, (list, tuple)) else aliased) != (
+        tuple(value) if isinstance(value, list) else value
+    ):
+        raise ValueError(
+            f"{_flag(dest)} {_typed(given)} and {_flag(alias)} {_typed(aliased)} give one setting two values; "
+            "pass one of the two options"
+        )
+    return value
+
+
+def _in_typed_spellings(text: str, typed: dict[str, str]) -> str:
+    """A refusal that names options by their aliases, with each alias replaced by the option that was typed."""
+    for alias, flag in typed.items():
+        text = text.replace(alias, flag)
+    # The engine's own graphs are the word runtime of the alias and the word engine of --fpm-graph-policy.
+    return text.replace("--fpm-graph-policy runtime", "--fpm-graph-policy engine")
+
+
+# The characters that open a list and an object of JSON text, each with the character that closes it.
+_JSON_LEVELS = {"[": "]", "{": "}"}
+
+
+def _start_of_deep_json(text: str, limit: int) -> str | None:
+    """For a text that opens more than ``limit`` levels: its start, written as JSON text of ``limit`` levels.
+
+    A level is a list or an object inside another, as the self-benchmark contract counts the levels of a value
+    (runtime/selfbench_contract.py ``nesting``). The characters are read once and no call is made for a level:
+    a bracket or a brace opens or closes a level, unless it stands in a text in double quotes. None is returned
+    for a text that never has more than ``limit`` levels open.
+
+    What is returned otherwise is ``text`` up to the character that opens the level above ``limit``, with a
+    number in the place of that level and every level that is still open closed. It is JSON exactly when
+    ``text`` is JSON as far as that character and a value may stand there. A reader that is given it therefore
+    says whether ``text`` starts as JSON nested deeper than ``limit`` levels, and follows ``limit`` levels to
+    say so, however many ``text`` opens.
+    """
+    closing: list[str] = []
+    quoted = escaped = False
+    for position, character in enumerate(text):
+        if quoted:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                quoted = False
+        elif character == '"':
+            quoted = True
+        elif character in _JSON_LEVELS:
+            if len(closing) == limit:
+                # The blank keeps the number apart from what stands before it.
+                return text[:position] + " 0" + "".join(reversed(closing))
+            closing.append(_JSON_LEVELS[character])
+        elif closing and character in "]}":
+            closing.pop()
+    return None
+
+
+def _engine_options_json(items: object) -> str:
+    """The KEY=VALUE entries of --fpm-engine-option as the JSON text of one mapping, keys in sorted order.
+
+    VALUE is JSON where it is JSON (true, false, null, a number, text in double quotes, a list, an object), and
+    the text itself otherwise. A key is given once. The reader of the self-benchmark contract says what is JSON
+    (runtime/selfbench_contract.py ``load_json``): a VALUE that reader refuses is the text itself.
+
+    A VALUE that starts as JSON and is nested deeper than a request can hold it is refused, with a
+    ``ValueError`` that names the option, the key and the number of levels. A request is nested no deeper than
+    ``MAX_REQUEST_NESTING`` levels of that module, and the value of an engine option lies four levels inside
+    it. Such a VALUE is not given to the reader whole (``_start_of_deep_json``), so the reader follows no VALUE
+    deeper than a request holds one. A VALUE of any depth is therefore JSON, refused or the text itself by its
+    characters alone, for every caller that has left the reader the stack of the interpreter for those levels.
+
+    ``FPMCollectionOptions.engine_options`` reads the mapping back from the text that is returned here. A VALUE
+    that is JSON and whose entry of the mapping cannot be written as text and read back is therefore refused
+    too, with a ``ValueError`` that names the option and the key.
+    """
+    from .runtime.selfbench_contract import MAX_REQUEST_NESTING, load_json
+
+    def written(mapping: dict[str, object]) -> str:
+        return json.dumps(mapping, sort_keys=True, separators=(",", ":"))
+
+    flag = "--fpm-engine-option"
+    # The four levels above the value of an option in a request: the request, its engine block, the options of
+    # every backend and the options of one backend.
+    levels = MAX_REQUEST_NESTING - 4
+    if isinstance(items, str) or not isinstance(items, (list, tuple)):
+        items = [items]
+    options: dict[str, object] = {}
+    for item in items:
+        key, separator, text = item.partition("=") if isinstance(item, str) else ("", "", "")
+        if not key or not separator:
+            raise ValueError(f"{flag} requires KEY=VALUE, got {_typed(item)!r}")
+        if key in options:
+            raise ValueError(f"{flag} gives the key {key!r} more than once")
+        start = _start_of_deep_json(text, levels)
+        try:
+            value = load_json(text if start is None else start)
+        except ValueError:
+            # A text whose start is no JSON is no JSON as a whole.
+            options[key] = text
+            continue
+        if start is not None:
+            raise ValueError(
+                f"{flag} gives the key {key!r} a value that is nested deeper than {levels} levels: a request "
+                "holds the value of an engine option no deeper"
+            )
+        # The writer and the parser follow the nesting of a value with a call per level. The entry lies one
+        # level deeper than the VALUE that was read alone, and the whole mapping no deeper than its deepest
+        # entry, so the mapping is written below once each of its entries was written and read back here.
+        try:
+            load_json(written({key: value}))
+        except (RecursionError, ValueError) as error:
+            raise ValueError(
+                f"{flag} gives the key {key!r} a value that is nested too deeply to be written as JSON text and "
+                "read back"
+            ) from error
+        options[key] = value
+    return written(options)
 
 
 def _freeze_benchmark_points(path: str) -> tuple[str, str]:
@@ -566,8 +792,9 @@ class FPMCollectionOptions:
     enforce_eager: bool = False
     # Request Dynamo's per-point power window (never rendered for smoke runs,
     # which share the formal plan). False preserves legacy saved-plan
-    # identity; fresh CLI plans enable it unless --no-fpm-measure-power, and
-    # never for SGLang (from_args).
+    # identity; fresh CLI plans enable it unless --no-fpm-measure-power. For a
+    # backend of the self-benchmark registry whose plans measure power only
+    # when asked, the option must be given (from_args).
     measure_power: bool = False
     benchmark_points_json: str | None = None
     benchmark_points_sha256: str | None = None
@@ -581,14 +808,44 @@ class FPMCollectionOptions:
     # None preserves legacy saved-plan identity; fresh CLI plans resolve both.
     slurm_cpus_per_task: int | None = None
     slurm_cpu_bind: str | None = None
+    # Freeze the vLLM MoE fallback in the plan identity. Omit the field for legacy plans.
+    default_prefill_content: str | None = None
+    # What the operator asks of the self-benchmark request (``SELFBENCH_PLAN_FIELDS``). Each field is None
+    # unless its option was given, and a field that is None is not written into the plan, so a plan without
+    # these options keeps its form and its hash. No default of the request is filled in here: a plan shows what
+    # the operator gave, and whoever builds a request applies the defaults. Only a backend of the self-benchmark
+    # registry is given a request: planner.py (``build_collection_plan``) refuses a set field for every other
+    # backend, and the backend refuses the values it cannot take (selfbench_api.py, ``Backend.check_plan``).
+    # The engine options are the JSON text of one mapping, the options of the plan's backend by their keys.
+    content_source: str | None = None
+    content_seed: str | None = None
+    state_prefill_prefix: str | None = None
+    state_decode_context: str | None = None
+    time_budget_seconds: int | None = None
+    engine_options_json: str | None = None
 
     def resolve_model_execution(self, architecture: str | None) -> FPMCollectionOptions:
         if self.enforce_eager or not model_requires_eager(architecture, self):
             return self
         return replace(self, enforce_eager=True)
 
+    def resolve_prefill_content(
+        self, *, backend: str, is_moe: bool, generator_overrides: dict[str, Any]
+    ) -> FPMCollectionOptions:
+        if backend != "vllm" or not is_moe:
+            return self
+        k8s = generator_overrides.get("K8sConfig", {})
+        extra_env = k8s.get("extra_env") or []
+        pod_spec = k8s.get("worker_extra_pod_spec") or {}
+        pod_env = (pod_spec.get("mainContainer") or {}).get("env") or []
+        if any(item["name"] == PREFILL_CONTENT_ENV for item in (*extra_env, *pod_env)):
+            return self
+        return replace(self, default_prefill_content=TEXT_PREFILL_CONTENT)
+
     def __post_init__(self) -> None:
         collection_phases(self.worker_type)
+        if self.default_prefill_content not in (None, TEXT_PREFILL_CONTENT):
+            raise ValueError(f"unsupported default prefill content {self.default_prefill_content!r}")
         graph_fields = (self.cudagraph_mode, self.cudagraph_capture_sizes, self.max_cudagraph_capture_size)
         if any(value is not None for value in graph_fields) and self.worker_type is None:
             raise ValueError("CUDA graph settings require an explicit --fpm-worker-type")
@@ -743,6 +1000,56 @@ class FPMCollectionOptions:
             cudagraph_policy=self.prefill_cudagraph_policy,
         )
 
+    @property
+    def engine_options(self) -> dict[str, Any] | None:
+        """The engine options of the plan's backend by their keys; None when no option was given.
+
+        The field holds the text from_args wrote, or what a caller of the options put there. It is read with
+        the reader of the self-benchmark contract (runtime/selfbench_contract.py ``load_json``), and what that
+        reader refuses raises ``ValueError`` that names the field, for example: text that is not JSON; NaN, an
+        infinity or a number outside the range of a float; a key that is given twice in one object; text that
+        is nested more deeply than the parser follows; a value that is neither text nor bytes. JSON that is
+        not one mapping is refused in the same way.
+
+        from_args writes the text of one mapping whose values are nested no deeper than a request holds them,
+        and refuses the value of an option that it cannot write and read back itself
+        (``_engine_options_json``). How deep the parser follows depends on the interpreter and on how much of
+        its stack the caller has used, so a caller that has left the parser less than those levels is refused
+        here.
+        """
+        if self.engine_options_json is None:
+            return None
+        from .runtime.selfbench_contract import load_json
+
+        try:
+            options = load_json(self.engine_options_json)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"engine_options_json must be the JSON text of one mapping: {error}") from error
+        if not isinstance(options, dict):
+            raise ValueError(
+                f"engine_options_json must be the JSON text of one mapping, got {self.engine_options_json!r}"
+            )
+        return options
+
+    def selfbench_request(self) -> dict[str, Any]:
+        """The fields of the self-benchmark request that the options set, each with its value as JSON data.
+
+        The keys are request fields in the order of a request. ``engine.options`` holds the options of the
+        plan's backend alone; a request holds them under the name of that backend.
+        """
+        values = {}
+        for name, request_field, _option in SELFBENCH_PLAN_FIELDS:
+            value = self.engine_options if name == "engine_options_json" else getattr(self, name)
+            if value is not None:
+                values[request_field] = value
+        return values
+
+    def selfbench_flags(self) -> tuple[str, ...]:
+        """The options that set a field of the self-benchmark request in these options, each named once."""
+        return tuple(
+            dict.fromkeys(option for name, _field, option in SELFBENCH_PLAN_FIELDS if getattr(self, name) is not None)
+        )
+
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> FPMCollectionOptions:
         max_gpus = getattr(args, "fpm_max_gpus", None)
@@ -798,9 +1105,48 @@ class FPMCollectionOptions:
                 smoke=bool(getattr(args, "smoke", False)),
             )
 
-        model_len = getattr(args, "fpm_max_model_len", None)
+        # Five settings have two options each: the one of the name the self-benchmark request gives the setting,
+        # and its alias, the option of the older name, whose parser action and whose values are its own. One
+        # value comes out of the two, in the form of the alias, so the options and the plan are the same
+        # whichever was typed.
+        typed: dict[str, str] = {}
+        model_len = _one_setting(args, "fpm_context_length", "fpm_max_model_len", _context_length_value, typed)
         if model_len is not None and model_len != -1 and model_len < 1:
             raise ValueError("--fpm-max-model-len must be positive or -1 for auto-fit")
+        memory_fraction = _one_setting(
+            args, "fpm_memory_fraction", "fpm_gpu_memory_utilization", _memory_fraction_value, typed
+        )
+        capture_sizes = _one_setting(args, "fpm_graph_sizes", "fpm_cudagraph_capture_sizes", _graph_sizes_value, typed)
+        max_prefill_capture_size = _one_setting(
+            args, "fpm_max_prefill_graph_size", "fpm_max_prefill_cudagraph_size", _positive_count, typed
+        )
+        # --fpm-graph-policy has a third word. disabled is a run without graphs, which the options hold as
+        # enforce_eager with the policy field at its default; so it is --fpm-enforce-eager, and it cannot stand
+        # beside --fpm-prefill-cudagraph-policy, which would name a policy for graphs that are not captured.
+        graph_policy = getattr(args, "fpm_graph_policy", None)
+        cudagraph_policy = getattr(args, "fpm_prefill_cudagraph_policy", None)
+        enforce_eager = bool(getattr(args, "fpm_enforce_eager", False))
+        if graph_policy is not None:
+            if graph_policy not in GRAPH_POLICIES:
+                raise ValueError(
+                    f"--fpm-graph-policy must be one of {', '.join(GRAPH_POLICIES)}, got {_typed(graph_policy)!r}"
+                )
+            if graph_policy == "disabled":
+                if cudagraph_policy is not None:
+                    raise ValueError(
+                        "--fpm-graph-policy disabled cannot be combined with --fpm-prefill-cudagraph-policy "
+                        f"{_typed(cudagraph_policy)}: a run without graphs has no prefill graph policy"
+                    )
+                enforce_eager = True
+                typed["--fpm-prefill-cudagraph-policy"] = "--fpm-graph-policy"
+            else:
+                cudagraph_policy = _one_setting(
+                    args,
+                    "fpm_graph_policy",
+                    "fpm_prefill_cudagraph_policy",
+                    lambda word, _option: _GRAPH_POLICY_FIELD[word],
+                    typed,
+                )
 
         points_path = getattr(args, "fpm_benchmark_points_file", None)
         points_json = points_sha256 = None
@@ -809,70 +1155,88 @@ class FPMCollectionOptions:
                 raise ValueError("--fpm-benchmark-points-file cannot be combined with --smoke")
             points_json, points_sha256 = _freeze_benchmark_points(points_path)
         measure_power = getattr(args, "fpm_measure_power", None)
-        # On unless it is switched off, except for SGLang: its launcher has no power window, so an SGLang
-        # plan measures no power. Asking for it is carried as True from here, so that planner.py
-        # (_require_sglang_launcher_inputs) can refuse the request by name.
-        if getattr(args, "backend", None) == "sglang":
+        # On unless it is switched off, except for a backend of the self-benchmark registry whose plans measure
+        # power only when asked (selfbench_api.py, ``Backend.power_by_default``). The backend decides which of
+        # its plans may ask when the plan is made (``check_plan_inputs``, ``check_plan``).
+        from .selfbench_registry import selfbench_backend
+
+        selfbench = selfbench_backend(getattr(args, "backend", None))
+        if selfbench is not None and not selfbench.power_by_default:
             measure_power = measure_power is True
         else:
             measure_power = measure_power is not False
 
-        return cls(
-            benchmark_points_json=points_json,
-            benchmark_points_sha256=points_sha256,
-            max_gpus=max_gpus,
-            gpu_counts=tuple(counts),
-            parallel_presets=requested_presets,
-            parallel_axes=requested_axes,
-            moe_backend=(getattr(args, "fpm_moe_backend", None) or "auto").strip(),
-            attention_backend=(getattr(args, "fpm_attention_backend", None) or "auto").strip(),
-            enable_wideep=(getattr(args, "fpm_enable_wideep", None) or "false").strip(),
-            enable_eplb=(getattr(args, "fpm_enable_eplb", None) or "false").strip(),
-            weight_quantizations=tuple(
-                dict.fromkeys(value.lower() for value in (getattr(args, "fpm_weight_quantizations", None) or ()))
-            ),
-            kv_cache_dtypes=tuple(dict.fromkeys(getattr(args, "fpm_kv_cache_dtypes", None) or ("auto",))),
-            tp_sizes=_optional_size_list(getattr(args, "fpm_tp_sizes", None)),
-            pp_sizes=pp_sizes,
-            dp_sizes=_optional_size_list(getattr(args, "fpm_dp_sizes", None)),
-            moe_tp_sizes=_optional_size_list(getattr(args, "fpm_moe_tp_sizes", None)),
-            moe_ep_sizes=_optional_size_list(getattr(args, "fpm_moe_ep_sizes", None)),
-            cp_sizes=cp_sizes,
-            warmup_iterations=(
-                FPM_WARMUP_ITERATIONS
-                if getattr(args, "fpm_warmup_iterations", None) is None
-                else args.fpm_warmup_iterations
-            ),
-            vllm_max_model_len=(
-                VLLM_AUTO_FIT_MAX_MODEL_LEN
-                if getattr(args, "fpm_max_model_len", None) is None
-                else args.fpm_max_model_len
-            ),
-            max_num_batched_tokens=getattr(args, "fpm_max_num_batched_tokens", None),
-            max_num_seqs=getattr(args, "fpm_max_num_seqs", None),
-            max_decode_batch_size=getattr(args, "fpm_max_decode_batch_size", None),
-            max_prefill_isl=getattr(args, "fpm_max_prefill_isl", None),
-            max_prefill_batch_size=getattr(args, "fpm_max_prefill_batch_size", None),
-            max_prefill_cudagraph_size=getattr(args, "fpm_max_prefill_cudagraph_size", None),
-            prefill_cudagraph_policy=getattr(args, "fpm_prefill_cudagraph_policy", None) or "explicit",
-            worker_type=getattr(args, "fpm_worker_type", None),
-            cudagraph_mode=getattr(args, "fpm_cudagraph_mode", None),
-            cudagraph_capture_sizes=(
-                tuple(args.fpm_cudagraph_capture_sizes)
-                if getattr(args, "fpm_cudagraph_capture_sizes", None) is not None
-                else None
-            ),
-            max_cudagraph_capture_size=getattr(args, "fpm_max_cudagraph_capture_size", None),
-            gpu_memory_utilization=getattr(args, "fpm_gpu_memory_utilization", None),
-            decoder_replay=bool(getattr(args, "fpm_decoder_replay", False)),
-            enforce_eager=bool(getattr(args, "fpm_enforce_eager", False)),
-            measure_power=measure_power,
-            executor=executor,
-            slurm_container_image=image,
-            slurm_container_mounts=mounts,
-            slurm_cpus_per_task=cpus,
-            slurm_cpu_bind=cpu_bind,
-        )
+        # The options that ask something of the self-benchmark request. Each field stays None unless its option
+        # was given; --fpm-state names how both kinds of cached state come to exist.
+        state = getattr(args, "fpm_state", None)
+        time_budget = getattr(args, "fpm_time_budget", None)
+        if time_budget is not None:
+            time_budget = _positive_count(time_budget, "--fpm-time-budget", what=" of seconds")
+        engine_options = getattr(args, "fpm_engine_option", None)
+        if engine_options is not None:
+            engine_options = _engine_options_json(engine_options)
+
+        try:
+            return cls(
+                benchmark_points_json=points_json,
+                benchmark_points_sha256=points_sha256,
+                max_gpus=max_gpus,
+                gpu_counts=tuple(counts),
+                parallel_presets=requested_presets,
+                parallel_axes=requested_axes,
+                moe_backend=(getattr(args, "fpm_moe_backend", None) or "auto").strip(),
+                attention_backend=(getattr(args, "fpm_attention_backend", None) or "auto").strip(),
+                enable_wideep=(getattr(args, "fpm_enable_wideep", None) or "false").strip(),
+                enable_eplb=(getattr(args, "fpm_enable_eplb", None) or "false").strip(),
+                weight_quantizations=tuple(
+                    dict.fromkeys(value.lower() for value in (getattr(args, "fpm_weight_quantizations", None) or ()))
+                ),
+                kv_cache_dtypes=tuple(dict.fromkeys(getattr(args, "fpm_kv_cache_dtypes", None) or ("auto",))),
+                tp_sizes=_optional_size_list(getattr(args, "fpm_tp_sizes", None)),
+                pp_sizes=pp_sizes,
+                dp_sizes=_optional_size_list(getattr(args, "fpm_dp_sizes", None)),
+                moe_tp_sizes=_optional_size_list(getattr(args, "fpm_moe_tp_sizes", None)),
+                moe_ep_sizes=_optional_size_list(getattr(args, "fpm_moe_ep_sizes", None)),
+                cp_sizes=cp_sizes,
+                warmup_iterations=(
+                    FPM_WARMUP_ITERATIONS
+                    if getattr(args, "fpm_warmup_iterations", None) is None
+                    else args.fpm_warmup_iterations
+                ),
+                vllm_max_model_len=VLLM_AUTO_FIT_MAX_MODEL_LEN if model_len is None else model_len,
+                max_num_batched_tokens=getattr(args, "fpm_max_num_batched_tokens", None),
+                max_num_seqs=getattr(args, "fpm_max_num_seqs", None),
+                max_decode_batch_size=getattr(args, "fpm_max_decode_batch_size", None),
+                max_prefill_isl=getattr(args, "fpm_max_prefill_isl", None),
+                max_prefill_batch_size=getattr(args, "fpm_max_prefill_batch_size", None),
+                max_prefill_cudagraph_size=max_prefill_capture_size,
+                prefill_cudagraph_policy=cudagraph_policy or "explicit",
+                worker_type=getattr(args, "fpm_worker_type", None),
+                cudagraph_mode=getattr(args, "fpm_cudagraph_mode", None),
+                cudagraph_capture_sizes=tuple(capture_sizes) if capture_sizes is not None else None,
+                max_cudagraph_capture_size=getattr(args, "fpm_max_cudagraph_capture_size", None),
+                gpu_memory_utilization=memory_fraction,
+                decoder_replay=bool(getattr(args, "fpm_decoder_replay", False)),
+                enforce_eager=enforce_eager,
+                measure_power=measure_power,
+                executor=executor,
+                slurm_container_image=image,
+                slurm_container_mounts=mounts,
+                slurm_cpus_per_task=cpus,
+                slurm_cpu_bind=cpu_bind,
+                content_source=getattr(args, "fpm_content", None),
+                content_seed=getattr(args, "fpm_content_seed", None),
+                state_prefill_prefix=state,
+                state_decode_context=state,
+                time_budget_seconds=time_budget,
+                engine_options_json=engine_options,
+            )
+        except ValueError as refused:
+            # The checks of the options name a setting by its alias. Where the other option was typed, the
+            # refusal names that one.
+            if not typed:
+                raise
+            raise ValueError(_in_typed_spellings(str(refused), typed)) from refused
 
     def to_dict(self) -> dict[str, object]:
         result = {
@@ -927,6 +1291,8 @@ class FPMCollectionOptions:
             result["enforce_eager"] = True
         if self.measure_power:
             result["measure_power"] = True
+        if self.default_prefill_content is not None:
+            result["default_prefill_content"] = self.default_prefill_content
         if self.benchmark_points_json is not None:
             result["benchmark_points"] = {
                 "payload": json.loads(self.benchmark_points_json),
@@ -936,6 +1302,18 @@ class FPMCollectionOptions:
                 result["benchmark_points"]["origin"] = self.benchmark_points_origin
             if self.benchmark_points_dropped_json is not None:
                 result["benchmark_points"]["dropped"] = json.loads(self.benchmark_points_dropped_json)
+        # What the operator asked of the self-benchmark request, under the names of the request's blocks. A key
+        # is written only for a field that is set, so the options of a plan without one read as they do above.
+        content = {"source": self.content_source, "seed": self.content_seed}
+        state = {"prefill_prefix": self.state_prefill_prefix, "decode_context": self.state_decode_context}
+        for name, block in (("content", content), ("state", state)):
+            given = {key: value for key, value in block.items() if value is not None}
+            if given:
+                result[name] = given
+        if self.time_budget_seconds is not None:
+            result["time_budget_seconds"] = self.time_budget_seconds
+        if self.engine_options_json is not None:
+            result["engine_options"] = self.engine_options
         return result
 
 
@@ -993,7 +1371,10 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         "--fpm-enforce-eager",
         action="store_true",
         default=None,
-        help="Disable both CUDA graphs and torch.compile via worker --enforce-eager; included in the frozen plan.",
+        help=(
+            "Freeze eager execution in the plan. vLLM uses worker --enforce-eager to disable CUDA graphs "
+            "and torch.compile. SGLang uses --disable-cuda-graph for opt-in power collection."
+        ),
     )
     group.add_argument(
         "--fpm-measure-power",
@@ -1002,8 +1383,7 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Measure each point's GPU power over a separate window after its latency sample (Dynamo "
             "--benchmark-power-window-s); on by default, included in the frozen plan, never run by --smoke. "
-            "Off with --backend sglang, whose plans measure no power: the option is refused there, and "
-            "--no-fpm-measure-power changes nothing."
+            "Opt-in with SGLang 0.5.23 for the eager TP2 pilot points."
         ),
     )
     group.add_argument(
@@ -1199,6 +1579,105 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
             default=None,
             help=f"Optional allowlist for the {axis} dimension.",
         )
+    # The options below carry the names the self-benchmark request gives its fields. The first five are a second
+    # spelling of an option above, their alias: each is an action of its own, with its own destination and no
+    # ``type``, so the alias accepts what it accepts without them, and FPMCollectionOptions.from_args reads the
+    # value, joins the two spellings and refuses two values for one setting.
+    group.add_argument(
+        "--fpm-context-length",
+        default=None,
+        metavar="TOKENS",
+        help=(
+            "Maximum context length for both phases: a positive number of tokens in decimal digits, or auto for "
+            "the engine's own limit. Alias: --fpm-max-model-len, which takes -1 for auto; -1 is not a value of "
+            "this option."
+        ),
+    )
+    group.add_argument(
+        "--fpm-memory-fraction",
+        default=None,
+        metavar="FRACTION",
+        help=(
+            "Fraction of total GPU memory for weights, runtime and KV cache, in (0, 1]; omitted uses the engine's "
+            "default. Alias: --fpm-gpu-memory-utilization."
+        ),
+    )
+    group.add_argument(
+        "--fpm-graph-sizes",
+        nargs="+",
+        default=None,
+        metavar="SIZE",
+        help="Graph capture sizes the launch names for the engine. Alias: --fpm-cudagraph-capture-sizes.",
+    )
+    group.add_argument(
+        "--fpm-max-prefill-graph-size",
+        default=None,
+        metavar="SIZE",
+        help=(
+            "Largest prefill graph capture size with the explicit policy; "
+            f"defaults to {FPM_MAX_PREFILL_CUDAGRAPH_SIZE}. Alias: --fpm-max-prefill-cudagraph-size."
+        ),
+    )
+    group.add_argument(
+        "--fpm-graph-policy",
+        choices=GRAPH_POLICIES,
+        default=None,
+        help=(
+            "Graph policy: explicit retains the bounded capture axis (default), engine leaves graph selection to "
+            "the engine, disabled runs without graphs. explicit and engine are --fpm-prefill-cudagraph-policy "
+            "explicit and runtime (alias); disabled is --fpm-enforce-eager and cannot be combined with "
+            "--fpm-prefill-cudagraph-policy."
+        ),
+    )
+    # The five options below set a field of the request and nothing else. They are honoured for a backend that
+    # is run through the request and refused for every other backend when the plan is made (planner.py,
+    # ``build_collection_plan``).
+    group.add_argument(
+        "--fpm-content",
+        choices=CONTENT_SOURCES,
+        default=None,
+        help=(
+            "What the prompts of a point are made of (content.source of the self-benchmark request); auto lets "
+            "the backend choose by the model. Only for a backend that is run through the request; refused for "
+            "every other backend."
+        ),
+    )
+    group.add_argument(
+        "--fpm-content-seed",
+        default=None,
+        metavar="TEXT",
+        help="Seed of every prompt, as text (content.seed). Only for a backend that is run through the request.",
+    )
+    group.add_argument(
+        "--fpm-state",
+        choices=STATE_REQUESTS,
+        default=None,
+        help=(
+            "How the cached prefix of a prefill point and the context of a decode point come to exist "
+            "(state.prefill_prefix and state.decode_context): computed by the engine (real), fabricated "
+            "(synthetic), or the backend's choice (auto). Only for a backend that is run through the request."
+        ),
+    )
+    group.add_argument(
+        "--fpm-time-budget",
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Seconds after which a run starts no further point (run.time_budget_seconds). Only for a backend "
+            "that is run through the request."
+        ),
+    )
+    group.add_argument(
+        "--fpm-engine-option",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help=(
+            "Engine-specific option of the backend (engine.options); repeat for another key. VALUE is JSON "
+            "where it is JSON (true, false, null, a number, text in double quotes) and plain text otherwise. "
+            "Only for a backend that is run through the request."
+        ),
+    )
 
 
 def add_fpm_generator_arguments(parser: argparse.ArgumentParser) -> None:
@@ -1342,6 +1821,16 @@ def reject_fpm_arguments_without_fpm(args: argparse.Namespace) -> None:
         "fpm_slurm_cpu_bind",
         "fpm_database_root",
         "fpm_publish_partial",
+        "fpm_context_length",
+        "fpm_memory_fraction",
+        "fpm_graph_sizes",
+        "fpm_max_prefill_graph_size",
+        "fpm_graph_policy",
+        "fpm_content",
+        "fpm_content_seed",
+        "fpm_state",
+        "fpm_time_budget",
+        "fpm_engine_option",
         # Deployment-only Generator inputs are registered unconditionally on
         # the collector CLI (an argv pre-scan cannot track argparse's own
         # abbreviation semantics), so the explicit-only discipline is enforced

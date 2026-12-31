@@ -188,7 +188,9 @@ def test_factory_is_pickleable_and_advertises_engine_only_capabilities():
     assert capabilities.supports_trace_format("agentic_mooncake")
     assert capabilities.supports_agentic_lanes
     assert capabilities.supported_agentic_topologies == ("agg", "disagg")
-    assert capabilities.supported_agentic_backends == ("vllm", "sglang")
+    assert capabilities.supported_agentic_backends == ("vllm", "sglang", "trtllm")
+    assert capabilities.supports_agentic_backend_topology("trtllm", "agg")
+    assert not capabilities.supports_agentic_backend_topology("trtllm", "disagg")
     assert capabilities.supports_agentic_host_offload
     assert capabilities.supports_agentic_speculative_decoding
     assert capabilities.supports_generic_speculation
@@ -986,11 +988,10 @@ def test_agentic_hbm_only_keeps_multiple_worker_and_dp_support():
 
 
 @pytest.mark.parametrize("trace_format", ["weka", "agentic_mooncake", "dynamo"])
-@pytest.mark.parametrize("topology", ["agg", "disagg"])
-def test_agentic_capabilities_reject_trtllm(trace_format, topology):
+def test_agentic_capabilities_accept_aggregated_trtllm(trace_format):
     spec = _spec(
         deployment=BackendDeploymentSpec(
-            deployment_mode=topology,
+            deployment_mode="agg",
             backend="trtllm",
             backend_version="test",
             agg_engine_args=_engine_args(backend="trtllm"),
@@ -998,7 +999,24 @@ def test_agentic_capabilities_reject_trtllm(trace_format, topology):
         ),
         workload={"source_type": "trace", "trace_format": trace_format, "agentic_lanes": 1},
     )
-    with pytest.raises(ValueError, match="agentic execution with backend 'trtllm'"):
+    EngineReplayRunnerFactory().capabilities().require_compatible(spec)
+
+
+@pytest.mark.parametrize("trace_format", ["weka", "agentic_mooncake", "dynamo"])
+def test_agentic_capabilities_reject_disaggregated_trtllm(trace_format):
+    spec = _spec(
+        deployment=BackendDeploymentSpec(
+            deployment_mode="disagg",
+            backend="trtllm",
+            backend_version="test",
+            prefill_engine_args=_engine_args(role="prefill", backend="trtllm"),
+            decode_engine_args=_engine_args(role="decode", backend="trtllm"),
+            num_prefill_workers=1,
+            num_decode_workers=1,
+        ),
+        workload={"source_type": "trace", "trace_format": trace_format, "agentic_lanes": 1},
+    )
+    with pytest.raises(ValueError, match=r"agentic execution with backend 'trtllm' and topology 'disagg'"):
         EngineReplayRunnerFactory().capabilities().require_compatible(spec)
 
 
@@ -1444,6 +1462,82 @@ def test_runner_lowers_sglang_with_prefix_caching_disabled():
     EngineReplayRunnerFactory(runtime=runtime).create(0).run(_spec(deployment=deployment))
 
     assert runtime.execution_spec["engine"]["rank"]["enable_prefix_caching"] is False
+
+
+@pytest.mark.parametrize("hicache", [False, True])
+def test_runner_replays_sglang_mamba_cache_natively_with_state_bounded_reuse(hicache):
+    from aisim import _runtime
+
+    cache = {
+        "block_size": 64,
+        "capacity": {"type": "fixed", "blocks": 64},
+        "mamba_cache": {"max_states": 8, "strategy": "extra_buffer_lazy", "max_states_per_path": 4},
+    }
+    if hicache:
+        cache.update(bytes_per_token=1024, hicache={"num_host_blocks": 256, "write_policy": "write_back"})
+        cache["mamba_cache"]["max_host_states"] = 16
+    public = {
+        "engine": {
+            "mode": "aggregated",
+            "backend": "sglang",
+            "model": "sglang-mamba-smoke",
+            "hardware": "h200_sxm",
+            "context_length": 4096,
+            "workers": {
+                "aggregated": {
+                    "kv_cache": cache,
+                    "timing": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+                }
+            },
+        },
+        "traffic": {
+            "source": {"type": "synthetic", "input_tokens": 128, "output_tokens": 1},
+            "load": {"type": "concurrency", "concurrency": 1},
+            "stop": {"requests": 1},
+        },
+    }
+    recording = RecordingRuntime()
+    EngineReplayRunnerFactory(runtime=recording).create(0).run(
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(public))
+    )
+    execution = recording.execution_spec.get("spec", recording.execution_spec)
+    rank = execution["engine"]["rank"]
+    assert rank["sglang"]["mamba_cache"] == {
+        "prefill_checkpoint_interval": 64,
+        "decode_checkpoint_interval": 256,
+        **cache["mamba_cache"],
+    }
+    # MTP: fixed timing cannot carry engine speculation, so set the native rank's draft depth.
+    rank.update(aic_nextn=2, aic_nextn_accept_rates="1,1")
+
+    def request(name, tokens, at, output):
+        return {
+            "id": name,
+            "arrival_time_ms": at,
+            "input_tokens": len(tokens),
+            "input_token_ids": tokens,
+            "output_tokens": output,
+        }
+
+    prompt = list(range(384))
+    payload = {
+        "version": 1,
+        "topology": execution["topology"],
+        "engine": execution["engine"],
+        "adapters": execution["adapters"],
+        "record_per_request": True,
+        "requests": [
+            request("first", prompt[:256], 0.0, 4),
+            request("second", prompt, 1000.0, 1),
+            request("branch", prompt[:320] + list(range(10_000, 10_100)), 2000.0, 1),
+        ],
+    }
+    report = json.loads(_runtime.run_replay_json(json.dumps(payload)))
+    assert report["completed_requests"] == 3
+    rows = {row["request_id"]: row for row in report["per_request"]}
+    assert rows["second"]["first_admission_reused_input_tokens"] == 256
+    # The branch shares five full KV pages, but only the fourth and sixth end in states.
+    assert rows["branch"]["first_admission_reused_input_tokens"] == 256
 
 
 def test_runner_preserves_native_host_offload_rank_config():
@@ -1929,6 +2023,252 @@ def test_sglang_prediction_lowers_measured_scheduler_selection_cost(mode):
     for role, cost in costs.items():
         role_args = getattr(deployment, f"{'agg' if role == 'aggregated' else role}_engine_args")
         assert role_args["sglang"]["scheduler_select_time_ms"] == cost
+
+
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+@pytest.mark.parametrize("interval", [1, 10])
+def test_sglang_prediction_lowers_scheduler_recv_interval(mode, interval):
+    role = "aggregated" if mode == "aggregated" else "prefill"
+    workers = {
+        name: {
+            "kv_cache": {"capacity": {"type": "fixed", "blocks": 64}},
+            "timing": {"type": "fixed", "prefill_ms": 7, "decode_ms": 2},
+        }
+        for name in ([role] if mode == "aggregated" else ["prefill", "decode"])
+    }
+    workers[role]["scheduler"] = {"scheduler_recv_interval": interval}
+    config = CorePredictionConfig.model_validate(
+        {
+            "engine": {
+                "backend": "sglang",
+                "model": "synthetic",
+                "hardware": "h200_sxm",
+                "mode": mode,
+                "workers": workers,
+            }
+        }
+    )
+    deployment = prediction_to_replay_spec(config).backend_deployment
+    role_args = getattr(deployment, f"{'agg' if role == 'aggregated' else role}_engine_args")
+    # SGLang's default of 1 stays out of the native configuration.
+    assert role_args.get("sglang", {}).get("scheduler_recv_interval") == (None if interval == 1 else interval)
+    if mode == "disaggregated":
+        assert "scheduler_recv_interval" not in deployment.decode_engine_args.get("sglang", {})
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        None,
+        {},
+        {"result_processing_ms": 5.2, "disable_consecutive_prefill_overlap": True},
+        {"result_processing_ms": 5.2, "decode_result_processing_ms": 7.0},
+    ],
+)
+def test_sglang_prediction_lowers_overlap_output_release(block):
+    # MTP, which the block requires, needs default timing in a prediction config.
+    worker = {"kv_cache": {"capacity": {"type": "fixed", "blocks": 64}}}
+    if block is not None:
+        worker["scheduler"] = {"overlap_output_release": block}
+    config = CorePredictionConfig.model_validate(
+        {
+            "engine": {
+                "backend": "sglang",
+                "model": "synthetic",
+                "hardware": "h200_sxm",
+                "nextn": 1,
+                "nextn_accepted": 0.0,
+                "workers": {"aggregated": worker},
+            }
+        }
+    )
+    role_args = prediction_to_replay_spec(config).backend_deployment.agg_engine_args
+    lowered = role_args.get("sglang", {}).get("overlap_output_release")
+    # Unset stays out of the native configuration; a block lowers with every default spelled out.
+    assert lowered == (
+        None
+        if block is None
+        else {
+            "result_processing_ms": 0.0,
+            "decode_result_processing_ms": None,
+            "disable_consecutive_prefill_overlap": False,
+            **block,
+        }
+    )
+
+
+def test_sglang_overlap_output_release_reaches_native_replay_with_canonical_mtp():
+    worker = {"kv_cache": {"capacity": {"type": "fixed", "blocks": 4096}}}
+    engine = {
+        "backend": "sglang",
+        "model": str(Path(__file__).parent / "e2e/configs/unified_cli/fixtures/tiny-model"),
+        "hardware": "h200_sxm",
+        "context_length": 2048,
+        "speculation": {"kind": "mtp", "params": {"depth": 2}, "expected_accepted_tokens": 2},
+        "workers": {"aggregated": worker},
+    }
+    traffic = {
+        "source": {"type": "synthetic", "input_tokens": 8, "output_tokens": 4},
+        "load": {"type": "concurrency", "concurrency": 1},
+        "stop": {"requests": 1},
+    }
+
+    def run():
+        config = CorePredictionConfig.model_validate({"engine": engine, "traffic": traffic})
+        restored = CorePredictionConfig.model_validate_json(config.model_dump_json())
+        assert restored.engine.nextn == 0
+        return EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(restored)).metrics
+
+    # One request, all drafts accepted: prefill and final decode shift equally.
+    baseline = run()
+    worker["scheduler"] = {"overlap_output_release": {"result_processing_ms": 5.0}}
+    held = run()
+    assert held["completed_requests"] == 1
+    assert held["total_output_tokens"] == 4
+    assert held["mean_ttft_ms"] == pytest.approx(baseline["mean_ttft_ms"] + 5.0)
+    assert held["mean_tpot_ms"] == pytest.approx(baseline["mean_tpot_ms"])
+
+
+@pytest.mark.parametrize(
+    ("block", "ttft_delay_ms", "tpot_delay_ms"),
+    [
+        ({"result_processing_ms": 3.0}, 3.0, 0.0),
+        ({"result_processing_ms": 3.0, "disable_consecutive_prefill_overlap": True}, 3.0, 0.0),
+        # A slower decode result moves only the last token: 2 ms over 3 token gaps.
+        ({"result_processing_ms": 3.0, "decode_result_processing_ms": 5.0}, 3.0, 2.0 / 3),
+    ],
+    ids=["uniform", "consecutive_prefill_overlap_disabled", "decode_slower"],
+)
+def test_sglang_overlap_output_release_reaches_native_replay_and_keeps_c1_tpot(block, ttft_delay_ms, tpot_delay_ms):
+    # One request at a time: every result follows the launch of the next pass, or its own end for the last
+    # one, so one processing time delays every token alike and TPOT stays as without the block.
+    def run(overlap):
+        args = _engine_args(backend="sglang")
+        # MTP that never accepts a draft: one token per decode pass.
+        args.update(aic_nextn=1, aic_nextn_accept_rates="0.0")
+        if overlap is not None:
+            args["sglang"] = {**args["sglang"], "overlap_output_release": overlap}
+        deployment = BackendDeploymentSpec(
+            deployment_mode="agg", backend="sglang", backend_version="test", agg_engine_args=args, num_workers=1
+        )
+        spec = _spec(deployment=deployment, workload={"isl": 8, "osl": 4, "concurrency": 1, "num_request_ratio": 3})
+        return EngineReplayRunnerFactory().create(0).run(spec).metrics
+
+    today, held = run(None), run(block)
+    for metrics in (today, held):
+        assert metrics["completed_requests"] == 3
+        assert metrics["total_output_tokens"] == 12
+    assert held["mean_ttft_ms"] == pytest.approx(today["mean_ttft_ms"] + ttft_delay_ms)
+    assert held["mean_tpot_ms"] == pytest.approx(today["mean_tpot_ms"] + tpot_delay_ms)
+    assert held["mean_e2e_latency_ms"] == pytest.approx(
+        today["mean_e2e_latency_ms"] + ttft_delay_ms + 3 * tpot_delay_ms
+    )
+
+
+@pytest.mark.parametrize("shape", ["flat", "nested", "null_rank"])
+def test_sglang_overlap_output_release_requires_capability_and_offline_replay(shape) -> None:
+    from aisimulate.sweeper import RunnerCapabilities
+
+    args = _engine_args() | {"sglang": {"overlap_output_release": {"result_processing_ms": 5.0}}}
+    if shape == "nested":
+        args = {"rank": args}
+    elif shape == "null_rank":
+        args = args | {"rank": None}
+    deployment = replace(_detokenization_deployment(None, 1), agg_engine_args=args)
+    spec = _spec(deployment=deployment)
+    with pytest.raises(ValueError, match="does not support scheduler.overlap_output_release"):
+        RunnerCapabilities(supported_backend_topologies=(("*", "*"),)).require_compatible(spec)
+    engine = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
+    engine.require_compatible(spec)
+    with pytest.raises(ValueError, match="overlap_output_release requires offline replay"):
+        replace(engine, supported_execution_modes=("offline", "online")).require_compatible(
+            replace(spec, execution_mode="online")
+        )
+
+
+def test_runner_capabilities_keeps_positional_fields_before_overlap_output_release() -> None:
+    from dataclasses import fields
+
+    from aisimulate.sweeper import RunnerCapabilities
+
+    by_name = {field.name: field for field in fields(RunnerCapabilities)}
+    assert by_name["supports_sglang_overlap_output_release"].kw_only
+
+
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+def test_sglang_prediction_lowers_admission_controls(mode):
+    role = "aggregated" if mode == "aggregated" else "prefill"
+    workers = {
+        name: {
+            "kv_cache": {"capacity": {"type": "fixed", "blocks": 64}},
+            "timing": {"type": "fixed", "prefill_ms": 7, "decode_ms": 2},
+        }
+        for name in ([role] if mode == "aggregated" else ["prefill", "decode"])
+    }
+
+    def lowered(scheduler):
+        workers[role]["scheduler"] = scheduler
+        config = CorePredictionConfig.model_validate(
+            {
+                "engine": {
+                    "backend": "sglang",
+                    "model": "synthetic",
+                    "hardware": "h200_sxm",
+                    "mode": mode,
+                    "workers": workers,
+                }
+            }
+        )
+        deployment = prediction_to_replay_spec(config).backend_deployment
+        if mode == "disaggregated":
+            assert not {"min_free_slots_delay", "prefill_max_requests", "prefill_delayer"} & set(
+                deployment.decode_engine_args.get("sglang", {})
+            )
+        return getattr(deployment, f"{'agg' if role == 'aggregated' else role}_engine_args").get("sglang", {})
+
+    # Unset controls stay out of the native configuration.
+    assert not {"min_free_slots_delay", "prefill_max_requests", "prefill_delayer"} & set(lowered({}))
+    sglang = lowered(
+        {"min_free_slots_delay": 2, "prefill_max_requests": 4, "prefill_delayer": {"queue_min_ratio": 0.1}}
+    )
+    assert sglang["min_free_slots_delay"] == 2
+    assert sglang["prefill_max_requests"] == 4
+    assert sglang["prefill_delayer"] == {"max_delay_passes": 30, "queue_min_ratio": 0.1}
+
+
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+def test_sglang_prediction_lowers_shortest_prefill_first(mode):
+    role = "aggregated" if mode == "aggregated" else "prefill"
+    workers = {
+        name: {
+            "kv_cache": {"capacity": {"type": "fixed", "blocks": 64}},
+            "timing": {"type": "fixed", "prefill_ms": 7, "decode_ms": 2},
+        }
+        for name in ([role] if mode == "aggregated" else ["prefill", "decode"])
+    }
+
+    def lowered(scheduler):
+        workers[role]["scheduler"] = scheduler
+        config = CorePredictionConfig.model_validate(
+            {
+                "engine": {
+                    "backend": "sglang",
+                    "model": "synthetic",
+                    "hardware": "h200_sxm",
+                    "mode": mode,
+                    "workers": workers,
+                }
+            }
+        )
+        deployment = prediction_to_replay_spec(config).backend_deployment
+        if mode == "disaggregated":
+            assert "schedule_policy" not in deployment.decode_engine_args.get("sglang", {})
+        return getattr(deployment, f"{'agg' if role == 'aggregated' else role}_engine_args").get("sglang", {})
+
+    # Unset and first-come-first-served stay out of the native configuration (its FIFO default).
+    assert "schedule_policy" not in lowered({})
+    assert "schedule_policy" not in lowered({"schedule_policy": "fcfs"})
+    assert lowered({"schedule_policy": "shortest_prefill_first"})["schedule_policy"] == "shortest_prefill_first"
 
 
 def test_sglang_pd_prefill_compiles_pipeline_stages():
@@ -3396,6 +3736,117 @@ def test_agentic_warmup_policy_requires_its_own_runner_capability_and_reaches_na
     runtime = RecordingRuntime()
     EngineReplayRunnerFactory(runtime=runtime).create(0).run(_spec(workload=workload))
     assert runtime.execution_spec["traffic"]["agentic_warmup_policy"] == policy
+
+
+def _agentic_control_workload(**overrides):
+    workload = {
+        "source_type": "trace",
+        "load_type": "trace_timestamps",
+        "trace_path": "corpus",
+        "trace_format": "weka",
+        "agentic_lanes": 1,
+        "agentic_snapshot": {"seed": 42},
+        "agentic_warmup": True,
+    }
+    workload.update(overrides)
+    return workload
+
+
+def test_agentic_field_capabilities_default_and_engine_runner() -> None:
+    default = RunnerCapabilities()
+    assert default.supports_agentic_warmup_requests_per_lane is False
+    assert default.supports_ignore_trace_delays is False
+    capabilities = EngineReplayRunnerFactory().capabilities()
+    assert capabilities.supports_agentic_warmup_requests_per_lane is True
+    assert capabilities.supports_ignore_trace_delays is True
+
+
+@pytest.mark.parametrize(
+    "capability,overrides,message",
+    [
+        (
+            "supports_agentic_warmup_requests_per_lane",
+            {"agentic_warmup_requests_per_lane": 3},
+            "does not support agentic_warmup_requests_per_lane",
+        ),
+        (
+            "supports_ignore_trace_delays",
+            {"ignore_trace_delays": True},
+            "does not support ignore_trace_delays",
+        ),
+    ],
+)
+def test_agentic_field_capabilities_are_explicit(capability, overrides, message) -> None:
+    capabilities = EngineReplayRunnerFactory().capabilities()
+    with pytest.raises(ValueError, match=message):
+        replace(capabilities, **{capability: False}).require_compatible(
+            _spec(workload=_agentic_control_workload(**overrides))
+        )
+
+
+def test_dynamo_ignore_trace_delays_requires_agentic_backend_topology() -> None:
+    capabilities = EngineReplayRunnerFactory().capabilities()
+    workload = _agentic_control_workload(
+        trace_format="dynamo",
+        agentic_lanes=None,
+        agentic_snapshot=None,
+        agentic_warmup=False,
+        agentic_profile=None,
+        ignore_trace_delays=True,
+    )
+    disagg_trtllm = _spec(
+        deployment=BackendDeploymentSpec(
+            deployment_mode="disagg",
+            backend="trtllm",
+            backend_version="test",
+            prefill_engine_args={"engine_type": "trtllm"},
+            decode_engine_args={"engine_type": "trtllm"},
+            num_prefill_workers=1,
+            num_decode_workers=1,
+        ),
+        workload=workload,
+    )
+    with pytest.raises(ValueError, match="backend 'trtllm' and topology 'disagg'"):
+        capabilities.require_compatible(disagg_trtllm)
+
+
+def test_agentic_warmup_requests_per_lane_and_ignore_trace_delays_reach_native() -> None:
+    runtime = RecordingRuntime()
+    EngineReplayRunnerFactory(runtime=runtime).create(0).run(
+        _spec(workload=_agentic_control_workload(agentic_warmup_requests_per_lane=3, ignore_trace_delays=True))
+    )
+    assert runtime.execution_spec["traffic"]["agentic_warmup_requests_per_lane"] == 3
+    assert runtime.execution_spec["traffic"]["ignore_trace_delays"] is True
+
+
+@pytest.mark.parametrize(
+    "overrides,message",
+    [
+        ({"agentic_warmup_requests_per_lane": 0}, "agentic_warmup_requests_per_lane must be a positive integer"),
+        (
+            {"agentic_warmup_requests_per_lane": 1, "agentic_warmup": False},
+            "agentic_warmup_requests_per_lane requires agentic_warmup",
+        ),
+        (
+            {"agentic_warmup_requests_per_lane": 1, "agentic_warmup_policy": "primers_only"},
+            "agentic_warmup_requests_per_lane cannot be combined with primers_only",
+        ),
+        ({"ignore_trace_delays": 1}, "ignore_trace_delays must be a boolean"),
+        (
+            {"ignore_trace_delays": True, "arrival_speedup_ratio": 2.0},
+            "ignore_trace_delays cannot be combined with arrival_speedup_ratio",
+        ),
+        (
+            {"ignore_trace_delays": True, "trace_format": "mooncake", "agentic_lanes": None},
+            "ignore_trace_delays requires weka",
+        ),
+    ],
+)
+def test_agentic_controls_runner_rejects_invalid_specs(overrides, message) -> None:
+    runtime = RecordingRuntime()
+    with pytest.raises(ValueError, match=message):
+        EngineReplayRunnerFactory(runtime=runtime).create(0).run(_spec(workload=_agentic_control_workload(**overrides)))
+    assert runtime.execution_spec is None
 
 
 def test_primers_only_capability_keeps_existing_positional_arguments():

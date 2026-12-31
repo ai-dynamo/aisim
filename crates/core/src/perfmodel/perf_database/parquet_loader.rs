@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int64Type};
+use arrow_array::types::{Float64Type, Int32Type, Int64Type};
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::DataType;
 use parquet::arrow::arrow_reader::{
@@ -130,6 +130,11 @@ impl PerfReader {
     /// Physical parquet type of the column at position `col`.
     pub fn physical_type(&self, col: usize) -> PhysicalType {
         self.metadata.parquet_schema().column(col).physical_type()
+    }
+
+    /// Arrow type decoded from the Parquet field, including logical annotations.
+    pub(crate) fn decoded_type(&self, col: usize) -> &DataType {
+        self.metadata.schema().field(col).data_type()
     }
 
     /// Rows that `rows` will decode: the sum of the row groups' counts in the
@@ -263,9 +268,10 @@ enum Cell<'a> {
     Null,
     Bool(bool),
     Long(i64),
+    Int(i32),
     Double(f64),
     Str(&'a str),
-    /// A present cell of a type no accessor reads (INT32, UINT_64,
+    /// A present cell of a type no accessor reads (UINT_64,
     /// timestamps, unannotated binary, lists).
     Other(&'a DataType),
 }
@@ -289,6 +295,7 @@ impl PerfRow {
         }
         Ok(match array.data_type() {
             DataType::Boolean => Cell::Bool(array.as_boolean().value(row)),
+            DataType::Int32 => Cell::Int(array.as_primitive::<Int32Type>().value(row)),
             DataType::Int64 => Cell::Long(array.as_primitive::<Int64Type>().value(row)),
             DataType::Float64 => Cell::Double(array.as_primitive::<Float64Type>().value(row)),
             DataType::Utf8 => Cell::Str(array.as_string::<i32>().value(row)),
@@ -358,6 +365,16 @@ impl PerfRow {
         match self.cell(idx)? {
             Cell::Long(v) => self.fit_u32(idx, v).map(Some),
             _ => Ok(None),
+        }
+    }
+
+    /// Nullable INT32 with strict typing, narrowed to a nonnegative value.
+    pub fn u32_from_i32_optional(&self, col: Option<usize>) -> Result<Option<u32>, AicError> {
+        let Some(col) = col else { return Ok(None) };
+        match self.cell(col)? {
+            Cell::Null => Ok(None),
+            Cell::Int(value) => self.fit_u32(col, i64::from(value)).map(Some),
+            cell => Err(self.mismatch(col, cell, "a nullable Int")),
         }
     }
 
@@ -564,6 +581,7 @@ mod tests {
                     Field::Null => Some(Cell::Null),
                     Field::Bool(v) => Some(Cell::Bool(*v)),
                     Field::Long(v) => Some(Cell::Long(*v)),
+                    Field::Int(v) => Some(Cell::Int(*v)),
                     Field::Double(v) => Some(Cell::Double(*v)),
                     Field::Str(s) => Some(Cell::Str(s)),
                     _ => None,

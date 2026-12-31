@@ -2546,6 +2546,13 @@ def test_numerics_jobs_keep_single_run_artifact_contracts() -> None:
 
     assert "strategy" not in golden
     assert collect["strategy"]["matrix"] == {"side": ["old", "new"]}
+    collect_snapshot = next(
+        step for step in collect["steps"] if step.get("name") == "Collect static prediction snapshot"
+    )
+    assert collect_snapshot["env"]["OP_LATENCY_SHA"] == "${{ needs.refs.outputs.operation-data }}"
+    assert "sys.argv[1]" in collect_snapshot["run"]
+    assert 'test "${dataset_root##*/}" = "${OP_LATENCY_SHA}"' in collect_snapshot["run"]
+    assert 'receipt "${dataset_root}" --output /tmp/gate-snapshot/operation-data.json' in collect_snapshot["run"]
     golden_upload = next(
         step for step in golden["steps"] if step.get("uses", "").startswith("actions/upload-artifact@")
     )
@@ -2830,7 +2837,7 @@ def test_jobs_that_read_operation_data_wait_for_the_single_download() -> None:
         name
         for name, job in jobs.items()
         if "prefetch-op-latency-data" in json.dumps(job) or "compose_systems_root" in json.dumps(job)
-    } | {"collector-data", "readme-commands"}  # reusable workflows that compose the dataset
+    } | {"collector-data", "readme-commands"}
     assert readers == set(DATA_READER_JOBS)
     producer = jobs["op-latency-data"]
     for name in readers:
@@ -2848,7 +2855,61 @@ def test_jobs_that_read_operation_data_wait_for_the_single_download() -> None:
     assert restore["continue-on-error"] is True  # a standalone run falls back to downloading the dataset itself
     assert "op-latency-data/op-latency-data.tar" in compose["run"]
     assert "op_latency_handoff.py unpack" in compose["run"] and "compose_systems_root.py" in compose["run"]
-    assert "op_latency_handoff.py pack" in _run_commands(producer)
+    (pack,) = [step for step in producer["steps"] if "op_latency_handoff.py pack" in step.get("run", "")]
+    assert "--no-download" not in pack["run"]
+    assert "op_latency_handoff.py unpack --dataset-root" in compose["run"]
+
+
+def test_the_single_download_is_skipped_when_the_revision_is_cached() -> None:
+    """The archive of one dataset revision is the same in every run, so only the first run downloads it."""
+    steps = _workflow("ci.yml")["jobs"]["op-latency-data"]["steps"]
+    position = {
+        "restore": next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/cache/restore@")),
+        "download": next(i for i, s in enumerate(steps) if "op_latency_handoff.py pack" in s.get("run", "")),
+        "save": next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/cache/save@")),
+        "upload": next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/upload-artifact@")),
+    }
+    assert list(position.values()) == sorted(position.values())
+    assert position["restore"] > next(
+        i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/checkout@")
+    )
+    restore, download, save, upload = (steps[position[name]] for name in position)
+
+    # One file moves through all four steps.
+    archive = "${{ runner.temp }}/op-latency-data.tar"
+    assert restore["with"]["path"] == save["with"]["path"] == upload["with"]["path"] == archive
+    assert 'archive="${RUNNER_TEMP}/op-latency-data.tar"' in download["run"]
+
+    # A moving default must be resolved before lookup. The download must use the
+    # very same commit even if main advances between the lookup and a miss.
+    resolve = next(step for step in steps if step.get("id") == "operation-data")
+    assert steps.index(resolve) < position["restore"]
+    assert "https://huggingface.co/datasets/ai-dynamo/aisim-data refs/heads/main" in resolve["run"]
+    assert 'echo "sha=${sha}" >> "${GITHUB_OUTPUT}"' in resolve["run"]
+    sha = "${{ steps.operation-data.outputs.sha }}"
+    key = restore["with"]["key"]
+    assert sha in key
+    assert download["env"]["AISIM_DATASET"] == f"ai-dynamo/aisim-data@{sha}"
+    (pattern,) = re.findall(r"hashFiles\(([^)]*)\)", key)
+    assert [part.strip().strip("'") for part in pattern.split(",")] == [
+        "python/aisim/src/aisim_core/data/**",
+        "scripts/ci/op_latency_handoff.py",
+    ]
+    assert (REPOSITORY_ROOT / "python/aisim/src/aisim_core/data/op_latency_pin.json").is_file()
+    assert (REPOSITORY_ROOT / "python/aisim/src/aisim_core/data/default_systems.py").is_file()
+    assert "restore-keys" not in restore["with"]  # an archive of another revision is never a substitute
+    assert save["with"]["key"] == f"${{{{ steps.{restore['id']}.outputs.cache-primary-key }}}}"
+
+    # A hit skips the download and the save; the artifact is uploaded either way, because the readers need it.
+    miss = f"steps.{restore['id']}.outputs.cache-hit != 'true'"
+    assert download["if"] == save["if"] == miss
+    assert "if" not in upload
+    # The cache is an optimization: when it is unavailable the job downloads, and a failed save loses nothing.
+    assert restore["continue-on-error"] == save["continue-on-error"] == "true"
+    assert "continue-on-error" not in download
+    for step in (restore, save):
+        assert re.search(r"@[0-9a-f]{40}$", step["uses"]), step["uses"]
+    assert restore["uses"].rsplit("@", 1)[1] == save["uses"].rsplit("@", 1)[1]
 
 
 def test_full_ci_aggregate_rejects_missing_selection_output() -> None:
@@ -3967,23 +4028,69 @@ def test_release_qualification_pins_source_and_tooling_across_all_jobs():
     assert "if" not in upload  # Never publish a partially failed qualification.
 
 
-def test_release_probes_restore_the_prepared_wheels_dataset_offline():
-    jobs = _workflow("fpe-release-qualify.yml")["jobs"]
-    prepare = jobs["prepare"]
-    discover = next(s for s in prepare["steps"] if s.get("id") == "discover")
+@pytest.mark.parametrize(
+    "workflow,producer,discovery",
+    [
+        ("fpe-release-qualify.yml", "prepare", "discover"),
+        ("fpe-support-matrix.yml", "discover-shards", "shards"),
+    ],
+)
+def test_fpe_probes_restore_the_prepared_wheels_dataset_offline(workflow, producer, discovery):
+    jobs = _workflow(workflow)["jobs"]
+    prepare = jobs[producer]
+    discover = next(s for s in prepare["steps"] if s.get("id") == discovery)
     upload = next(s for s in prepare["steps"] if s.get("id") == "upload-data")
     assert discover["run"].index("run_release_fpe.py discover") < discover["run"].index("pack --no-download")
-    assert upload["if"] == "steps.discover.outputs.has_dataset == 'true'"
+    assert upload["if"] == f"steps.{discovery}.outputs.has_dataset == 'true'"
+    assert upload["with"]["path"] == "${{ runner.temp }}/op-latency-data.tar"
+    assert "${{ github.run_attempt }}" in upload["with"]["name"]
     assert prepare["outputs"]["op-latency-artifact"] == "${{ steps.upload-data.outputs.artifact-id }}"
 
     steps = jobs["generate"]["steps"]
     restore = next(s for s in steps if "artifact-ids" in s.get("with", {}))
     probe = next(s for s in steps if "run_release_fpe.py probe" in s.get("run", ""))
-    assert restore["with"]["artifact-ids"] == "${{ needs.prepare.outputs.op-latency-artifact }}"
+    artifact = f"needs.{producer}.outputs.op-latency-artifact"
+    assert restore["if"] == f"{artifact} != ''"
+    assert restore["with"]["artifact-ids"] == "${{ " + artifact + " }}"
     assert steps.index(restore) < steps.index(probe)
     assert probe["run"].index("op_latency_handoff.py unpack") < probe["run"].index("run_release_fpe.py probe")
     assert probe["env"]["AISIM_DATA_CACHE"] == discover["env"]["AISIM_DATA_CACHE"]
     assert probe["env"]["AISIM_DATA_OFFLINE"] == "1"
+
+
+@pytest.mark.parametrize("selected_has_pin", [False, True])
+def test_main_fpe_packs_only_when_the_selected_source_has_a_pin(tmp_path, selected_has_pin):
+    steps = _workflow("fpe-support-matrix.yml")["jobs"]["discover-shards"]["steps"]
+    discover = next(step for step in steps if step.get("id") == "shards")
+    # Give the tooling and selected checkouts opposite packaging layouts.
+    selected = tmp_path / "release-source/python/aisim"
+    selected.mkdir(parents=True)
+    pin = (selected if selected_has_pin else tmp_path / "python/aisim") / "src/aisim_core/data/op_latency_pin.json"
+    pin.parent.mkdir(parents=True)
+    pin.write_text("{}")
+
+    scripts = tmp_path / "scripts"
+    (scripts / "fpe").mkdir(parents=True)
+    (scripts / "fpe/run_release_fpe.py").write_text("import sys\nassert sys.argv[1] == 'discover'\n")
+    for name in ("ci", "release"):
+        (scripts / name).symlink_to(REPOSITORY_ROOT / "scripts" / name, target_is_directory=True)
+    cache = tmp_path / "cache"
+    if selected_has_pin:
+        dataset = cache / "ai-dynamo__aisim-data" / "revision"
+        dataset.mkdir(parents=True)
+        (dataset / "table").write_bytes(b"data")
+    output = tmp_path / "output"
+    output.touch()
+    result = subprocess.run(
+        ["sh", "-e", "-c", discover["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "AISIM_DATA_CACHE": str(cache), "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "op-latency-data.tar").is_file() == selected_has_pin
+    assert output.read_text().splitlines() == (["has_dataset=true"] if selected_has_pin else [])
 
 
 def test_release_artifact_handoffs_cannot_mix_versions():
@@ -4006,7 +4113,11 @@ def test_release_artifact_handoffs_cannot_mix_versions():
         assert download["with"]["name"] == wheel
     assert wheel == "fpe-release-wheel-${{ inputs.release }}"
     upload = jobs["generate"]["steps"][-1]["with"]["name"]
-    pattern = next(s["with"]["pattern"] for s in jobs["qualify"]["steps"] if "pattern" in s.get("with", {}))
+    download = next(s["with"] for s in jobs["qualify"]["steps"] if "pattern" in s.get("with", {}))
+    assert download["skip-decompress"] == "true"
+    assert download["path"] == "fpe-release-results"
+    assert "run_release_fpe.py package --report-archives" in _run_commands(jobs["qualify"])
+    pattern = download["pattern"]
     versions = ["0.12.0", "0.13.0", "0.13.0-rc1", "0.13.0--preview"]
     for selected in versions:
         selected_pattern = pattern.replace("${{ inputs.release }}", selected)
@@ -5019,6 +5130,9 @@ def test_nightly_license_matrix_covers_the_smoked_python_versions():
         ("License", "MIT", True),
         ("License", "GPL-3.0-only", False),
         ("License-Expression", "BSD-3-Clause AND ISC", True),
+        ("License-Expression", "BSD-3-Clause AND MIT", True),
+        ("License-Expression", "BSD-3-Clause AND 0BSD AND MIT AND CC0-1.0", True),
+        ("License-Expression", "BSD-3-Clause AND MIT AND GPL-3.0-only", False),
         ("License-Expression", "BSD-3-Clause AND GPL-3.0-only", False),
     ],
 )
@@ -5055,7 +5169,10 @@ def test_python_license_gate_checks_target_environment_before_export(
     tmp_path, monkeypatch, capsys, license_result, manifest_selection
 ):
     manifest = tmp_path / "pyproject.toml"
-    manifest.write_text('[project]\ndependencies = ["prettytable>=3", "wcwidth", "aisim-core==1.0"]\n')
+    manifest.write_text(
+        '[project]\ndependencies = ["prettytable>=3", "wcwidth", "aisim-core==1.0"]\n'
+        '[project.optional-dependencies]\nsearch = ["jax"]\ndev = ["aisim[search]", "pytest"]\n'
+    )
     # A historical source needs only its manifest; the policy/tool lives in
     # the workflow checkout. A missing default detects accidental fallback.
     monkeypatch.setattr(
@@ -5071,7 +5188,7 @@ def test_python_license_gate_checks_target_environment_before_export(
         assert command[0] == python
         if command[1:4] == ["-m", "pip", "install"]:
             requirements = Path(command[command.index("-r") + 1]).read_text().splitlines()
-            assert requirements == ["prettytable>=3", "wcwidth"]
+            assert requirements == ["prettytable>=3", "wcwidth", "jax"]
             assert command[-2:] == ["pip-licenses==5.5.5", "setuptools>=84"]
             assert kwargs["check"]
             return SimpleNamespace(returncode=0)
@@ -6113,72 +6230,46 @@ def test_release_output_checks_embedded_identity_and_scripts(
             release_artifacts.verify_output(output, version, version)
 
 
-def test_performance_jobs_fetch_each_revisions_pinned_data_before_benchmarking():
+def test_performance_jobs_prepare_shared_data_before_benchmarking():
     """Each revision composes its own systems root before timed code runs."""
     prefetch = '/bin/python" scripts/performance/prefetch_op_latency.py'
     simulation = _workflow("simulation-performance.yml")["jobs"]
     for job, consumers, count in (
         (simulation["build"], "check_dynamo_callback.py source dynamo", 1),
         (simulation["compare"], "simulation_perf_gate/run.py", 1),  # one loop over both environments
-        (_workflow("performance.yml")["jobs"]["compare"], "forward_perf_gate/run.py", 2),
     ):
         commands = _run_commands(job)
         assert commands.count(prefetch) == count
         assert commands.rindex(prefetch) < commands.index(consumers)
-
-
-@pytest.mark.parametrize("scenario", ["packaged", "mixed", "same_pin", "different_pins", "missing", "foreign_repo"])
-def test_simulation_perf_prefetch_selects_unique_trusted_pins(tmp_path, scenario):
-    if shutil.which("jq") is None:
-        pytest.skip("simulation pin selection requires jq")
-    job = _workflow("simulation-performance.yml")["jobs"]["op-latency-data"]
-    checkout = next(step for step in job["steps"] if step.get("with", {}).get("path") == "trusted")
-    assert checkout["with"]["ref"] == "main"
-    fetch = next(step for step in job["steps"] if step.get("env", {}).get("HF_TOKEN"))
-    assert fetch["working-directory"] == "trusted"
-    selection = next(step["run"] for step in job["steps"] if step.get("id") == "pins")
-    repo = tmp_path / "evaluated"
-    repo.mkdir()
-    _git(repo, "init", "--quiet")
-    base = _commit_file(repo, "README.md", "packaged\n")
-    data = "python/aisim/src/aisim_core/data"
-    expected = []
-    head = base
-    if scenario != "packaged":
-        (repo / data).mkdir(parents=True)
-        head = _commit_file(repo, f"{data}/default_systems.py", "# downloads a dataset\n")
-        if scenario != "missing":
-            repo_id = "foreign/data" if scenario == "foreign_repo" else "ai-dynamo/aisim-data"
-            first = "a" * 40
-            pin = f"{data}/op_latency_pin.json"
-            head = _commit_file(repo, pin, json.dumps({"repo_id": repo_id, "revision": first}))
-            expected.append(first)
-        if scenario in {"same_pin", "different_pins"}:
-            base = head
-        if scenario == "different_pins":
-            second = "b" * 40
-            head = _commit_file(repo, pin, json.dumps({"repo_id": repo_id, "revision": second}))
-            expected.append(second)
-    output = tmp_path / "output"
-    result = subprocess.run(
-        ["bash", "-euc", selection],
-        cwd=tmp_path,
-        capture_output=True,
-        env={
-            **os.environ,
-            "BASE_SHA": base,
-            "HEAD_SHA": head,
-            "RUNNER_TEMP": str(tmp_path),
-            "GITHUB_OUTPUT": str(output),
-        },
+    forward = _workflow("performance.yml")["jobs"]["compare"]
+    tooling = next(
+        step["with"] for step in forward["steps"] if step.get("with", {}).get("path") == ".operation-data-tooling"
     )
-    if scenario in {"missing", "foreign_repo"}:
-        assert result.returncode != 0
-        assert not output.exists()
-    else:
-        assert result.returncode == 0, result.stderr
-        assert (tmp_path / "simulation-op-latency-pins").read_text().splitlines() == expected
-        assert output.read_text() == f"has-data={str(bool(expected)).lower()}\n"
+    assert tooling["ref"] == "${{ github.sha }}"
+    commands = _run_commands(forward)
+    assert commands.count("compose_systems_root.py --dataset-root") == 1
+    assert commands.index(".operation-data-tooling/scripts/ci/compose_systems_root.py") < commands.index(prefetch)
+    assert commands.rindex(prefetch) < commands.index("forward_perf_gate/run.py")
+    for job in (forward, simulation["compare"]):
+        commands = _run_commands(job)
+        assert 'op_latency_handoff.py receipt "${AISIM_OP_LATENCY_LOCAL}"' in commands
+        assert re.search(r'--output "\$\{RESULTS_DIR\}/(?:provenance/)?operation-data.json"', commands)
+
+
+def test_simulation_perf_binds_both_sides_to_the_trusted_snapshot():
+    jobs = _workflow("simulation-performance.yml")["jobs"]
+    producer = jobs["op-latency-data"]
+    fetch = next(step for step in producer["steps"] if step.get("env", {}).get("HF_TOKEN"))
+    assert fetch["working-directory"] == "trusted"
+    assert '_ensure_tree("ai-dynamo/aisim-data", "main"' in fetch["run"]
+    for consumer in ("build", "compare"):
+        tooling = next(
+            step["with"] for step in jobs[consumer]["steps"] if step.get("with", {}).get("path") == ".wheel-tooling"
+        )
+        assert tooling["ref"] == "${{ github.sha }}" and "scripts/ci" in tooling["sparse-checkout"]
+        commands = _run_commands(jobs[consumer])
+        assert ".wheel-tooling/scripts/ci/op_latency_handoff.py unpack --dataset-root" in commands
+        assert 'echo "AISIM_OP_LATENCY_LOCAL=' in commands
 
 
 def test_standalone_composition_steps_install_the_download_transport():
@@ -6193,7 +6284,9 @@ def test_standalone_composition_steps_install_the_download_transport():
     assert composing
     for run in composing:
         before = run.split("compose_systems_root.py")[0]
-        assert re.search(r"pip install[^\n]*\bhuggingface_hub\b", before), run
+        assert re.search(r"pip install[^\n]*\bhuggingface_hub\b", before) or (
+            '"${HEAD_VENV}/bin/python" -m pip install "${HEAD_DIST}"' in before
+        ), run
 
 
 def _normalized(name: str) -> str:

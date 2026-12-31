@@ -6,6 +6,13 @@ The FPM resource Pod, LeaderWorkerSet, or PodCliqueSet deliberately does not
 launch an engine. It reserves the same infrastructure as the normal vLLM
 worker and stays alive while a collector stages the generated ``fpm_env.sh``
 and ``run.sh`` into it.
+
+A cell is rendered in one of two ways. Without a launch description the
+target reads a vLLM worker's argv (the argv path). With one
+(``aisim.fpm_contract.FpmLaunchSpec``) the self-benchmark backend has declared
+the engine command, the layout and the lifecycle itself, and the target only
+places the cell: it reserves the infrastructure of that backend's worker and
+reads no engine flag (the declared path).
 """
 
 from __future__ import annotations
@@ -18,14 +25,20 @@ from typing import Any
 
 from aisim.fpm_contract import (
     FPM_BARRIER_TIMEOUT_ENV,
+    FPM_BENCHMARK_MODES,
+    FPM_DISCOVERY_ENV,
     FPM_ENGINE_BENCHMARK_OUTPUT_ENV,
     FPM_ENV_EXPORTED_VARS,
     FPM_ENV_FILENAME,
+    FPM_EXITS_WHEN_DONE_ENV,
+    FPM_LAUNCH_ENV_VARS,
     FPM_MANIFEST_FILENAME,
     FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSIONS,
     FPM_RESOLVED_CONFIG_TEMPLATE,
     FPM_RESULTS_DIR,
     FPM_RUN_SCRIPT_FILENAME,
+    FpmLaunchSpec,
+    fpm_result_schema_version_text,
     fpm_validate_benchmark_output_path,
     fpm_validate_resolved_config_path,
 )
@@ -36,7 +49,15 @@ from .k8s_builder import build_dgd
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MISSING = object()
 _NODE_RANK_SENTINEL = "__FPM_NODE_RANK__"
-_FPM_BENCHMARK_MODES = ("agg", "prefill", "decode")
+_FPM_BENCHMARK_MODES = FPM_BENCHMARK_MODES
+# Why a request for one of these backends takes no launch description.
+_NO_DECLARED_LAUNCH = {
+    "vllm": "a vLLM cell is rendered from the worker's argv and takes no launch description",
+    "trtllm": (
+        "a TRT-LLM worker takes its engine configuration from a YAML file that the worker script writes or a "
+        "ConfigMap mounts, and this target keeps neither"
+    ),
+}
 _FPM_ORCHESTRATORS = frozenset({"lws", "grove"})
 _FPM_OWNED_ORCHESTRATION_FLAGS = frozenset(
     {
@@ -59,6 +80,8 @@ def build_fpm_artifacts(
     backend: str,
     resolved_facts: Any = None,
     param_values: dict[str, Any] | None = None,
+    *,
+    launch: FpmLaunchSpec | None = None,
 ) -> dict[str, str]:
     """Return the contract artifact trio for one FPM cell.
 
@@ -68,8 +91,14 @@ def build_fpm_artifacts(
     render fact through ``fpm_env.sh`` (exactly the contract's
     ``FPM_ENV_EXPORTED_VARS``), and moves every concrete environment variable
     and the engine command into ``run.sh``, which only launches the engine.
+
+    ``launch`` is the launch description of a self-benchmark backend. With
+    one, the target accepts the backend it names and renders the declared
+    path (:func:`_build_declared_artifacts`), whose ``fpm_env.sh`` also
+    exports the contract's ``FPM_LAUNCH_ENV_VARS``. Without one it renders a
+    vLLM cell from the worker's argv, and every other backend is refused.
     """
-    if backend != "vllm":
+    if launch is None and backend != "vllm":
         raise ValueError("FPM V1 supports only the vllm backend")
 
     dyn_config = context.get("DynConfig") or {}
@@ -81,6 +110,9 @@ def build_fpm_artifacts(
     if unsupported_dyn_features:
         fields = ", ".join(f"DynConfig.{key}" for key in unsupported_dyn_features)
         raise ValueError(f"FPM V1 does not support router or planner configuration: {fields}")
+
+    if launch is not None:
+        return _build_declared_artifacts(context, backend, launch, resolved_facts, param_values)
 
     extra_cli_args = _extract_extra_cli_args(param_values)
     _reject_owned_orchestration_args(extra_cli_args)
@@ -133,6 +165,119 @@ def build_fpm_artifacts(
         topology,
         preserve_compute_domain=preserve_compute_domain,
     )
+
+    return {
+        FPM_MANIFEST_FILENAME: "---\n".join(_dump_k8s_yaml(document) for document in resource_documents),
+        FPM_ENV_FILENAME: env_script,
+        FPM_RUN_SCRIPT_FILENAME: run_script,
+    }
+
+
+def _build_declared_artifacts(
+    context: dict[str, Any],
+    backend: str,
+    launch: FpmLaunchSpec,
+    resolved_facts: Any,
+    param_values: dict[str, Any] | None,
+) -> dict[str, str]:
+    """Return the artifact trio for a cell whose backend declared its launch.
+
+    The infrastructure comes from the backend's own worker, as on the argv
+    path. Everything the argv path reads from vLLM flags comes from ``launch``
+    instead, and no engine flag is parsed, added or changed: the declared
+    command is the whole command, so the backend that declares it owns every
+    engine-specific fix. Of the variables that the argv path sets for its
+    engine, ``run.sh`` keeps the FlashInfer cubin folder alone: the output
+    path, the dataset cache folder and the worker id are the backend's to
+    give a declared command.
+    """
+    if not isinstance(launch, FpmLaunchSpec):
+        raise TypeError("launch must be an aisim.fpm_contract.FpmLaunchSpec")
+    if launch.backend != backend:
+        reason = _NO_DECLARED_LAUNCH.get(backend)
+        raise ValueError(
+            f"The launch description is for backend {launch.backend!r}, not for {backend!r}"
+            + (f": {reason}" if reason else "")
+        )
+    if _extract_extra_cli_args(param_values):
+        raise ValueError(
+            "params.agg.extra_cli_args is not accepted with a launch description: "
+            "the declared engine_command is the whole command"
+        )
+
+    worker, compute_domain = _build_worker(context, backend, resolved_facts, declared=True)
+    main_container = _require_main_container(worker)
+
+    # One node only: the collection runtime has no multi-node form for an
+    # engine that is not started through Dynamo, and the declared command is
+    # written as it is, without per-node flags.
+    # The argv path's multinode guard (_force_disable_allreduce_fusion) is not
+    # applied to a declared command: its fix is a vLLM flag. A backend that
+    # declares a vLLM command must apply that fix itself before more than one
+    # node is allowed here.
+    # FpmLaunchSpec itself refuses several nodes only when discovery is
+    # "none".
+    if worker.multinode is not None or launch.layout.nodes != 1:
+        raise ValueError(
+            "FPM renders a declared launch on one node only: "
+            f"layout.nodes={launch.layout.nodes}, worker multinode={worker.multinode!r}"
+        )
+    # The worker's GPU limit is the backend rule's own product of the sizes in
+    # the request, so this compares the declared layout with the request the
+    # infrastructure was built from. No engine flag is read for it. The limit
+    # is that of one Pod and the layout's count that of all nodes; they are
+    # the same number here because the cell is on one node.
+    gpus = _worker_gpu_limit(worker.resources)
+    layout = launch.layout
+    if layout.total_gpus != gpus:
+        raise ValueError(
+            "The declared layout does not match the worker's GPU limit: "
+            f"tp({layout.tp}) * pp({layout.pp}) * dp({layout.dp}) * cp({layout.cp}) != gpus({gpus})"
+        )
+
+    env, barrier_timeout_override = _collect_concrete_env(worker, main_container, declared=True)
+    # The engine-side name of the output path is not added to the environment
+    # of a declared launch: the backend that declares the command gives its
+    # engine the path itself. A worker environment that holds the name must
+    # hold the declared path, because an engine that honours the name would
+    # otherwise write where the collection runtime does not wait.
+    engine_output_path = _last_env_value(env, FPM_ENGINE_BENCHMARK_OUTPUT_ENV)
+    if engine_output_path is not None and engine_output_path != launch.output_path:
+        raise ValueError(
+            f"{FPM_ENGINE_BENCHMARK_OUTPUT_ENV} and the launch description's output_path must be the same path"
+        )
+
+    # The keys of the argv path's topology, for the helpers both paths share.
+    topology = {
+        "node_count": 1,
+        "total_gpus": gpus,
+        "gpus_per_node": gpus,
+        "tensor_parallel_size": layout.tp,
+        "pipeline_parallel_size": layout.pp,
+        "data_parallel_size": layout.dp,
+        "local_data_parallel_size": layout.dp,
+    }
+    env_script = _render_env_script(
+        launch.phase,
+        launch.output_path,
+        launch.wait_timeout_seconds,
+        topology,
+        barrier_timeout_override=barrier_timeout_override,
+        launch=launch,
+    )
+    run_script = _render_run_script(list(launch.engine_command), env, declared=True)
+    workload = _lower_worker_to_resource(
+        context,
+        worker,
+        main_container,
+        topology,
+        orchestrator=_fpm_orchestrator(context),
+        compute_domain=compute_domain,
+        preserve_compute_domain=False,
+        efa_resource_name=_efa_resource_name(resolved_facts),
+        drop_working_dir=True,
+    )
+    resource_documents = _resource_documents(workload, compute_domain, topology, preserve_compute_domain=False)
 
     return {
         FPM_MANIFEST_FILENAME: "---\n".join(_dump_k8s_yaml(document) for document in resource_documents),
@@ -213,6 +358,8 @@ def _build_worker(
     context: dict[str, Any],
     backend: str,
     resolved_facts: Any,
+    *,
+    declared: bool = False,
 ) -> tuple[DGDService, ComputeDomainDoc | None]:
     docs = build_dgd(context, backend, resolved_facts=resolved_facts)
     dgd_docs = [doc for doc in docs if isinstance(doc, DGD)]
@@ -223,7 +370,13 @@ def _build_worker(
         raise ValueError("FPM V1 supports at most one ComputeDomain document")
 
     workers = [(name, service) for name, service in dgd_docs[0].services.items() if service.component_type == "worker"]
-    if len(workers) != 1 or workers[0][0] != "VllmWorker":
+    if declared:
+        # A declared launch takes the backend's single worker whatever the
+        # DGD builder names it.
+        if len(workers) != 1:
+            names = ", ".join(name for name, _ in workers) or "none"
+            raise ValueError(f"FPM requires exactly one aggregated worker for a declared launch, found: {names}")
+    elif len(workers) != 1 or workers[0][0] != "VllmWorker":
         raise ValueError("FPM V1 requires exactly one aggregated VllmWorker")
 
     worker = workers[0][1]
@@ -399,6 +552,8 @@ def _require_main_container(worker: DGDService) -> MainContainer:
 def _collect_concrete_env(
     worker: DGDService,
     main_container: MainContainer,
+    *,
+    declared: bool = False,
 ) -> tuple[list[tuple[str, str]], str | None]:
     # build_dgd sets the operator-only envFromSecret="hf-token-secret" on
     # every vLLM worker. FPM V1 intentionally accepts only concrete values:
@@ -406,6 +561,9 @@ def _collect_concrete_env(
     # built-in marker would make every FPM render fail.
     resolved: list[tuple[str, str]] = []
     barrier_timeout_override: str | None = None
+    # A declared launch also exports its lifecycle names through fpm_env.sh,
+    # so they are reserved for it the same way.
+    reserved = FPM_ENV_EXPORTED_VARS + FPM_LAUNCH_ENV_VARS if declared else FPM_ENV_EXPORTED_VARS
     entries = list(worker.envs or []) + list(main_container.env or [])
     for entry in entries:
         if not isinstance(entry, dict):
@@ -416,7 +574,7 @@ def _collect_concrete_env(
         name = entry.get("name")
         if not isinstance(name, str) or not _ENV_NAME_RE.fullmatch(name):
             raise ValueError(f"Invalid shell environment variable name: {name!r}")
-        if name in FPM_ENV_EXPORTED_VARS:
+        if name in reserved:
             # An export in run.sh would shadow the fpm_env.sh contract value
             # for the engine while the collection runtime keeps the original,
             # splitting the engine's flags from the gate's expectations.
@@ -527,24 +685,35 @@ def _render_env_script(
     topology: dict[str, int],
     *,
     barrier_timeout_override: str | None = None,
+    launch: FpmLaunchSpec | None = None,
 ) -> str:
+    if launch is None:
+        result_schema_versions = fpm_result_schema_version_text(FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSIONS)
+        exported = "# variables listed in fpm_contract.FPM_ENV_EXPORTED_VARS."
+    else:
+        result_schema_versions = fpm_result_schema_version_text(launch.result_schema_versions)
+        exported = "# variables listed in fpm_contract.FPM_ENV_EXPORTED_VARS and FPM_LAUNCH_ENV_VARS."
     lines = [
         "#!/usr/bin/env bash",
         "# Rendered by the Generator FPM target. Sourced (not executed) by both the",
         "# collector's in-pod runtime and the generated run.sh. Exports exactly the",
-        "# variables listed in fpm_contract.FPM_ENV_EXPORTED_VARS.",
+        exported,
         f"export FPM_NODE_COUNT={topology['node_count']}",
         f"export FPM_DATA_PARALLEL_SIZE={topology['data_parallel_size']}",
         f"export FPM_LOCAL_DATA_PARALLEL_SIZE={topology['local_data_parallel_size']}",
         f"export FPM_BENCHMARK_MODE={shlex.quote(benchmark_mode)}",
         f"export FPM_BENCHMARK_OUTPUT_PATH={shlex.quote(benchmark_output_path)}",
         f"export FPM_WAIT_TIMEOUT_SECONDS={wait_timeout_seconds}",
-        f"export FPM_RESULT_SCHEMA_VERSION={','.join(map(str, sorted(FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSIONS)))}",
+        f"export FPM_RESULT_SCHEMA_VERSION={result_schema_versions}",
     ]
     if barrier_timeout_override is not None:
         # Operator tunable consumed by the collection runtime's DP barrier;
         # it travels here (not run.sh) because the runtime sources this file.
         lines.append(f"export {FPM_BARRIER_TIMEOUT_ENV}={shlex.quote(barrier_timeout_override)}")
+    if launch is not None:
+        # Lifecycle of a declared launch.
+        lines.append(f"export {FPM_EXITS_WHEN_DONE_ENV}={'1' if launch.exits_when_done else '0'}")
+        lines.append(f"export {FPM_DISCOVERY_ENV}={shlex.quote(launch.discovery)}")
     lines += [
         "",
         "if (( FPM_NODE_COUNT > 1 )); then",
@@ -588,6 +757,8 @@ def _render_env_script(
 def _render_run_script(
     command: list[str],
     env: list[tuple[str, str]],
+    *,
+    declared: bool = False,
 ) -> str:
     lines = [
         "#!/usr/bin/env bash",
@@ -636,51 +807,69 @@ def _render_run_script(
             "  fi",
             "fi",
             "",
-            "# The engine caches the decode KV warm-up dataset in",
-            "# DYN_BENCH_KV_WARMUP_CACHE_DIR, defaulting to",
-            "# os.path.abspath(HF_HOME/../fpm_datasets); dirname is the same lexical",
-            "# parent, so a symlinked HF_HOME is probed at the engine's path. On a",
-            "# read-only shared model cache that default cannot be created, warm-up is",
-            "# skipped as dataset_unavailable, and readiness rejects warm-required",
-            "# strategies. Apply the same scratch fallback; an explicit",
-            "# DYN_BENCH_KV_WARMUP_CACHE_DIR always wins.",
-            'if [[ -z "${DYN_BENCH_KV_WARMUP_CACHE_DIR:-}" && -n "${HF_HOME:-}" ]]; then',
-            '  if ! _fpm_writable_dir "$(dirname -- "${HF_HOME%/}")/fpm_datasets"; then',
-            '    DYN_BENCH_KV_WARMUP_CACHE_DIR="$(_fpm_scratch_dir fpm_datasets)" ||',
-            '      { echo "run.sh: no writable directory for the KV warm-up dataset" >&2; exit 2; }',
-            "    export DYN_BENCH_KV_WARMUP_CACHE_DIR",
-            '    echo "run.sh: fpm_datasets next to HF_HOME is not writable; caching the KV warm-up'
-            ' dataset in $DYN_BENCH_KV_WARMUP_CACHE_DIR (not reused across runs)." >&2',
-            "  fi",
-            "fi",
         ]
     )
+    if not declared:
+        # The cache folder of the KV warm-up dataset and the worker id are
+        # variables that the engine of the argv path reads. A declared command
+        # is started with the worker's environment alone: the backend that
+        # declares it gives its engine the dataset folder and the label
+        # itself, so neither is written for it.
+        lines.extend(
+            [
+                "# The engine caches the decode KV warm-up dataset in",
+                "# DYN_BENCH_KV_WARMUP_CACHE_DIR, defaulting to",
+                "# os.path.abspath(HF_HOME/../fpm_datasets); dirname is the same lexical",
+                "# parent, so a symlinked HF_HOME is probed at the engine's path. On a",
+                "# read-only shared model cache that default cannot be created, warm-up is",
+                "# skipped as dataset_unavailable, and readiness rejects warm-required",
+                "# strategies. Apply the same scratch fallback; an explicit",
+                "# DYN_BENCH_KV_WARMUP_CACHE_DIR always wins.",
+                'if [[ -z "${DYN_BENCH_KV_WARMUP_CACHE_DIR:-}" && -n "${HF_HOME:-}" ]]; then',
+                '  if ! _fpm_writable_dir "$(dirname -- "${HF_HOME%/}")/fpm_datasets"; then',
+                '    DYN_BENCH_KV_WARMUP_CACHE_DIR="$(_fpm_scratch_dir fpm_datasets)" ||',
+                '      { echo "run.sh: no writable directory for the KV warm-up dataset" >&2; exit 2; }',
+                "    export DYN_BENCH_KV_WARMUP_CACHE_DIR",
+                '    echo "run.sh: fpm_datasets next to HF_HOME is not writable; caching the KV warm-up'
+                ' dataset in $DYN_BENCH_KV_WARMUP_CACHE_DIR (not reused across runs)." >&2',
+                "  fi",
+                "fi",
+                "",
+                'export DYN_FPM_WORKER_ID="${DYN_FPM_WORKER_ID:-${FPM_RUN_ID:-fpm}-node${FPM_NODE_RANK}}"',
+            ]
+        )
+    lines.append(f"engine_command=({' '.join(shlex.quote(token) for token in command)})")
+    if not declared:
+        # Engine flag fixes of the argv path: the node rank placeholder of
+        # --dump-config-to and vLLM's multi-node flags. A declared command is
+        # launched exactly as declared, so neither is written for it.
+        lines.extend(
+            [
+                'for index in "${!engine_command[@]}"; do',
+                f'  engine_command[$index]="${{engine_command[$index]//{_NODE_RANK_SENTINEL}/$FPM_NODE_RANK}}"',
+                "done",
+                "",
+                "if (( FPM_NODE_COUNT > 1 )); then",
+                "  if (( FPM_DATA_PARALLEL_SIZE > 1 )); then",
+                '    engine_command+=(--data-parallel-size-local "$FPM_LOCAL_DATA_PARALLEL_SIZE")',
+                '    engine_command+=(--data-parallel-start-rank "$((FPM_NODE_RANK * FPM_LOCAL_DATA_PARALLEL_SIZE))")',
+                '    engine_command+=(--data-parallel-address "$FPM_MASTER_ADDR" --data-parallel-rpc-port 29510)',
+                "    engine_command+=(--data-parallel-hybrid-lb)",
+                "  else",
+                '    engine_command+=(--nnodes "$FPM_NODE_COUNT" --node-rank "$FPM_NODE_RANK")',
+                '    engine_command+=(--master-addr "$FPM_MASTER_ADDR" --master-port 29500)',
+                "    if (( FPM_NODE_RANK > 0 )); then",
+                "      # Headless followers never write results; classifying their exit",
+                "      # against the leader's teardown belongs to the collector runtime.",
+                "      engine_command+=(--headless)",
+                "    fi",
+                "  fi",
+                "fi",
+            ]
+        )
 
     lines.extend(
         [
-            "",
-            'export DYN_FPM_WORKER_ID="${DYN_FPM_WORKER_ID:-${FPM_RUN_ID:-fpm}-node${FPM_NODE_RANK}}"',
-            f"engine_command=({' '.join(shlex.quote(token) for token in command)})",
-            'for index in "${!engine_command[@]}"; do',
-            f'  engine_command[$index]="${{engine_command[$index]//{_NODE_RANK_SENTINEL}/$FPM_NODE_RANK}}"',
-            "done",
-            "",
-            "if (( FPM_NODE_COUNT > 1 )); then",
-            "  if (( FPM_DATA_PARALLEL_SIZE > 1 )); then",
-            '    engine_command+=(--data-parallel-size-local "$FPM_LOCAL_DATA_PARALLEL_SIZE")',
-            '    engine_command+=(--data-parallel-start-rank "$((FPM_NODE_RANK * FPM_LOCAL_DATA_PARALLEL_SIZE))")',
-            '    engine_command+=(--data-parallel-address "$FPM_MASTER_ADDR" --data-parallel-rpc-port 29510)',
-            "    engine_command+=(--data-parallel-hybrid-lb)",
-            "  else",
-            '    engine_command+=(--nnodes "$FPM_NODE_COUNT" --node-rank "$FPM_NODE_RANK")',
-            '    engine_command+=(--master-addr "$FPM_MASTER_ADDR" --master-port 29500)',
-            "    if (( FPM_NODE_RANK > 0 )); then",
-            "      # Headless followers never write results; classifying their exit",
-            "      # against the leader's teardown belongs to the collector runtime.",
-            "      engine_command+=(--headless)",
-            "    fi",
-            "  fi",
-            "fi",
             "",
             "# Multinode transport profiles rewrite PATH to load the fabric-patched",
             "# libfabric first; a profile that drops /usr/local/cuda/bin silently",
@@ -715,6 +904,7 @@ def _lower_worker_to_resource(
     compute_domain: ComputeDomainDoc | None,
     preserve_compute_domain: bool,
     efa_resource_name: str | None,
+    drop_working_dir: bool = False,
 ) -> dict[str, Any]:
     k8s = context.get("K8sConfig") or {}
     if not isinstance(k8s, dict):
@@ -732,6 +922,7 @@ def _lower_worker_to_resource(
         compute_domain_name=compute_domain_channel,
         preserve_compute_domain=preserve_compute_domain,
         efa_resource_name=efa_resource_name,
+        drop_working_dir=drop_working_dir,
     )
     metadata = _resource_metadata(context)
     if topology["node_count"] == 1:
@@ -871,6 +1062,7 @@ def _lower_worker_pod_spec(
     compute_domain_name: str | None = None,
     preserve_compute_domain: bool = False,
     efa_resource_name: str | None = None,
+    drop_working_dir: bool = False,
 ) -> dict[str, Any]:
     extra_pod_spec = worker.extra_pod_spec
     if extra_pod_spec is None:
@@ -898,6 +1090,13 @@ def _lower_worker_pod_spec(
         "resources",
     ):
         container.pop(key, None)
+    if drop_working_dir:
+        # The worker's directory is a path of the image its DGD worker was
+        # written for; a declared command runs in whatever image the request
+        # names and is started by the staged run.sh, so the Pod keeps the
+        # image's own working directory. A workingDir the request sets
+        # through K8sConfig.worker_extra_pod_spec is dropped as well.
+        container.pop("workingDir", None)
     if not container.get("image"):
         raise ValueError("The resolved vLLM worker has no container image")
 

@@ -446,15 +446,16 @@ decode. Here, $B_p$ and $B_d$ count requests, $Q_p$ counts new
 prefill tokens, and $K_p$ and $K_d$ sum past KV lengths. The rank's estimate is
 
 $$
-\widehat\tau_{\mathrm{mix}}=T_p(B_p,Q_p,K_p)+\Delta T_d,\qquad
+\widehat\tau_{\mathrm{mix}}=T_p(B_p,Q_p+B_d,K_p)+\Delta T_d,\qquad
 \Delta T_d=\bigl[T_d(B_d,K_d)-T_0(B_d;K_d)\bigr]_+,
 $$
 
 where $[u]_+=\max(u,0)$. The prefill and decode estimates are $T_p$ and $T_d$;
 $T_0$ is the decode baseline from the measured curves used by that query.
-The composition treats this baseline as already represented by the prefill
-estimate and adds the remaining nonnegative decode cost. For example, 2 ms
-prefill, 3 ms decode and a 1 ms baseline give a 4 ms mixed estimate.
+The prefill lookup includes one token per decode request, so it already
+represents this baseline; the composition adds the remaining nonnegative decode
+cost. For example, 2 ms prefill at $Q_p+B_d$ tokens, 3 ms decode and a 1 ms
+baseline give a 4 ms mixed estimate.
 
 This is an empirical approximation. The baseline comes from the curves'
 minimum measured KV coordinates, not an assumed empty pass. Native

@@ -19,7 +19,15 @@ from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 from .capacity import resolve_model_context_length
 from .config.cli import CorePredictionConfig, CoreRecommendationConfig
 from .config.common import ENGINE_MODEL_CONTROL_FIELDS
-from .config.engine import PREFILL_INTERVAL_FIELDS, MtpDepthSearch, StateCacheConfig, is_afd_worker, resolve_block_size
+from .config.engine import (
+    PREFILL_INTERVAL_FIELDS,
+    MtpDepthSearch,
+    StateCacheConfig,
+    accepted_draft_tokens,
+    draft_depths,
+    is_afd_worker,
+    resolve_block_size,
+)
 from .config.traffic import TrafficPredictionConfig
 from .config_adapter import (
     CompiledSweepProvider,
@@ -344,8 +352,7 @@ def recommendation_to_sweeper(
             if name in engine and name in config.engine.model_fields_set
         }
     )
-    if engine.get("nextn"):
-        search_space["aic_nextn"] = engine["nextn"]
+    search_space.update(_draft_depth_search_space(config.engine))
     search_space["role_estimator_controls"] = {
         ("agg" if role == "aggregated" else role): {
             name: deepcopy(raw.get("timing", {})[name])
@@ -456,6 +463,25 @@ def recommendation_to_sweeper(
     )
 
 
+def _draft_depth_search_space(engine: Any) -> dict[str, Any]:
+    """Lower ``engine.nextn`` and ``engine.nextn_accepted``, fixed or as a search domain.
+
+    ``aic_nextn`` and ``nextn_accepted`` carry the deepest depth, at which the
+    Sweeper enumerates the parallel shapes that fit before a candidate is drawn.
+    A domain adds the choices and the acceptance of each.
+    """
+    depths = draft_depths(engine.nextn)
+    deepest = max(depths)
+    if not deepest:
+        return {}
+    accepted = {depth: accepted_draft_tokens(engine.nextn_accepted, depth) for depth in depths if depth}
+    lowered: dict[str, Any] = {"aic_nextn": deepest, "nextn_accepted": accepted[deepest]}
+    if len(depths) > 1:
+        lowered["aic_nextn_choices"] = depths
+        lowered["nextn_accepted_by_nextn"] = accepted
+    return lowered
+
+
 def _choices(value: Any, *, default: list[Any]) -> list[Any]:
     if value is None:
         return list(default)
@@ -520,6 +546,9 @@ def _role_search_space(
         scheduler = raw.get("scheduler") or {}
         if not isinstance(scheduler, dict):
             raise ValueError(f"engine.workers.{public_role}.scheduler must be a mapping")
+        if scheduler.get("session_affinity"):
+            # EngineRecommendationConfig requires one value for both pools of a disaggregated pair.
+            result["agg_session_affinity" if legacy_role == "agg" else "disagg_session_affinity"] = True
         if legacy_role == "agg":
             intervals = {field: scheduler[field] for field in PREFILL_INTERVAL_FIELDS.values() if field in scheduler}
             if intervals:
@@ -907,16 +936,23 @@ def _recommendation_workload(raw: dict[str, Any] | None) -> dict[str, Any]:
                 field="arrival_speedup_ratio",
                 integer=False,
             )
-            if load.get("agentic_lanes") is not None:
-                result["agentic_lanes"] = load["agentic_lanes"]
+            if (lanes := load.get("agentic_lanes")) is not None:
+                if isinstance(lanes, dict) and "per_attention_rank" in lanes:
+                    lanes = lanes["per_attention_rank"]
+                    result["scale_agentic_lanes_by_attention_dp"] = True
+                _configure_load_domain(result, lanes, field="agentic_lanes", integer=True)
             if load.get("agentic_snapshot") is not None:
                 result["agentic_snapshot"] = deepcopy(load["agentic_snapshot"])
             if load.get("agentic_warmup"):
                 result["agentic_warmup"] = True
+            if load.get("agentic_warmup_requests_per_lane") is not None:
+                result["agentic_warmup_requests_per_lane"] = load["agentic_warmup_requests_per_lane"]
             if load.get("agentic_warmup_policy", "repeated_prefixes") != "repeated_prefixes":
                 result["agentic_warmup_policy"] = load["agentic_warmup_policy"]
             if load.get("agentic_profile") is not None:
                 result["agentic_profile"] = deepcopy(load["agentic_profile"])
+            if load.get("ignore_trace_delays") is True:
+                result["ignore_trace_delays"] = True
         if isinstance(stop, dict) and stop.get("max_virtual_time_seconds") is not None:
             result["max_sim_time_ms"] = 1_000.0 * float(stop["max_virtual_time_seconds"])
         return result
@@ -1020,6 +1056,8 @@ def _goal(config: CoreRecommendationConfig) -> dict[str, Any]:
         "target": target,
         "strict_sla": config.optimization.strict_sla,
     }
+    if config.optimization.pareto_objectives is not None:
+        payload["pareto_objectives"] = list(config.optimization.pareto_objectives)
     if config.optimization.constraints.metrics:
         payload["metric_constraints"] = [c.model_dump(mode="json") for c in config.optimization.constraints.metrics]
     if config.optimization.constraints.min_goodput_rps is not None:
@@ -1224,6 +1262,7 @@ def _candidate_prediction(
             "scheduler": {
                 "max_batched_tokens": sample[f"{role}_max_num_batched_tokens"],
                 "max_sequences": sample[f"{role}_max_num_seqs"],
+                **({"session_affinity": True} if sample.get("session_affinity") else {}),
                 **{
                     field: sample[field]
                     for field in PREFILL_INTERVAL_FIELDS.values()
@@ -1307,17 +1346,24 @@ def _candidate_traffic(raw: dict[str, Any] | None, sample: dict[str, Any]) -> di
         "sessions_per_second",
         "fraction",
         "speedup",
+        "agentic_lanes",
     ):
         value = load.get(name)
         if isinstance(value, dict):
+            if set(value) == {"range"} and value["range"]["min"] == value["range"]["max"]:
+                load[name] = value["range"]["min"]
+                continue
             internal = {
                 "concurrency": "concurrency",
                 "requests_per_second": "request_rate",
                 "sessions_per_second": "request_rate",
                 "speedup": "arrival_speedup_ratio",
+                "agentic_lanes": "agentic_lanes",
             }.get(name)
             if internal is not None and sample.get(internal) is not None:
                 load[name] = sample[internal]
             else:
                 raise ValueError(f"candidate did not materialize traffic.load.{name}")
+    if "agentic_lanes_per_rank" in sample:
+        load["agentic_lanes_per_rank"] = sample["agentic_lanes_per_rank"]
     return traffic

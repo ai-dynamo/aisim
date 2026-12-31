@@ -582,6 +582,9 @@ pub struct FpmInterpolationConfig {
     /// External parquet and its same-stem metadata sidecar.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fpm_parquet_path: Option<PathBuf>,
+    /// Requested TGP cap in watts per GPU for direct whole-forward lookups.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tgp_cap_w: Option<f64>,
     /// Record bounded query coverage on the returned canonical model.
     /// Requires explicit direct FPM with fallback denied.
     #[serde(skip_serializing_if = "is_false")]

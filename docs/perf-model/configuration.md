@@ -140,7 +140,7 @@ Every AFD pool carries its role and a typed source layer plan. See
 [AFD execution plans](../sweeper/afd-topology.md#performance-model) for ownership
 and [AFD configuration](../replay/engine/analytical.md#afd) for public YAML.
 
-The canonical configuration also carries quantization overrides and `attention_backend`, `moe_backend`, `moe_kernel_source` (default absent), `enable_eplb` (default `false`), and `wideep_num_slots` (default absent). These controls reach model construction, KV memory sizing, and replay provenance. EPLB/slots and nondefault MoE backend or kernel-source selection require an MoE model. Collected FPM interpolation cannot represent EPLB, slots, MoE backend, or kernel-source overrides; it rejects an explicit incompatible request and is skipped during automatic selection for those identities.
+The canonical configuration also carries quantization overrides and `attention_backend`, `moe_backend`, `moe_kernel_source` (default absent), `enable_eplb` (default `false`), `wideep_num_slots` (default absent), the SGLang [linear-attention kernel lanes](#linear-attention-kernel-lanes), and the SGLang [prefill CUDA graph backend](../replay/engine/README.md#prefill-cuda-graph-backend) `cuda_graph_backend_prefill` (`breakable`, `full` or `disabled`; default absent, which is unknown and never resolved). These controls reach model construction, KV memory sizing, and replay provenance. EPLB/slots and nondefault MoE backend or kernel-source selection require an MoE model. Collected FPM interpolation cannot represent EPLB, slots, MoE backend, or kernel-source overrides; it rejects an explicit incompatible request and is skipped during automatic selection for those identities.
 
 `encoder_parallel` (default absent) compiles a VL model's vision tower in the given layout, `tp` (sharded over the tensor-parallel group) or `dp` (replicated, images split across ranks), so the estimator can price encoder calls. It requires a model with a vision encoder, is omitted from the serialized payload when unset, and is part of the estimator identity, cache keys and provenance. Llama 4 rejects `dp`.
 
@@ -160,6 +160,144 @@ planner integration.
 simulator workload assumption, supplied separately by the unified CLI as
 `engine.nextn_accepted`; they do not tune the estimator.
 
+#### Linear-attention kernel lanes
+
+Four more engine-wide controls select the SGLang kernel lanes of Gated DeltaNet
+(GDN) linear-attention layers and how MTP verifies them:
+
+| Field | Default | Behavior |
+|---|---|---|
+| `linear_attention_prefill_backend` | absent | SGLang `--linear-attn-prefill-backend`: `triton` or `flashinfer` for the context scan of every GDN layer. Absent resolves SGLang's default lane (below). |
+| `linear_attention_decode_backend` | absent | SGLang `--linear-attn-decode-backend`: `triton` or `flashinfer` for the decode recurrence. An unset verify lane follows it (see the verify controls below). Absent resolves SGLang's default lane. |
+| `linear_attention_verify_backend` | absent | SGLang `--linear-attn-verify-backend`: `triton` or `flashinfer` for MTP target verification. Absent keeps SGLang's default, which follows the decode lane: FlashInfer after a FlashInfer decode, Triton otherwise. AISim never stores the resolved value. SGLang's KDA-only `nv_cutedsl` is rejected. |
+| `linear_attention_replayssm_spec` | `false` | SGLang `--enable-linear-replayssm-spec`: ReplaySSM verification, which folds each accepted draft window into the recurrent state instead of snapshotting the state per draft token. It replaces the verify recurrence whatever `linear_attention_verify_backend` says. |
+
+All four are omitted from the serialized configuration when unset (`false` for
+`linear_attention_replayssm_spec`) and round-trip through saved configurations.
+An explicit value requires `backend: sglang` and a model with GDN layers (the
+Qwen3.5 family, including Qwen3.8-Flash-Next). Another backend, a model without
+GDN layers (dense models, Mamba2 models such as Nemotron-H, KDA models such as
+Kimi-K3), whole-forward FPM (`fpm_interpolation`, an `fpm_profile`, the legacy
+`forward_model: fpm`) and AFD reject it as invalid configuration. Collected FPM
+data does not record the GDN lane or the verify method, so automatic estimator
+selection skips FPM interpolation when any of these fields is set.
+
+Unset, AISim resolves SGLang v0.5.23's defaults from the system and the model:
+
+- **Prefill**: FlashInfer from SGLang 0.5.21 on, when the SM major version is 9
+  or 10, `linear_key_head_dim` and `linear_value_head_dim` are both 128, and
+  either SM9 with a `float32` SSM state (`mamba_ssm_dtype`) and a chunked
+  prefill size of at most 32768 tokens, or SM10 with a `bfloat16` state and a
+  chunk of at most 8192 tokens. Triton otherwise, and always before 0.5.21.
+  AISim does not know a deployment's `--chunked-prefill-size`, so it assumes the
+  default SGLang derives from GPU memory (`gpu.mem_capacity`): 2048 tokens below
+  20 GiB, 4096 below 60 GiB, 8192 below 160 GiB (H100, H200) and 16384 from
+  160 GiB (B200, B300, GB200, GB300). Every such default is within SM9's
+  bound, so only SM10 depends on it. AISim does not divide the default by the
+  attention-DP size as SGLang does, and a replay's `max_batched_tokens` (sent
+  to the engine as `sglang.chunked_prefill_size`) does not feed it either. It
+  also assumes CUDA 13 or later on SM10, which SGLang requires for this lane.
+  With the bundled `float32` Qwen3.5 configurations, Hopper therefore prefills
+  on FlashInfer and Blackwell on Triton. Set the field when a deployment
+  differs, for example an SM10 deployment with attention DP or an explicit
+  `--chunked-prefill-size`. An SM10 system without `gpu.mem_capacity` must set
+  it when a `bfloat16` state makes the chunk size decide the lane.
+- **Decode**: FlashInfer on SM major 10 with a `bfloat16` state, Triton
+  otherwise. SGLang's decode default, and its refusal of an explicit FlashInfer
+  decode below, compare the `--mamba-ssm-dtype` server flag (default unset),
+  not the model config. AISim uses the model's resolved `mamba_ssm_dtype`, so it
+  assumes the deployment passes `--mamba-ssm-dtype` matching the config, as the
+  InferenceX recipes do. A config that declares `bfloat16` but is served
+  without the flag decodes on Triton in SGLang; model it with
+  `linear_attention_decode_backend: triton`.
+
+An explicit value forces that lane. As in SGLang, an explicit `flashinfer`
+decode with a state other than `bfloat16` on SM major 10 or later fails when the
+engine is built, in every database mode.
+
+The two verify controls reach the canonical configuration, the engine
+configuration, the model configuration, KV sizing requests, replay provenance
+and the generated launch arguments. Models whose MTP target forward is priced as
+a verify (Qwen3.8-Flash-Next) also copy them onto their GDN verify operations,
+which read them as described below; the Qwen3.5 models still price MTP
+verification on the decode lane, whatever they say. The engine checks them when
+it is built, in every database mode: a set value needs a GDN generation or verify
+operator in the model, a verify operator needs its width, and an explicit
+`flashinfer` verify with a state other than `bfloat16` on SM major 10 or later
+fails, as SGLang refuses it (like the decode check, AISim compares the model's
+`mamba_ssm_dtype` with `bfloat16`). SGLang also refuses
+`--enable-linear-replayssm-spec` with an EAGLE tree draft, with a decode
+backend other than Triton or FlashInfer, with
+`--enable-linear-replayssm` and on a PD prefill server. AISim's MTP is a linear
+draft chain, its decode lanes are Triton or FlashInfer, and it does not model
+`--enable-linear-replayssm`; the generator keeps the flag off prefill workers.
+With `--mamba-ssm-dtype` unset, SGLang serves ReplaySSM verification with a
+`float32` state, while AISim keeps reading the model's `mamba_ssm_dtype`.
+ReplaySSM also changes SGLang's mamba-pool memory budget, which AISim's KV sizing
+does not model.
+
+Each lane reads exactly one `gdn_perf.parquet` label at the model's state dtype,
+and never another lane because its rows exist:
+
+| Kernel | Triton lane | FlashInfer lane |
+|---|---|---|
+| Context scan | `chunk_gated_delta_rule` | `flashinfer_chunk_gated_delta_rule` |
+| Decode recurrence | `fused_sigmoid_gating_delta_rule_update` (collected as `fused_recurrent_gated_delta_rule_packed_decode`) | `flashinfer_gated_delta_rule_decode` |
+
+The convolutions do not depend on the lane: SGLang 0.5.21 and later read the
+fused decode convolution `fused_qkvzba_causal_conv1d_update_contiguous` on
+either lane. A missing label behaves like any GDN miss: `HYBRID` prices the
+operation at its SOL bound and `SILICON` readiness reports the missing label.
+vLLM and TRT-LLM keep their own physical-label resolution.
+
+A GDN verify operation (phase `verify`, `nextn + 1` tokens per request) prices
+SGLang's TARGET_VERIFY forward from the `verify` rows of `gdn_perf.parquet`,
+which the SGLang collector times per layer at `batch_size` requests of
+`seq_len` draft tokens. The engine hands the operation the decode batch scaled
+by the width; it divides the batch back and reads each label on a
+requests-by-width grid. The verify lane is ReplaySSM when
+`linear_attention_replayssm_spec` is set. Otherwise it is Triton unless the
+verify backend is FlashInfer (the explicit `linear_attention_verify_backend`,
+or, unset, a FlashInfer decode lane). A FlashInfer verify backend verifies on
+FlashInfer only when the resolved decode or prefill lane is FlashInfer (SGLang
+builds the FlashInfer kernel only for those) on SM major 9 or 10 (the only ones
+with a FlashInfer verify kernel); SGLang verifies on Triton otherwise. Each
+operation sums its labels at the model's state dtype. `causal_conv1d_update`
+does not touch the state, but the collector times it once per state dtype: an
+operation reads the row of its own state dtype and, only where a shape lacks
+it, the other dtype's row:
+
+| Operation | Triton lane | FlashInfer lane | ReplaySSM |
+|---|---|---|---|
+| Recurrence | `fused_sigmoid_gating_delta_rule_update` | `flashinfer_gated_delta_rule_mtp`, plus `fused_qkv_split_gdn_prefill` when `2 num_k_heads head_k_dim + num_v_heads head_v_dim` is at most 8192 | `gdn_replayssm_spec_decode` |
+| Convolution | `fused_qkvzba_split_reshape_cat_contiguous` (`fix_query_key_value_ordering` when `num_v_heads / num_k_heads` is not 1-4) and `causal_conv1d_update` | same | same |
+
+No row covers the gated RMSNorm after the recurrence or the ReplaySSM state
+commit, which runs once per step over every layer after the verify forward.
+When any label of an operation has no rows for its shape, or on a backend
+without verify rows, the operation keeps the decode pricing it had before verify
+rows existed: its decode label at the scaled batch on the decode lane, reported
+with source `estimated` (a decode miss stays `sol`). `SILICON` readiness
+therefore requires the decode labels, not the verify ones. `SOL` and `EMPIRICAL`
+price the verify labels' memory-traffic bound.
+
+The deployment generator, for Task results and Sweeper candidates alike,
+renders a set lane as SGLang's `--linear-attn-prefill-backend`,
+`--linear-attn-decode-backend` or `--linear-attn-verify-backend` on every
+worker, and `linear_attention_replayssm_spec: true` as
+`--enable-linear-replayssm-spec` on aggregated and decode workers; it emits
+nothing for an unset value. It picks the launch template from the generated
+config version (`--generated-config-version`, the Dynamo version matrix, or
+`render-artifacts --version`), which can differ from the performance-data
+version the prediction used. Templates render the prefill and decode flags from
+SGLang 0.5.11 on, and the verify flags from 0.5.17 on, the first release with
+them (0.5.16 has only the older `--enable-gdn-replayssm-spec`). Rendering fails,
+rather than dropping a value, when the selected template has no such flag, the
+backend is not SGLang, or a prefill worker would receive
+`--enable-linear-replayssm-spec`. `render-artifacts` and the Python API
+raise; `aisim cli exp --save-dir` logs a warning naming the lane, flag and
+template and writes no artifacts for that row, as for any other render failure.
+
 ### Selection and fallback
 
 `estimation_mode` defaults to `auto`; `fallback_policy` defaults to `deny`.
@@ -173,9 +311,10 @@ three modes, deny permits only that estimator; allow tries the requested
 estimator first, then the remaining estimators in the same global priority
 order. Each native mode tries the ordered `systems_paths` before moving to
 another estimator.
-Omitted roots preserve configured SDK discovery (or the systems-path environment
-override when the SDK uses its default root, composed from the pinned op-latency
-dataset); an explicit `default` entry selects that default root.
+Omitted roots preserve SDK discovery and the systems-path environment override.
+An explicit `default` entry selects the default root. Unless a source is specified,
+the SDK resolves `ai-dynamo/aisim-data@main` online and uses the shipped
+op-latency revision offline.
 The resolved paths are shared by preflight, construction and capacity estimation.
 Selection occurs
 at construction; queries do not silently switch estimators on a data-domain error.
@@ -251,8 +390,8 @@ For example, Python/JSON prompt lookup retains its existing shape:
 `{"kind": "ngram", "params": {"num_speculative_tokens": 2}}`. MTP uses
 `{"kind": "mtp", "params": {"depth": 2}}`. Legacy `nextn` input remains
 supported; do not combine a nonzero `nextn` with `speculation`. The generic cost
-API uses each scheme's parameter validation rather than a shared 1–5 draft-token
-limit. The existing n-gram contract retains vLLM and 1–5 draft tokens. Replay's
+API uses each scheme's parameter validation rather than a shared 1–16 draft-token
+limit. The existing n-gram contract retains vLLM and 1–16 draft tokens. Replay's
 backend, scheme, and scheduling limits remain separate.
 
 For ordinary SGLang tensor-parallel DSA models, enabling MTP preserves the
@@ -356,7 +495,7 @@ layer, not this cost configuration. The returned model continues to estimate
 iteration latency; the existing calls remain supported. For
 prediction and AgentX, the [registered-scheme Replay input](../replay/engine/speculation.md#registered-schemes)
 adds acceptance and a seed while retaining this cost identity. That path uses
-the linear executor (up to seven MTP tokens, or five for other schemes) and requires fixed KV capacity; broader
+the existing linear 1–16-token executor and requires fixed KV capacity; broader
 cost-model support does not imply broader scheduler support.
 
 ### Estimator controls
@@ -431,6 +570,11 @@ fields report their nested paths. The supported namespaces are:
   evidence from actual direct-FPM lookups, as described below. It requires
   explicit `estimation_mode: fpm_interpolation`, resolved `method: direct`, and
   `fallback_policy: deny`. It is omitted from normalized serialization when false.
+- `fpm_interpolation.tgp_cap_w`: absent by default. A finite positive
+  requested power cap in W per GPU. Requires explicit direct FPM interpolation
+  with fallback denied and a cap-aware schema-8 profile. The canonical
+  model configuration validates the cap at admission. An ad hoc serialized
+  `FpmForward` operation validates the cap when first evaluated.
 - `temporary_mixed_composition`: absent by default. An explicit learned-model
   policy for original self-benchmark A/A+C workloads. It pins missing mixed
   classes to the configured FPM interpolation method and optionally independent hybrid correction;
@@ -482,7 +626,7 @@ rejected; measured DCP profiles without `fpm_profile` retain their existing rout
 Profile/schema and precision conflicts fail before estimator fallback. Omitted precision fields are filled
 from the profile and preserved in the resolved canonical configuration.
 
-A published FPM library (`fpm/fpm_forward_perf.parquet`, schema `aic_fpm_forward_perf/v6` or `/v7`) may declare an
+A published FPM library (`fpm/fpm_forward_perf.parquet`, schema `aic_fpm_forward_perf/v6`, `/v7` or `/v8`) may declare an
 optional `resources` block in its `fpm_forward_perf.metadata.json` sidecar. The block uses the deployment
 `resources` schema (`runtime_memory`, `cache_layout`, `cache_groups`, `mamba_cache`, `max_num_tokens`,
 `max_batch_size`, `provenance`). When the data library loads an entry it resolves each deployment's resources as
@@ -497,7 +641,10 @@ otherwise the sidecar resources attach to no model.
 Schema 7 additionally requires the table's `model_config_sha256`, `execution_profile`, `engram_residency` and
 `input_modality` columns. Its sidecar must record the coordinate system and runtime identity; it is never
 reconstructed using the historical schema-6 recovery policy. The manifest schema and sidecar version must agree.
-Schema-8 libraries remain unsupported by this data-library route.
+Schema 8 keeps those requirements and adds a nullable DOUBLE `power_w` column. The Python data library
+supports the vLLM pair only: `measurement_policy` must be `dynamo_native_single_sample_power_window_v1`
+in the sidecar and every row. See [measured power](methods/whole-forward.md#measured-power-schema-8)
+for the power values and the broader native table contract.
 The selector and verified library identity must identify one distinct deployment. An absent or partial selector
 matching several deployments (for example, `tp: 1` matching both DEP4 and DEP8) leaves their resources pending.
 Supplying resources explicitly for one deployment does not disambiguate the sidecar evidence for the others.
@@ -590,6 +737,21 @@ For measured-only timing, pass `estimation_mode="fpm_interpolation"`,
 whole-forward native operations without SOL operations, and never constructs
 an analytical graph. Profile resource estimates and memory planning do not
 require timing data or a native timing model.
+
+Set `tgp_cap_w` under `estimator_config.fpm_interpolation` to price a direct
+FPM iteration at a requested power setting. The direct lookup blends
+latency and energy across measured workload and cap endpoints. Each
+endpoint contributes its weight times latency times draw to energy.
+Mean draw is blended energy divided by blended latency. A request at or
+above verified default TGP uses the baseline. Below default TGP, an exact
+measured cap sample takes precedence at each anchor, including when its
+cap is at or above baseline draw. Other settings need baseline draw and
+either a nonbinding cap or a measured bracket. A supported latency with
+missing endpoint draw has uncovered energy.
+
+Predictions can be less accurate between widely spaced workload or cap
+anchors. Lookup coverage confirms that the resolver found support.
+Accuracy is established separately with measured holdouts.
 
 Direct readiness requires genuine measurements for the request's `worker_type`:
 prefill requires prefill rows, decode requires decode rows, and aggregated
@@ -1324,7 +1486,7 @@ Identity keys use the perf-model field names, such as `tp`, not
 | Command | Keys an entry may state | Compared with |
 |---|---|---|
 | `predict` | Any `ForwardPassPerfModelConfig` field except `afd_routing_location` and `afd_pool_role` | The value the engine section gives that worker, or the field's default when the engine section does not set it. |
-| `recommend` | `model`, `system`, `backend`, `backend_version`, `nextn`, and the engine-wide precision and model controls: the five `*_quant_mode` fields, `attention_backend`, `moe_backend`, `moe_kernel_source`, `enable_eplb` and `wideep_num_slots` | `engine.model`; `engine.workers.<role>.hardware`, else `engine.hardware`; `engine.backend`; the `engine` field of the same name, or its default. |
+| `recommend` | `model`, `system`, `backend`, `backend_version`, `nextn`, and the engine-wide precision and model controls: the five `*_quant_mode` fields, `attention_backend`, `moe_backend`, `moe_kernel_source`, `linear_attention_prefill_backend`, `linear_attention_decode_backend`, `linear_attention_verify_backend`, `linear_attention_replayssm_spec`, `cuda_graph_backend_prefill`, `enable_eplb` and `wideep_num_slots` | `engine.model`; `engine.workers.<role>.hardware`, else `engine.hardware`; `engine.backend`; the `engine` field of the same name, or its default. |
 | Search | `model`, `system`, `backend` | `model_name`; `prefill_hardware_sku` or `decode_hardware_sku` when set, else `hardware_sku`; `backend`. |
 
 - `predict` compares `backend_version` as written. An entry that states it
@@ -1726,7 +1888,7 @@ handled as follows:
 | `tp`, `pp`, `attention_dp`, `moe_tp_size` or `moe_ep_size` `unknown` | The role needs one explicit value for each unknown width, such as `parallelism: {preset: false, tensor: 1, pipeline: 1, attention_data: 1}`; known widths are still pinned. `tp * pp * attention_dp` must equal `deployment_limits.num_gpus` when known. |
 | `deployment_limits.max_kv_tokens` | Required. The role's KV capacity is fixed to that many tokens in whole `kv_block_size` blocks and KV memory is not searched; a different fixed capacity or a `memory_fraction` search is a conflict. |
 | `deployment_limits.max_num_batched_tokens`, `max_num_seqs` | Required. The role's `max_batched_tokens` and `max_sequences` domains keep only values at most the recorded limit; an empty domain is an error. |
-| `nextn > 0` or `speculation: {kind: mtp, params: {depth: N}}` | For a vLLM `fpm_regression` snapshot fitted with either spelling, the depth is pinned as for a native snapshot. Canonical MTP replay accepts 1–7 draft tokens; larger MTP depths remain valid for cost prediction and snapshot restoration, but replay rejects them. Recommendation accepts `engine.speculation.depth.choices: [N]` with N conditional rates for depths 1–7, or `engine.nextn` with `engine.nextn_accepted` for depths 1–5. Prediction also accepts `engine.speculation: {kind: mtp, params: {depth: N}, expected_accepted_tokens: A}` at the same depth. An `fpm_learned` snapshot is accepted on any backend; restoration requires its artifact's training depth (`metadata.nextn`) to equal N. Rejected for a regression on other backends. |
+| `nextn > 0` or `speculation: {kind: mtp, params: {depth: N}}` | For a vLLM `fpm_regression` snapshot fitted with either spelling, the depth is pinned as for a native snapshot. Canonical MTP replay accepts 1–16 draft tokens; larger MTP depths remain valid for cost prediction and snapshot restoration, but replay rejects them. Recommendation accepts `engine.speculation.depth.choices: [N]` with N conditional rates for depths 1–16, or one fixed `engine.nextn` (not a [depth domain](../replay/engine/speculation.md#searching-the-draft-depth)) with `engine.nextn_accepted` for depths 1–16. Prediction also accepts `engine.speculation: {kind: mtp, params: {depth: N}, expected_accepted_tokens: A}` at the same depth. An `fpm_learned` snapshot is accepted on any backend; restoration requires its artifact's training depth (`metadata.nextn`) to equal N. Rejected for a regression on other backends. |
 
 A snapshot whose `backend_version` is unset (`null`) is rejected: save the
 deployed version or `"unknown"`. `deployment_limits.num_gpus` and
@@ -1752,6 +1914,9 @@ These additional public YAML fields are concrete controls:
 | `engine.attention_backend` | Attention kernel selector, including AFD per-pool construction; subject to canonical model/backend validation. |
 | `engine.moe_kernel_source` | Exact collected fused-MoE compute source, including AFD per-pool construction; unsupported with a large-EP MoE graph. |
 | `engine.moe_backend` | Runtime graph/backend selector, subject to canonical validation; nondefault overrides remain unsupported for AFD. |
+| `engine.linear_attention_prefill_backend`, `linear_attention_decode_backend` | SGLang Gated DeltaNet kernel lane (`triton` or `flashinfer`) per phase; omission resolves SGLang's default. SGLang GDN models only; unsupported for AFD. See [Linear-attention kernel lanes](#linear-attention-kernel-lanes). |
+| `engine.linear_attention_verify_backend`, `linear_attention_replayssm_spec` | SGLang GDN MTP verify lane (`triton` or `flashinfer`; omission follows the decode lane) and ReplaySSM verification (default `false`). Priced by the GDN verify operations of Qwen3.8-Flash-Next; Qwen3.5 models carry and render them only. SGLang GDN models only; unsupported for AFD. See [Linear-attention kernel lanes](#linear-attention-kernel-lanes). |
+| `engine.cuda_graph_backend_prefill` | SGLang `--cuda-graph-backend-prefill` (`breakable`, `full` or `disabled`); omission is unknown. SGLang only; unsupported for AFD and whole-forward FPM interpolation. See [Prefill CUDA graph backend](../replay/engine/README.md#prefill-cuda-graph-backend). |
 | `engine.enable_eplb`, `wideep_num_slots` | Expert load balancing and redundant expert slots; require compatible MoE execution. Omitted EPLB inherits the snapshot value. |
 | `engine.nextn`, `nextn_accepted` | Compute-side MTP identity and separate expected acceptance assumption; both are required for explicit MTP. |
 | `engine.enable_chunked_prefill` | Override chunked prefill; omission preserves the backend default. |
@@ -1768,8 +1933,9 @@ Timing and memory/KV sizing share this resolution. Pool provenance reports both
 requested overrides and the execution modes present in the compiled graph.
 
 These controls require default timing on ordinary language roles. AFD supports
-explicit precision, kernel selectors and MTP; EPLB, redundant slots and nondefault
-`moe_backend` remain unsupported in both public YAML and SDK searches. Encoder-pool
+explicit precision, kernel selectors and MTP; EPLB, redundant slots, nondefault
+`moe_backend` and the linear-attention lanes and verify controls remain
+unsupported in both public YAML and SDK searches. Encoder-pool
 configurations reject unsupported controls. Use `--stack engine`
 and the supported model/backend; an older external adapter can reject them at
 capability validation before Replay. Expected acceptance is workload behavior,

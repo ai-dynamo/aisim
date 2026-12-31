@@ -34,6 +34,13 @@ _FLAGS = {
     "slurm_container_mounts": "slurm_container_mount",
     "benchmark_points_json": "benchmark_points_file",
     "benchmark_points_sha256": "benchmark_points_file",
+    # The options config.py ``SELFBENCH_PLAN_FIELDS`` names for these fields of the self-benchmark request.
+    # One option sets both fields of the cached state.
+    "time_budget_seconds": "time_budget",
+    "engine_options_json": "engine_option",
+    "content_source": "content",
+    "state_prefill_prefix": "state",
+    "state_decode_context": "state",
 }
 
 
@@ -107,10 +114,13 @@ def build_plan(
         benchmark_points_sha256=options.benchmark_points_sha256,
         worker_type=options.worker_type,
     )
+    # Two fields may share one option, which is named once.
     overrides = sorted(
-        f"--fpm-{_FLAGS.get(field.name, field.name).replace('_', '-')}"
-        for field in fields(FPMCollectionOptions)
-        if getattr(options, field.name) != getattr(pinned, field.name)
+        {
+            f"--fpm-{_FLAGS.get(field.name, field.name).replace('_', '-')}"
+            for field in fields(FPMCollectionOptions)
+            if getattr(options, field.name) != getattr(pinned, field.name)
+        }
     )
     if overrides:
         raise ValueError(f"TRT-LLM FPM pins these options; remove {', '.join(overrides)}")

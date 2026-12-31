@@ -31,6 +31,7 @@ SNAPSHOT_ID = "aisim-commit-aaaaaaaa"
 MEASUREMENT_POLICY_ID = "aisim-fpm/forward-pass-measurement-v1/max-rank-v3"
 POWER_MEASUREMENT_POLICY = "dynamo_native_single_sample_power_window_v1"
 TRTLLM_POWER_MEASUREMENT_POLICY = "trtllm_observer_single_sample_power_window_v1"
+SGLANG_POWER_MEASUREMENT_POLICY = "sglbench_single_sample_power_window_v1"
 
 
 def _sha256(path: Path) -> str:
@@ -51,15 +52,19 @@ def _build_dataset(
     include_fpm: bool = True,
     dp: int = 1,
     tp: int = 1,
+    moe_tp: int | None = None,
+    parallel_strategy: str = "single",
     dcp: int | None = None,
     framework: str = "vllm",
     fpm_schema_version: int = 6,
     selector_extensions: dict | None = None,
     power_policy: str | None = None,
 ) -> HfDataset:
-    power_policy = power_policy or (
-        TRTLLM_POWER_MEASUREMENT_POLICY if framework == "trtllm" else POWER_MEASUREMENT_POLICY
-    )
+    power_policy = power_policy or {
+        "sglang": SGLANG_POWER_MEASUREMENT_POLICY,
+        "trtllm": TRTLLM_POWER_MEASUREMENT_POLICY,
+    }.get(framework, POWER_MEASUREMENT_POLICY)
+    moe_tp = tp if moe_tp is None else moe_tp
     measurement_entries = []
     for index, (role, suffix, content) in enumerate(files):
         relative = f"{CONFIGURATION_PATH}/measurements/{suffix}"
@@ -107,11 +112,11 @@ def _build_dataset(
             "backend_version": "1.0",
             "weight_quantization": "bfloat16",
             "kv_cache_dtype": "bfloat16",
-            "parallel_strategy": "single",
+            "parallel_strategy": parallel_strategy,
             "tp": tp,
             "pp": 1,
             "dp": dp,
-            "moe_tp": tp,
+            "moe_tp": moe_tp,
             "moe_ep": 1,
             "cp": 1,
         }
@@ -198,11 +203,11 @@ def _build_dataset(
         "framework": framework,
         "framework_version": "1.0",
         "parallelism": "single",
-        "parallel_strategy": "single",
+        "parallel_strategy": parallel_strategy,
         "tp": tp,
         "pp": 1,
         "dp": dp,
-        "moe_tp": tp,
+        "moe_tp": moe_tp,
         "moe_ep": 1,
         "cp": 1,
         "weight_quantization": "bfloat16",
@@ -338,6 +343,124 @@ def test_dcp_identity_preserves_legacy_and_explicit_values(tmp_path, dcp):
     dataset = _build_dataset(tmp_path, protocol_id=None, files=[], tp=8, dcp=dcp)
     case = dataset.measurement_case(CONFIGURATION_PATH)
     assert case.configuration.worker_config_record.config.parallelism.decode_context_parallel_size == (dcp or 1)
+
+
+@pytest.mark.parametrize(
+    ("framework", "strategy", "kind"),
+    [
+        ("sglang", "tp", "dense"),
+        ("sglang", "pure_tp", "moe"),
+        ("sglang", "single", "moe"),
+        ("vllm", "tp", "dense"),
+        ("trtllm", "tp", "dense"),
+    ],
+)
+def test_schema_eight_preserves_model_kind_and_native_tp_identity(tmp_path, framework, strategy, kind):
+    dataset = _build_dataset(
+        tmp_path,
+        protocol_id="forward-pass-record-v1",
+        files=[],
+        framework=framework,
+        fpm_schema_version=8,
+        tp=2,
+        parallel_strategy=strategy,
+    )
+    case = dataset.measurement_case(CONFIGURATION_PATH)
+    worker = case.configuration.worker_config_record.config
+    assert worker.model.kind == kind
+    assert worker.parallelism.tensor_parallel_size == 2
+    assert worker.aic_engine_config == {
+        "schema_version": 1,
+        "model_name": "Org/Model",
+        "system_name": "h100_sxm",
+        "backend": framework,
+        "backend_version": "1.0",
+        "tp_size": 2,
+        "pp_size": 1,
+        "attention_dp_size": 1,
+        "moe_tp_size": 2,
+        "moe_ep_size": 1,
+        "cp_size": 1,
+        "weight_dtype": "bfloat16",
+        "kv_cache_dtype": "bfloat16",
+        "extra": {"parallel_strategy": strategy},
+    }
+
+
+DENSE_TP_TABLES = [("sglang", 8), ("vllm", 6)]
+
+
+def _dense_tp_dataset(root, framework, fpm_schema_version, *, moe_tp):
+    return _build_dataset(
+        root,
+        protocol_id="forward-pass-record-v1",
+        files=[],
+        framework=framework,
+        fpm_schema_version=fpm_schema_version,
+        tp=2,
+        moe_tp=moe_tp,
+        parallel_strategy="tp",
+    )
+
+
+@pytest.mark.parametrize(("framework", "fpm_schema_version"), DENSE_TP_TABLES)
+def test_a_dense_tp_configuration_with_both_expert_widths_at_one_names_neither(tmp_path, framework, fpm_schema_version):
+    dataset = _dense_tp_dataset(tmp_path, framework, fpm_schema_version, moe_tp=1)
+    # The selector and the rows of the table carry moe_tp 1, and the case is held against them.
+    worker = dataset.measurement_case(CONFIGURATION_PATH).configuration.worker_config_record
+    assert worker.config.model.kind == "dense"
+    assert worker.config.parallelism.tensor_parallel_size == 2
+    assert worker.config.aic_engine_config == {
+        "schema_version": 1,
+        "model_name": "Org/Model",
+        "system_name": "h100_sxm",
+        "backend": framework,
+        "backend_version": "1.0",
+        "tp_size": 2,
+        "pp_size": 1,
+        "attention_dp_size": 1,
+        "cp_size": 1,
+        "weight_dtype": "bfloat16",
+        "kv_cache_dtype": "bfloat16",
+        "extra": {"parallel_strategy": "tp"},
+    }
+
+
+@pytest.mark.parametrize(("framework", "fpm_schema_version"), DENSE_TP_TABLES)
+@pytest.mark.parametrize("moe_tp", [1, 2])
+def test_the_sdk_takes_the_engine_config_of_a_dense_tp_configuration(tmp_path, framework, fpm_schema_version, moe_tp):
+    pytest.importorskip("aisim._runtime")
+    sdk = pytest.importorskip("aisim_core.sdk")
+    from scripts.fpm_accuracy.models.aic_config import map_worker_config_to_aic
+
+    dataset = _dense_tp_dataset(tmp_path, framework, fpm_schema_version, moe_tp=moe_tp)
+    worker = dataset.measurement_case(CONFIGURATION_PATH).configuration.worker_config_record
+    request = sdk.ForwardPassPerfModelConfig.from_legacy_engine_config(
+        map_worker_config_to_aic(worker), "aggregated", {}
+    )
+    assert request.tp == 2
+    assert (request.moe_tp_size, request.moe_ep_size) == ((None, None) if moe_tp == 1 else (2, 1))
+
+
+@pytest.mark.parametrize(("framework", "fpm_schema_version"), DENSE_TP_TABLES)
+@pytest.mark.parametrize(("manifest_moe_tp", "table_moe_tp"), [(1, 2), (2, 1)])
+def test_a_dense_tp_table_under_the_other_expert_width_is_refused(
+    tmp_path, framework, fpm_schema_version, manifest_moe_tp, table_moe_tp
+):
+    _dense_tp_dataset(tmp_path, framework, fpm_schema_version, moe_tp=table_moe_tp)
+    path = tmp_path / CONFIGURATION_PATH / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["moe_tp"] = manifest_moe_tp
+    _write_json(path, manifest)
+    dataset = HfDataset.from_local(tmp_path, revision=REVISION)
+    with pytest.raises(DataError, match="selects a different configuration: {'moe_tp'"):
+        dataset.measurement_case(CONFIGURATION_PATH)
+
+
+def test_a_configuration_of_another_strategy_names_both_expert_widths_at_one(tmp_path):
+    dataset = _build_dataset(tmp_path, protocol_id="forward-pass-record-v1", files=[])
+    engine = dataset.measurement_case(CONFIGURATION_PATH).configuration.worker_config_record.config.aic_engine_config
+    assert (engine["moe_tp_size"], engine["moe_ep_size"]) == (1, 1)
 
 
 @pytest.mark.parametrize("source", ["selector", "parquet"])
@@ -1511,11 +1634,25 @@ def test_schema_eight_rejects_missing_or_wrong_sidecar_policy(tmp_path, policy):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
-def test_schema_eight_rejects_non_vllm_power_artifacts(tmp_path):
-    dataset = _build_dataset(
-        tmp_path, protocol_id="forward-pass-record-v1", files=[], fpm_schema_version=8, framework="sglang"
+def test_schema_eight_settled_tgp_requires_replay_qualification(tmp_path):
+    _build_dataset(tmp_path, protocol_id="forward-pass-record-v1", files=[], fpm_schema_version=8)
+    path = tmp_path / CONFIGURATION_PATH / "fpm/fpm.parquet"
+    table = pq.read_table(path)
+    policy = "dynamo_native_settled_tgp_window_v1"
+    table = table.set_column(
+        table.schema.get_field_index("measurement_policy"), "measurement_policy", pa.array([policy], pa.string())
     )
-    with pytest.raises(DataError, match="schema 8 requires the power policy"):
+    table = table.append_column("enforced_tgp_cap_mw", pa.nulls(table.num_rows, type=pa.int32()))
+    table = table.append_column("nominal_tier_bps", pa.nulls(table.num_rows, type=pa.int32()))
+    metadata_path = path.with_suffix(".metadata.json")
+    metadata = json.loads(metadata_path.read_text())
+    metadata.update(
+        measurement_policy=policy,
+        tgp_limits={"default_mw": 700_000, "min_mw": 200_000, "max_mw": 700_000, "increment_mw": 1000},
+    )
+    _write_json(metadata_path, metadata)
+    dataset = _rewrite_fpm_pair(tmp_path, table)
+    with pytest.raises(DataError, match="requires cap-aware Replay qualification"):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
@@ -1546,14 +1683,18 @@ def test_schema_eight_rejects_mismatched_selector_policy(tmp_path, policy):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
-def test_schema_eight_accepts_the_trtllm_power_policy(tmp_path):
+@pytest.mark.parametrize(
+    ("framework", "policy"),
+    [("trtllm", TRTLLM_POWER_MEASUREMENT_POLICY), ("sglang", SGLANG_POWER_MEASUREMENT_POLICY)],
+)
+def test_schema_eight_accepts_the_backend_power_policy(tmp_path, framework, policy):
     dataset = _build_dataset(
         tmp_path,
         protocol_id="forward-pass-record-v1",
         files=[],
         fpm_schema_version=8,
-        framework="trtllm",
-        selector_extensions={"measurement_policy": TRTLLM_POWER_MEASUREMENT_POLICY},
+        framework=framework,
+        selector_extensions={"measurement_policy": policy},
     )
     case = dataset.measurement_case(CONFIGURATION_PATH)
     assert [artifact.row_count for artifact in case.fpm_artifacts] == [1]
@@ -1562,6 +1703,7 @@ def test_schema_eight_accepts_the_trtllm_power_policy(tmp_path):
 _CROSSED_POWER_POLICIES = [
     ("vllm", TRTLLM_POWER_MEASUREMENT_POLICY),
     ("trtllm", POWER_MEASUREMENT_POLICY),
+    ("sglang", POWER_MEASUREMENT_POLICY),
 ]
 
 

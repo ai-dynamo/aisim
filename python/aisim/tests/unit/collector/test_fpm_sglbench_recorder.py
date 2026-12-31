@@ -19,6 +19,12 @@ Everything that stands in for SGLang is FAKE and is named so:
 - The dtype of the FAKE model runner's KV pool is FAKE (``_fake_torch_dtype``): an object of a class named
   ``dtype`` in a module named ``torch`` whose text is ``torch.<name>``. No torch is involved, and what a real
   torch dtype looks like to the recorder was not run here.
+- ``FakeTorch`` is a FAKE ``torch`` module with the four names the recorder reads for the header's ``host``.
+  The fixture ``world`` places it in ``sys.modules``, where the recorder looks for torch, whether or not a
+  real torch is installed. Its GPU name, its counts and its two versions are typed in and name no device and
+  no build. What a real torch answers was not run here.
+- The context length of the FAKE model worker is typed in: 40960, the value from which SGLang's formula gives
+  the input limit of the probe run named below (``max_req_input_len`` is the context length less 6).
 - The loops in the tests call ``run_batch`` and ``process_batch_result`` in the order of SGLang's
   ``Scheduler.event_loop_normal`` and ``Scheduler.event_loop_overlap``. They are test code, not SGLang.
 - Every time value is FAKE. ``FakeClock`` hands out numbers that grow by a fixed step; none was measured.
@@ -77,12 +83,15 @@ HEADER_KEYS = [
     "leader",
     "ranks",
     "limits",
+    "context_length",
     "decode_graph_sizes",
     "prefill_graph_sizes",
     "enable_overlap",
     "kv_cache_stored_dtype",
+    "host",
     "checks",
 ]
+HOST_KEYS = ["gpu_model", "gpu_count", "torch", "cuda"]
 BATCH_KEYS = [
     "type",
     "seq",
@@ -110,6 +119,14 @@ FAKE_LIMITS = {
     "max_running_requests": 4096,
     "max_prefill_tokens": 16384,
     "chunked_prefill_size": 8192,
+}
+FAKE_CONTEXT_LENGTH = 40960
+FAKE_GPU_ID = 1
+FAKE_HOST = {
+    "gpu_model": "FAKE GPU model",
+    "gpu_count": 2,
+    "torch": "0.0.0+FAKE.torch",
+    "cuda": "0.0-FAKE",
 }
 FAKE_DECODE_GRAPH_SIZES = [1, 2, 4, 8]
 FAKE_PREFILL_GRAPH_SIZES = [16, 32, 64]
@@ -250,37 +267,101 @@ FAKE_KV_CACHE_DTYPE = _fake_torch_dtype("bfloat16")
 FAKE_KV_CACHE_DTYPE_TEXT = "torch.bfloat16"
 
 
+NOT_SET = object()
+
+
 class FakeModelRunner:
-    """FAKE of SGLang's ModelRunner: the two runner attributes and the two attributes of the KV-cache dtype.
+    """FAKE of SGLang's ModelRunner: the two graph runners, the two attributes of the KV-cache dtype, the GPU.
 
     ``kv_cache_dtype_str`` is there because SGLang's runner has it beside ``kv_cache_dtype``; the recorder
-    must not read it, and its FAKE value would show in the header if it did.
+    must not read it, and its FAKE value would show in the header if it did. ``gpu_id`` is the index of the
+    GPU the runner was built for; ``NOT_SET`` leaves the attribute out.
     """
 
-    def __init__(self, decode_runner, prefill_runner, kv_cache_dtype=FAKE_KV_CACHE_DTYPE):
+    def __init__(self, decode_runner, prefill_runner, kv_cache_dtype=FAKE_KV_CACHE_DTYPE, gpu_id=FAKE_GPU_ID):
         self.decode_cuda_graph_runner = decode_runner
         self.prefill_cuda_graph_runner = prefill_runner
         self.kv_cache_dtype = kv_cache_dtype
         self.kv_cache_dtype_str = "FAKE: the string SGLang keeps beside the dtype"
+        if gpu_id is not NOT_SET:
+            self.gpu_id = gpu_id
 
 
 class FakeTpWorker:
-    """FAKE of SGLang's TpModelWorker: ``model_runner``."""
+    """FAKE of SGLang's TpModelWorker: ``model_runner``, and ``model_config`` with its ``context_len``.
 
-    def __init__(self, model_runner):
+    ``NOT_SET`` as the context length leaves ``model_config`` out.
+    """
+
+    def __init__(self, model_runner, context_len=FAKE_CONTEXT_LENGTH):
         self.model_runner = model_runner
+        if context_len is not NOT_SET:
+            self.model_config = types.SimpleNamespace(context_len=context_len)
 
 
 def _fake_tp_worker(
     decode_runner="default",
     prefill_runner="default",
     kv_cache_dtype=FAKE_KV_CACHE_DTYPE,
+    context_len=FAKE_CONTEXT_LENGTH,
+    gpu_id=FAKE_GPU_ID,
 ):
     if decode_runner == "default":
         decode_runner = FakeGraphRunner(capture_bs=list(FAKE_DECODE_GRAPH_SIZES))
     if prefill_runner == "default":
         prefill_runner = FakeGraphRunner(capture_num_tokens=list(FAKE_PREFILL_GRAPH_SIZES))
-    return FakeTpWorker(FakeModelRunner(decode_runner, prefill_runner, kv_cache_dtype))
+    return FakeTpWorker(FakeModelRunner(decode_runner, prefill_runner, kv_cache_dtype, gpu_id), context_len)
+
+
+class _FakeTorchVersion(str):
+    """FAKE of the class of ``torch.__version__``, which is a subclass of ``str``."""
+
+
+class FakeTorch(types.ModuleType):
+    """A FAKE ``torch`` module: the four names the recorder reads for the header's ``host``, and their calls.
+
+    ``answers`` holds what each name gives; an exception stored there is raised when the name is asked.
+    """
+
+    def __init__(self):
+        super().__init__("torch")
+        self.calls = []
+        self.answers = {
+            "get_device_name": FAKE_HOST["gpu_model"],
+            "device_count": FAKE_HOST["gpu_count"],
+            "__version__": _FakeTorchVersion(FAKE_HOST["torch"]),
+            "version.cuda": FAKE_HOST["cuda"],
+        }
+        tree = self
+
+        class FakeCuda:
+            def get_device_name(self, device=None):
+                tree.calls.append(("get_device_name", device))
+                return tree._answer("get_device_name")
+
+            def device_count(self):
+                tree.calls.append(("device_count",))
+                return tree._answer("device_count")
+
+        class FakeVersion:
+            @property
+            def cuda(self):
+                return tree._answer("version.cuda")
+
+        self.cuda = FakeCuda()
+        self.version = FakeVersion()
+
+    def _answer(self, name):
+        answer = self.answers[name]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    def __getattr__(self, name):
+        # Reached for a name the module does not hold: ``__version__`` is answered from the table.
+        if name == "__version__":
+            return self._answer("__version__")
+        raise AttributeError(f"FAKE torch has no {name!r}")
 
 
 def _fake_scheduler_attributes():
@@ -572,6 +653,10 @@ def world(fake_sglang, tmp_path, monkeypatch):
     monkeypatch.setenv(ENV, str(directory))
     fake_world = FakeWorld(directory, fake_sglang)
     monkeypatch.setattr(recorder, "time", fake_world.clock)
+    # The recorder takes torch from ``sys.modules``. The FAKE stands there for every test, also where a real
+    # torch is installed.
+    fake_world.torch = FakeTorch()
+    monkeypatch.setitem(sys.modules, "torch", fake_world.torch)
     return fake_world
 
 
@@ -610,10 +695,12 @@ def _expected_header():
         "leader": True,
         "ranks": dict(FAKE_RANKS),
         "limits": dict(FAKE_LIMITS),
+        "context_length": FAKE_CONTEXT_LENGTH,
         "decode_graph_sizes": list(FAKE_DECODE_GRAPH_SIZES),
         "prefill_graph_sizes": list(FAKE_PREFILL_GRAPH_SIZES),
         "enable_overlap": True,
         "kv_cache_stored_dtype": FAKE_KV_CACHE_DTYPE_TEXT,
+        "host": dict(FAKE_HOST),
         "checks": {
             "disable_radix_cache": False,
             "is_hybrid_swa": False,
@@ -704,6 +791,7 @@ def test_header_is_the_first_line_and_holds_every_value(world):
     assert list(header) == HEADER_KEYS
     assert list(header["ranks"]) == RANK_KEYS
     assert list(header["limits"]) == LIMIT_KEYS
+    assert list(header["host"]) == HOST_KEYS
     assert list(header["checks"]) == CHECK_KEYS
     assert header["class"] == recorder.RECORDER_CLASS_NAME
     assert header["format"] == recorder.RECORD_FORMAT
@@ -795,28 +883,34 @@ def test_graph_sizes_of_both_runners(world, decode_runner, prefill_runner, decod
 
 
 @pytest.mark.parametrize(
-    ("tp_worker", "decode_error", "prefill_error", "dtype_error"),
+    ("tp_worker", "decode_error", "prefill_error", "worker_error"),
     [
-        # Without a worker nothing behind it can be read: both graph lists and the dtype.
+        # Without a worker nothing behind it can be read: both graph lists, the dtype, the context length and
+        # the GPU of the model runner.
         pytest.param(None, "AttributeError", "AttributeError", "AttributeError", id="tp-worker-none"),
         pytest.param(_fake_tp_worker(FakeGraphRunner()), "AttributeError", None, None, id="decode-runner-without-list"),
         pytest.param(_fake_tp_worker(FakeGraphRunner(capture_bs=[1, True])), "TypeError", None, None, id="decode-bool"),
     ],
 )
 def test_graph_sizes_that_cannot_be_read_are_marked_and_never_guessed(
-    world, tp_worker, decode_error, prefill_error, dtype_error
+    world, tp_worker, decode_error, prefill_error, worker_error
 ):
     header = _header_of(world, overrides={"tp_worker": tp_worker})
     rest = _expected_header()
     errors = (
         ("decode_graph_sizes", decode_error),
         ("prefill_graph_sizes", prefill_error),
-        ("kv_cache_stored_dtype", dtype_error),
+        ("kv_cache_stored_dtype", worker_error),
+        ("context_length", worker_error),
     )
     for key, error in errors:
         if error is not None:
             _assert_unreadable(header[key], error)
             del header[key], rest[key]
+    if worker_error is not None:
+        # Of the host only the name of the GPU needs the worker; torch answers the other three.
+        _assert_unreadable(header["host"]["gpu_model"], worker_error)
+        del header["host"]["gpu_model"], rest["host"]["gpu_model"]
     assert header == rest
 
 
@@ -844,6 +938,40 @@ def test_a_kv_cache_dtype_that_is_no_torch_dtype_is_marked_and_never_written_as_
     rest = _expected_header()
     del header["kv_cache_stored_dtype"], rest["kv_cache_stored_dtype"]
     assert header == rest
+
+
+def test_host_names_the_gpu_of_the_model_runner_and_the_torch_build_of_the_process(world):
+    header = _header_of(world, overrides={"tp_worker": _fake_tp_worker(gpu_id=3)})
+    assert header["host"] == FAKE_HOST
+    # The name is asked for the GPU the model runner was built for, not for a device torch calls current.
+    assert world.torch.calls == [("get_device_name", 3), ("device_count",)]
+    assert header == _expected_header()
+
+
+@pytest.mark.parametrize(
+    ("key", "answer", "tp_worker", "error_type", "needle"),
+    [
+        pytest.param("gpu_model", None, _fake_tp_worker(gpu_id=NOT_SET), "AttributeError", "gpu_id", id="no-gpu-id"),
+        pytest.param(
+            "gpu_model",
+            ("get_device_name", RuntimeError("FAKE: no CUDA device is available")),
+            None,
+            "RuntimeError",
+            "FAKE: no CUDA device is available",
+            id="no-device",
+        ),
+    ],
+)
+def test_one_host_value_that_cannot_be_read_marks_that_value_only(world, key, answer, tp_worker, error_type, needle):
+    if answer is not None:
+        world.torch.answers[answer[0]] = answer[1]
+    overrides = {} if tp_worker is None else {"tp_worker": tp_worker}
+    header = _header_of(world, overrides=overrides)
+    _assert_unreadable(header["host"][key], error_type, needle)
+    assert list(header["host"]) == HOST_KEYS
+    expected = _expected_header()
+    del header["host"][key], expected["host"][key]
+    assert header == expected
 
 
 @pytest.mark.parametrize("name", ["attn_cp_rank"])
@@ -943,6 +1071,92 @@ def test_extend_batch_line(world):
         "global_num_tokens": None,
     }
     assert world.lines_of("fault") == []
+
+
+@pytest.mark.parametrize("leader", [True, False])
+def test_power_recorder_samples_only_leader_boundaries(world, monkeypatch, leader):
+    monkeypatch.setenv(recorder.ENV_POWER, "1")
+    monkeypatch.setattr(recorder, "_power_gpu_uuid", lambda: "GPU-a" if leader else "GPU-b")
+    reads = []
+
+    def read_energy():
+        reads.append(len(reads) + 1)
+        return [{"gpu_uuid": uuid, "energy_mj": 100 * reads[-1]} for uuid in ("GPU-a", "GPU-b")]
+
+    monkeypatch.setattr(recorder, "_power_energy_reader", lambda: read_energy)
+    scheduler = _scheduler(world, overrides={"recv_from_tokenizer": object() if leader else None})
+
+    def step(*rids):
+        batch = _extend_batch()
+        batch.reqs = [FakeRequest(rid) for rid in rids]
+        result = scheduler.run_batch(batch)
+        assert scheduler.process_batch_result(batch, result) is world.stock_process_return
+
+    step("latency-a", "latency-b")
+    step("pw-prefill-run-a", "pw-prefill-other-b")
+    step("pw-decode-run-a", "pw-decode-run-b")
+    for _ in range(3):
+        step("pw-prefill-run-a", "pw-prefill-run-b")
+    step("pw-prefill-run-a", "pw-prefill-run-b")
+    assert len(reads) == int(leader)
+    world.clock._now += 2.0
+    step("pw-prefill-run-a", "pw-prefill-run-b")
+    step("pw-prefill-run-a", "pw-prefill-run-b")
+
+    (header,) = world.lines_of("header")
+    assert header["format"] == 4
+    assert header["power_mode"] is True
+    assert header["gpu_uuid"] == ("GPU-a" if leader else "GPU-b")
+    assert world.lines_of("fault") == []
+    assert len(world.lines_of("batch")) == 9
+    if leader:
+        opened, closed = world.lines_of("power")
+        assert (opened["event"], opened["forward_iter"]) == ("open", 6)
+        assert (closed["event"], closed["forward_iter"]) == ("close", 8)
+        assert opened["run"] == closed["run"] == "pw-prefill-run"
+        assert closed["t0"] - opened["t1"] >= 2.0
+        assert reads == [1, 2]
+    else:
+        assert world.lines_of("power") == []
+
+
+@pytest.mark.parametrize(("step_seconds", "closing_step"), [(0.125, 19), (0.25, 13)])
+def test_decode_power_window_waits_for_time_and_step_count(monkeypatch, step_seconds, closing_step):
+    current_time = 0.0
+    monkeypatch.setattr(recorder, "time", types.SimpleNamespace(monotonic=lambda: current_time))
+    monkeypatch.setattr(recorder, "_power_energy_reader", lambda: list)
+    window = recorder._PowerWindow()
+    events = []
+    for step in range(1, 21):
+        current_time = step * step_seconds
+        event = window.observe(mode="DECODE", rids=["pw-decode-run-a"], forward_iter=step, out_ts=current_time)
+        if event is not None:
+            events.append((event["event"], event["forward_iter"]))
+
+    assert events == [("open", 3), ("close", closing_step)]
+
+
+def test_power_init_failure_keeps_batch_evidence_and_stock_result(world, monkeypatch):
+    monkeypatch.setenv(recorder.ENV_POWER, "1")
+    monkeypatch.setattr(recorder, "_power_gpu_uuid", lambda: "GPU-a")
+
+    def unavailable():
+        raise RuntimeError("NVML unavailable")
+
+    monkeypatch.setattr(recorder, "_power_energy_reader", unavailable)
+    scheduler = _scheduler(world)
+    for _ in range(4):
+        batch = _extend_batch()
+        batch.reqs = [FakeRequest("pw-prefill-run-a"), FakeRequest("pw-prefill-run-b")]
+        result = scheduler.run_batch(batch)
+        assert scheduler.process_batch_result(batch, result) is world.stock_process_return
+
+    assert len(world.lines_of("batch")) == 4
+    assert world.lines_of("fault") == []
+    (event,) = world.lines_of("power")
+    assert event["event"] == "open"
+    assert event["error"] == "nvml_error"
+    assert "NVML unavailable" in event["detail"]
 
 
 def test_an_idle_batch_of_a_rank_without_work_gets_a_line_without_request_ids_and_no_fault(world):

@@ -19,7 +19,7 @@ pub use rank::{SchedulerRank, engine_seed_offset};
 use crate::engine::common::protocols::DirectRequest;
 pub(crate) use crate::engine::common::protocols::ForwardPassSnapshot;
 use crate::engine::common::protocols::OutputSignal;
-use crate::engine::generalized::SameTimestampRetry;
+use crate::engine::generalized::{AttentionDpBalanceRankStatus, SameTimestampRetry};
 use crate::engine::host_offload::HostTierHandle;
 use crate::engine::{
     CacheTierAttribution, DecodeAcceptance, ForwardPassMetrics, HostOffloadObserver, IterationMs,
@@ -490,9 +490,9 @@ fn ensure_consistent_work(work: &RankWork) -> anyhow::Result<()> {
 }
 
 impl EngineCore {
-    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64) {
+    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, now_ms: f64) {
         match self {
-            Self::Sglang(core) => core.prepare_group_pass(wave_step),
+            Self::Sglang(core) => core.prepare_group_pass(wave_step, now_ms),
             Self::Vllm(core) => core.begin_group_pass(),
             Self::Custom(_) => {}
         }
@@ -514,6 +514,25 @@ impl EngineCore {
         }
     }
 
+    /// SGLang `overlap_output_release`: free finished requests once no next
+    /// batch will be formed.
+    pub(crate) fn release_idle_finishing(&mut self) {
+        if let Self::Sglang(core) = self {
+            core.release_idle_finishing();
+        }
+    }
+
+    /// SGLang overlap loop: forget the last `count` output tokens of a
+    /// request retracted before its previous result was processed.
+    pub(crate) fn discard_retracted_output_tokens(&mut self, request_id: Uuid, count: usize) {
+        match self {
+            Self::Sglang(core) => core.discard_retracted_output_tokens(request_id, count),
+            Self::Vllm(_) | Self::Custom(_) => {
+                unreachable!("only SGLang ranks hold overlap-loop results")
+            }
+        }
+    }
+
     /// Duration of the last resolved SGLang forward, excluding preselection waits.
     pub(crate) fn last_forward_ms(&self) -> Option<f64> {
         match self {
@@ -528,6 +547,16 @@ impl EngineCore {
             Self::Sglang(core) => core.finish_group_pass(any_rank_prefilled, any_rank_ran_model),
             Self::Vllm(core) => core.finish_group_pass(any_rank_ran_model),
             Self::Custom(_) => {}
+        }
+    }
+
+    pub(crate) fn adp_balance_status(
+        &mut self,
+        now_ms: f64,
+    ) -> Option<AttentionDpBalanceRankStatus> {
+        match self {
+            Self::Vllm(core) => Some(core.adp_balance_status(now_ms)),
+            Self::Sglang(_) | Self::Custom(_) => None,
         }
     }
 

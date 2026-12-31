@@ -7,6 +7,7 @@ import pytest
 
 from scripts.e2e_accuracy.source.filter import apply_filter_rules
 from scripts.e2e_accuracy.source.mtp import (
+    MAX_DRAFT_TOKENS,
     acceptance,
     parse_runtime,
     runtime_inputs,
@@ -35,10 +36,30 @@ def test_mtp_is_opt_in_without_mutating_source():
     assert rows[1].spec_method == "mtp"
 
 
-@pytest.mark.parametrize("depth,accepted", [(0, 0), (6, 2), (True, 1), (2, -1), (2, 3), (2, float("nan"))])
+def test_mtp_depth_limit_matches_replay_when_installed():
+    profile = pytest.importorskip("aisim_core.fpm_profile")
+    assert MAX_DRAFT_TOKENS == profile.MAX_DRAFT_TOKENS
+
+
+@pytest.mark.parametrize("depth,accepted", [(0, 0), (17, 2), (True, 1), (2, -1), (2, 3), (2, float("nan"))])
 def test_invalid_mtp_inputs(depth, accepted):
     with pytest.raises(ValueError):
         validate_mtp(dict(depth=depth, accepted_draft_tokens=accepted, kind="observed_counters"))
+
+
+@pytest.mark.parametrize("depth", [1, 5, 6, 16])
+def test_observed_mtp_counters_use_replay_depth_range(depth):
+    args = {"speculative_config": {"method": "mtp", "num_speculative_tokens": depth}}
+    result = acceptance(args, "Accepted: 1 tokens, Drafted: 2 tokens", "vllm")
+    assert result["depth"] == depth
+    assert result["accepted_draft_tokens"] == depth / 2
+
+
+@pytest.mark.parametrize("depth", [None, 17])
+def test_runtime_rejects_missing_or_excessive_mtp_depth(depth):
+    args = {"speculative_config": {"method": "mtp", "num_speculative_tokens": depth}}
+    with pytest.raises(ValueError, match="unsupported or missing MTP depth"):
+        acceptance(args, "", "vllm")
 
 
 def test_synthetic_length_excludes_base_token():
@@ -66,14 +87,16 @@ def test_unconditional_rates_sum_and_counters_are_weighted():
     assert acceptance({"speculative_config": spec}, text, "vllm")["accepted_draft_tokens"] == pytest.approx(38 / 110)
 
 
-def test_sglang_reconstruction_is_labeled():
+@pytest.mark.parametrize("depth", [2, 16])
+def test_sglang_reconstruction_is_labeled(depth):
     args = dict(
         speculative_algorithm="EAGLE",
         speculative_eagle_topk=1,
-        speculative_num_steps=2,
-        speculative_num_draft_tokens=3,
+        speculative_num_steps=depth,
+        speculative_num_draft_tokens=depth + 1,
     )
     result = acceptance(args, "accept len: 2.0\naccept len: 2.5", "sglang")
+    assert result["depth"] == depth
     assert result["accepted_draft_tokens"] == 1.25
     assert result["kind"] == "observed_log_samples"
     assert result["samples"] == 2

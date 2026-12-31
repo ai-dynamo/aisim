@@ -9,10 +9,12 @@
 # instrumented_scheduler.py, backend_args.py and benchmark_points.py at b20fe6fe94021b854597965c7305931175e8f482.
 # See THIRD_PARTY_NOTICES.md.
 
-"""Benchmark grid of the SGLang self-benchmark: limits, feasibility, axes, points, manifest and digest.
+"""Benchmark grid of the SGLang self-benchmark: limits, feasibility, axes, points and the points of a manifest.
 
-This module runs inside the SGLang pod, where AISim is not installed. It uses the standard library only, imports
-no other ``sglbench_*`` module and reads no environment variable. It decides which points a run measures and in
+This module runs inside the SGLang pod, where AISim is not installed. It uses the standard library and, of the
+folder, the contract module and the grid primitives that every backend shares (``selfbench_contract`` and
+``selfbench_grid``: the cuts of an axis, the digest of a grid and the reader of a points manifest). It imports
+no ``sglbench_*`` module and reads no environment variable. It decides which points a run measures and in
 which order. It measures nothing.
 
 Symbols (every limit is per attention-DP rank)::
@@ -80,13 +82,20 @@ file and recorded in THIRD_PARTY_NOTICES.md.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
-PREFILL = "prefill"
-DECODE = "decode"
+if __package__:
+    # On the collector host this file is a module of a package, and so are the modules beside it.
+    from . import selfbench_contract as contract
+    from . import selfbench_grid as core_grid
+else:
+    # In the pod the files of this folder are staged flat and the folder is on ``sys.path``.
+    import selfbench_contract as contract
+    import selfbench_grid as core_grid
+
+PREFILL = core_grid.PREFILL
+DECODE = core_grid.DECODE
 AGG = "agg"
 MODES = (PREFILL, DECODE, AGG)
 
@@ -133,12 +142,10 @@ MIN_DECODE_CONTEXT = 4
 # How to retire it: nothing to retire while SGLang caches whole pages.
 CACHED_UNIT_MIN_TOKENS = 16
 
-MANIFEST_SCHEMA_VERSIONS = (1, 2, 3)
-
 # ``sample_reasons`` entries. AISim's validator maps the two regime stamps to ``real_prefix`` and ``real_kv``.
 STAMP_EXPLICIT = "explicit"
-STAMP_PREFILL_REAL_SEED = "prefill_real_seed"
-STAMP_DECODE_REAL_KV = "kvwarm_real_kv"
+STAMP_PREFILL_REAL_SEED = contract.REAL_STATE_STAMPS[PREFILL]
+STAMP_DECODE_REAL_KV = contract.REAL_STATE_STAMPS[DECODE]
 
 SOURCE_GENERATED = "generated"
 SOURCE_MANIFEST = "manifest"
@@ -585,112 +592,6 @@ def expected_extend_tokens(phase: str, new_tokens: int, cached_tokens: int, page
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def _doubling(first: int, limit: int) -> list[int]:
-    """``first, 2 * first, 4 * first, ...`` up to and including ``limit``."""
-    values = []
-    value = first
-    while value <= limit:
-        values.append(value)
-        value *= 2
-    return values
-
-
-def _require_max_samples(max_samples: object) -> int:
-    if _require_int("max_samples", max_samples) < 2:
-        raise ValueError(f"an axis sample cap must be at least 2, got {max_samples}")
-    return max_samples
-
-
-def graph_axis(graph_sizes: Iterable[int], limit: int) -> list[int]:
-    """Candidate values, ascending, of an axis driven by captured graph sizes, up to ``limit``.
-
-    A graph of size ``c`` serves every value up to ``c`` by padding, so latency jumps between ``c`` and
-    ``c + 1``. Sampling both sides of each size shows the reader where the steps are. Above the largest size
-    nothing is padded and the rule adds a doubling tail without the ``+ 1`` values. That is the rule of Dynamo's
-    vLLM self-benchmark (``_cudagraph_axis_points``) and it is kept, but for the decode batch axis it is not
-    enough for AISim's reader in its default interpolation. The reader treats a collected batch as a rung only
-    when ``batch + 1`` was collected too (crates/core/src/perfmodel/perf_database/fpm_forward.rs,
-    ``decode_rungs`` of ``FpmForwardCell``), and it prices a batch above the last rung from the row after the
-    last rung and the LAST collected row (crates/core/src/perfmodel/operators/fpm_forward.rs
-    ``FpmForwardOp::decode_bracket_rows``). In that mode a tail row in between therefore answers a query at
-    exactly its own batch size and no other; direct interpolation (``FpmForwardOp::direct_decode_rows``) does
-    bracket with the tail rows. Collecting ``batch + 1`` beside each tail value, or a change in the reader,
-    would remove this; neither is made here.
-
-    - ``limit < 1``: no values.
-    - No graph size (entries below 1 are ignored): the powers of two up to ``limit``, and ``limit``.
-    - Otherwise: every size ``c <= limit``; ``c + 1`` for every size ``c < limit``; the doubling tail
-      ``2 * largest, 4 * largest, ...`` below ``limit`` (there is none when the largest size is above the
-      limit); and always ``limit``.
-
-    AISim's collector host has the same rule as ``collector.fpm_forward.config._dynamo_cudagraph_axis_points``
-    (it cannot be imported in the pod); a contract test compares the two on fixed and random cases with limits
-    from 1 to 200.
-    """
-    limit = _require_int("limit", limit)
-    sizes = sorted({size for size in graph_sizes if _require_int("graph size", size) >= 1})
-    if limit < 1:
-        return []
-    if not sizes:
-        return sorted({*_doubling(1, limit), limit})
-    values = {limit}
-    for size in sizes:
-        if size <= limit:
-            values.add(size)
-        if size < limit:
-            values.add(size + 1)
-    # The doubling tail above the largest size. It is empty when that size is already above the limit.
-    values.update(_doubling(2 * sizes[-1], limit))
-    return sorted(values)
-
-
-def limit_uniform(values: Sequence[int], max_samples: int) -> list[int]:
-    """Cut an ascending axis to ``max_samples`` values, evenly spaced by POSITION, both ends always kept.
-
-    With ``L`` values and ``m = max_samples < L``, sample ``s`` (``0 .. m - 1``) is the value at index
-    ``(s * (L - 1) + (m - 1) // 2) // (m - 1)``: the position ``s * (L - 1) / (m - 1)`` rounded to the nearest
-    index, halves up. The result has exactly ``m`` values and is strictly increasing when the input is.
-    """
-    last_sample = _require_max_samples(max_samples) - 1
-    axis = list(values)
-    if len(axis) <= max_samples:
-        return axis
-    last_index = len(axis) - 1
-    return [axis[(sample * last_index + last_sample // 2) // last_sample] for sample in range(max_samples)]
-
-
-def limit_graph_axis(values: Sequence[int], graph_sizes: Iterable[int], max_samples: int) -> list[int]:
-    """Cut a graph-driven axis to ``max_samples`` values without losing its tail above the largest graph size.
-
-    The values above the largest graph size are the only samples of the unpadded region. When they are few (at
-    most a fifth of the axis) they are all kept and the cap is spent on the graph part; otherwise the whole axis
-    is cut with ``limit_uniform``. Exactly:
-
-    - at most ``max_samples`` values: unchanged;
-    - no graph size ``>= 1``: ``limit_uniform``;
-    - split at ``top = max(graph_sizes)`` into ``graph_part`` (``<= top``) and ``tail`` (``> top``). When the
-      tail is non-empty, ``len(tail) * 5 <= len(values)``, the graph part is non-empty and
-      ``budget = max_samples - len(tail) >= 1``: the graph part cut to ``budget`` values (its first value alone
-      when ``budget == 1``), then the whole tail;
-    - in every other case ``limit_uniform`` over the whole axis.
-    """
-    _require_max_samples(max_samples)
-    axis = list(values)
-    sizes = [size for size in graph_sizes if _require_int("graph size", size) >= 1]
-    if len(axis) <= max_samples:
-        return axis
-    if not sizes:
-        return limit_uniform(axis, max_samples)
-    top = max(sizes)
-    graph_part = [value for value in axis if value <= top]
-    tail = [value for value in axis if value > top]
-    budget = max_samples - len(tail)
-    if tail and len(tail) * 5 <= len(axis) and graph_part and budget >= 1:
-        limited = [graph_part[0]] if budget == 1 else limit_uniform(graph_part, budget)
-        return limited + tail
-    return limit_uniform(axis, max_samples)
-
-
 # ---------------------------------------------------------------------------------------------------------------
 # Sample caps
 # ---------------------------------------------------------------------------------------------------------------
@@ -955,7 +856,7 @@ def prefill_new_token_axis(limits: Limits, caps: SampleCaps) -> list[int]:
     if n_limit is None:
         return []
     sizes = limits.prefill_graph_sizes
-    axis = limit_graph_axis(graph_axis(sizes, n_limit), sizes, caps.prefill_max_new_token_samples)
+    axis = core_grid.limit_graph_axis(core_grid.graph_axis(sizes, n_limit), sizes, caps.prefill_max_new_token_samples)
     # 1 is always on the axis: it is the lower end of the table. AISim's reader refuses a query outside the
     # collected range of an axis and never extrapolates, SGLang's default prefill graph sizes start at 4, and a
     # prefill step of 1 to 3 new tokens is ordinary serving (at page size 1 a fully cached prompt recomputes
@@ -1015,7 +916,7 @@ def prefill_batch_axis(limits: Limits, caps: SampleCaps, new_tokens: int) -> lis
     b_max = largest_prefill_batch(limits, new_tokens)
     if b_max is None:
         return []
-    candidates = sorted({*_doubling(1, b_max), b_max})
+    candidates = sorted({*core_grid.doubling(1, b_max), b_max})
     return candidates[: caps.prefix_max_batch_size_samples]
 
 
@@ -1030,8 +931,8 @@ def prefill_cached_axis(limits: Limits, caps: SampleCaps, batch_size: int, new_t
     if k_max is None:
         return []
     unit = _ceil_pages(CACHED_UNIT_MIN_TOKENS, limits.page_size)
-    candidates = sorted({0, *_doubling(unit, k_max), k_max})
-    return limit_uniform(candidates, caps.prefill_max_kv_read_token_samples)
+    candidates = sorted({0, *core_grid.doubling(unit, k_max), k_max})
+    return core_grid.limit_uniform(candidates, caps.prefill_max_kv_read_token_samples)
 
 
 def decode_batch_axis(limits: Limits, caps: SampleCaps) -> list[int]:
@@ -1048,7 +949,7 @@ def decode_batch_axis(limits: Limits, caps: SampleCaps) -> list[int]:
         b_limit = min(b_limit, caps.benchmark_max_batch_size)
     # A graph size above the running cap can never be the size of a batch.
     sizes = [size for size in limits.decode_graph_sizes if size <= limits.max_running_requests]
-    axis = limit_graph_axis(graph_axis(sizes, b_limit), sizes, caps.decode_max_batch_size_samples)
+    axis = core_grid.limit_graph_axis(core_grid.graph_axis(sizes, b_limit), sizes, caps.decode_max_batch_size_samples)
     # 1 is always on the axis. A decode graph ladder that starts above 1 would otherwise give an axis that
     # starts above 1, and AISim's reader refuses a batch below the collected range. Beside a graph size 2 the
     # row at 1 makes the reader take 1 for a rung (crates/core/src/perfmodel/perf_database/fpm_forward.rs,
@@ -1066,8 +967,8 @@ def decode_context_axis(limits: Limits, caps: SampleCaps, batch_size: int) -> li
     k_max = largest_decode_context(limits, batch_size)
     if k_max is None:
         return []
-    candidates = sorted({*_doubling(MIN_DECODE_CONTEXT, k_max), k_max})
-    return limit_uniform(candidates, caps.decode_max_kv_read_token_samples)
+    candidates = sorted({*core_grid.doubling(MIN_DECODE_CONTEXT, k_max), k_max})
+    return core_grid.limit_uniform(candidates, caps.decode_max_kv_read_token_samples)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1141,15 +1042,6 @@ class Point:
             "batch_size": self.batch_size,
             "sample_reasons": self.sample_reasons(),
         }
-
-
-def grid_digest(point_dicts: Sequence[Mapping[str, object]]) -> str:
-    """SHA-256 over the numbered point dicts in execution order, as compact JSON with sorted keys.
-
-    Deterministic, and it changes when any point, id or the order changes. AISim only requires a non-empty
-    string that is equal across rank files and in the merged file.
-    """
-    return hashlib.sha256(json.dumps(list(point_dicts), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -1264,11 +1156,11 @@ def require_uniform_points(manifest: Mapping, phases: Iterable[str]) -> None:
     """Refuse a manifest that asks for uneven requests in one of ``phases``, with the ``phase[index]`` of the row.
 
     ``manifest`` is the result of ``parse_points_manifest``. The rule reads the manifest alone and no limit of
-    an engine, so AISim's collector host applies it when it makes a plan (collector/fpm_forward/planner.py),
+    an engine, so AISim's collector host applies it when it makes a plan (collector/fpm_forward/sglang_backend.py),
     before a cell is scheduled. ``build_grid`` applies it again in the pod, to the phases of the run's mode.
     Whether a point fits needs the limits of the engine and is decided in the pod only.
     """
-    manifest = _checked_manifest(manifest)
+    manifest = core_grid.checked_manifest(manifest)
     for phase in phases:
         if phase not in (PREFILL, DECODE):
             raise ValueError(f"phase must be one of {(PREFILL, DECODE)}, got {_shown(phase)}")
@@ -1315,7 +1207,7 @@ def build_grid(mode: str, limits: Limits, caps: SampleCaps | None = None, manife
     caps = SampleCaps() if caps is None else _require_caps(caps)
     explicit = manifest is not None
     if explicit:
-        manifest = _checked_manifest(manifest)
+        manifest = core_grid.checked_manifest(manifest)
 
     points: list[Point] = []
     missing_phases = []
@@ -1346,7 +1238,7 @@ def build_grid(mode: str, limits: Limits, caps: SampleCaps | None = None, manife
 
     return Grid(
         points=tuple(points),
-        digest=grid_digest([point.as_dict() for point in points]),
+        digest=core_grid.grid_digest([point.as_dict() for point in points]),
         missing_phases=tuple(missing_phases),
         source=SOURCE_MANIFEST if explicit else SOURCE_GENERATED,
     )
@@ -1360,7 +1252,8 @@ def build_grid(mode: str, limits: Limits, caps: SampleCaps | None = None, manife
 # table reaches less far than the other limits allow and the run still completes: the longest cached prefixes
 # of the largest batches are not planned, and the number of points can stay the same. A pool can be small
 # because SGLang sized its memory share for more than the engine uses (the deviation note on the static memory
-# of a DEP cell, collector/fpm_forward/sglang_fpm_builder.py), so the launcher says when this happens.
+# of a DEP cell, collector/fpm_forward/sglang_backend.py ``SglangBackend.render``), so the launcher says when
+# this happens.
 #
 # Only the prefill block is looked at. With SGLang's default request cap and no cap on the batch size the decode
 # block reaches the pool in an ordinary run: its largest batch at the input limit is more than the pool holds,
@@ -1455,87 +1348,6 @@ def prefill_pool_cut(limits: Limits, caps: SampleCaps | None = None) -> PoolCut 
 # Points manifest (--benchmark-points-file), schema versions 1 to 3
 # ---------------------------------------------------------------------------------------------------------------
 
-_MANIFEST_KEYS = ("schema_version", PREFILL, DECODE)
-_PREFILL_REQUIRED = ("batch_size", "total_prefill_tokens", "total_kv_read_tokens")
-_PREFILL_OPTIONAL = ("partition", "rows")
-_DECODE_REQUIRED = ("batch_size", "total_kv_read_tokens")
-# AISim's manifest freezer lets a decode point carry ``total_prefill_tokens: 0`` on purpose; nothing else.
-_DECODE_OPTIONAL = ("total_prefill_tokens",)
-
-
-class _ManifestRefusal(ValueError):
-    """What the two ``json.loads`` hooks below raise. It never leaves this module.
-
-    ``parse_points_manifest`` passes its message on as a plain ``ValueError`` and reports every other
-    ``ValueError`` of ``json.loads`` as invalid JSON. The hooks see one object or one constant and not its
-    place, so the message names the manifest and neither the phase nor the index.
-    """
-
-
-def _unique_object(pairs: list[tuple[str, object]]) -> dict:
-    """``object_pairs_hook``: a JSON object as a dict, refusing a key that appears twice."""
-    result: dict = {}
-    for key, value in pairs:
-        if key in result:
-            raise _ManifestRefusal(f"benchmark points manifest: duplicate key {_shown(key)}")
-        result[key] = value
-    return result
-
-
-def _refuse_constant(name: str) -> None:
-    """``parse_constant`` hook: ``NaN``, ``Infinity`` and ``-Infinity`` are not JSON."""
-    raise _ManifestRefusal(f"benchmark points manifest: the constant {name} is not allowed")
-
-
-def _manifest_int(label: str, name: str, value: object) -> int:
-    """A manifest number. The manifest is data, so a wrong type is a ``ValueError`` that names the point."""
-    if type(value) is not int:
-        raise ValueError(f"{label}: {name} must be an integer, got {_shown(value)}")
-    return value
-
-
-def _prefill_coordinate(label: str, batch: object, total_new: object, total_kv: object) -> tuple[int, int, int]:
-    batch = _manifest_int(label, "batch_size", batch)
-    total_new = _manifest_int(label, "total_prefill_tokens", total_new)
-    total_kv = _manifest_int(label, "total_kv_read_tokens", total_kv)
-    if batch < 1:
-        raise ValueError(f"{label}: batch_size must be >= 1, got {_shown(batch)}")
-    if total_new < batch:
-        raise ValueError(
-            f"{label}: total_prefill_tokens must be >= batch_size, got {_shown(total_new)} for {_shown(batch)}"
-        )
-    if total_kv < 0:
-        raise ValueError(f"{label}: total_kv_read_tokens must be >= 0, got {_shown(total_kv)}")
-    return batch, total_new, total_kv
-
-
-def _decode_coordinate(label: str, batch: object, total_kv: object) -> tuple[int, int]:
-    batch = _manifest_int(label, "batch_size", batch)
-    total_kv = _manifest_int(label, "total_kv_read_tokens", total_kv)
-    if batch < 1:
-        raise ValueError(f"{label}: batch_size must be >= 1, got {_shown(batch)}")
-    if total_kv < batch:
-        raise ValueError(
-            f"{label}: total_kv_read_tokens must be >= batch_size, got {_shown(total_kv)} for {_shown(batch)}"
-        )
-    return batch, total_kv
-
-
-def _refuse_duplicate(phase: str, index: int, coordinate: tuple[int, ...], seen: dict[tuple[int, ...], int]) -> None:
-    """AISim cannot publish two samples at one coordinate, so a repeated point is refused at its later index."""
-    if coordinate in seen:
-        raise ValueError(f"{phase}[{index}]: duplicate of {phase}[{seen[coordinate]}]: {_shown(coordinate)}")
-    seen[coordinate] = index
-
-
-def _point_keys(label: str, point: Mapping, required: tuple[str, ...], optional: tuple[str, ...]) -> None:
-    unknown = [key for key in point if key not in required and key not in optional]
-    if unknown:
-        raise ValueError(f"{label}: unknown key(s) {_shown_keys(unknown)}")
-    missing = [key for key in required if key not in point]
-    if missing:
-        raise ValueError(f"{label}: missing key(s) {', '.join(missing)}")
-
 
 def _refuse_uneven_rows(label: str, version: int, rows: object, coordinate: tuple[int, int, int]) -> None:
     """``rows`` lists ``[new, cached]`` per request. Only rows that restate the even split are accepted."""
@@ -1560,116 +1372,30 @@ def _refuse_uneven_rows(label: str, version: int, rows: object, coordinate: tupl
         )
 
 
+def _refuse_uneven_split(label: str, version: int, point: Mapping, coordinate: tuple[int, int, int]) -> None:
+    """The rule of the shared reader for the split of a prefill point: SGLang takes the even split alone.
+
+    Every request of a batch has the same lengths here, so a ``partition`` is refused and ``rows`` must
+    restate the even split.
+    """
+    # A key that is present with the value null is the same as an absent key.
+    if point.get("partition") is not None:
+        raise ValueError(f"{label}: partition is not supported (it asks for uneven requests)")
+    if point.get("rows") is not None:
+        _refuse_uneven_rows(label, version, point["rows"], coordinate)
+
+
 def parse_points_manifest(raw: str | bytes) -> dict:
     """Check a points manifest against its schema and return its coordinates. No limits are involved.
 
     Returns ``{"schema_version": v, "prefill": [(b, total_new, total_kv), ...], "decode": [(b, total_kv), ...]}``
-    in file order. ``bytes`` must be UTF-8 without a byte-order mark, as AISim's manifest freezer reads the file
-    (collector/fpm_forward/config.py ``_freeze_benchmark_points``).
+    in file order. The reader is the shared one (selfbench_grid.py ``parse_points_manifest``), which says what
+    it refuses and how an error names its place. Of a prefill point it refuses here as well:
 
-    Raises ``ValueError``. These errors are about the document as a whole; their message starts with
-    ``benchmark points manifest`` and names no phase and no index:
-
-    - invalid JSON, which includes bytes in another encoding and an integer literal longer than the
-      interpreter's digit limit;
-    - a key that appears twice in any object, and a ``NaN`` or ``Infinity`` constant. Both are refused while the
-      JSON is read, when the place is not known yet: the message names the key or the constant, not the point
-      it is in;
-    - a top level that is not an object with exactly ``schema_version``, ``prefill`` and ``decode``;
-    - a ``schema_version`` that is not the integer 1, 2 or 3.
-
-    Every other error names the phase and, for a point, its zero-based index (``prefill[3]: ...``):
-
-    - a phase that is not a list of objects;
-    - a prefill point with an unknown key, without one of ``batch_size``, ``total_prefill_tokens``,
-      ``total_kv_read_tokens``, or with a value that is not an ``int`` (a ``bool`` or a float is not), or with
-      ``batch_size < 1``, ``total_prefill_tokens < batch_size`` or ``total_kv_read_tokens < 0``;
     - a ``partition`` that is not ``null`` (an uneven split; not supported);
-    - ``rows`` that are not ``null``, unless the schema version is 3 and every row equals the even split;
-    - a decode point with an unknown key, without ``batch_size`` or ``total_kv_read_tokens``, with a non-``int``
-      value, with ``batch_size < 1`` or ``total_kv_read_tokens < batch_size``, or with a
-      ``total_prefill_tokens`` that is not the integer 0;
-    - a point that repeats an earlier point of its phase (the error names the later index).
+    - ``rows`` that are not ``null``, unless the schema version is 3 and every row equals the even split.
 
-    A rejected value is shown in the message cut to about 200 characters, and unknown keys as the first eight
-    and a count. Both lists may be empty. Whether a point fits, and whether its totals divide by its batch size,
-    is decided by ``build_grid``, which knows the limits and which phases the mode uses.
+    Whether a point fits, and whether its totals divide by its batch size, is decided by ``build_grid``, which
+    knows the limits and which phases the mode uses.
     """
-    if not isinstance(raw, str | bytes):
-        raise TypeError(f"benchmark points manifest must be str or bytes, got {type(raw).__name__}")
-    try:
-        # Bytes are decoded strictly as UTF-8 first. Given bytes, ``json.loads`` would detect UTF-16, UTF-32 and
-        # a byte-order mark by itself and accept files that the freezer refuses.
-        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        document = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_refuse_constant)
-    except _ManifestRefusal as refusal:
-        raise ValueError(str(refusal)) from None
-    except (ValueError, RecursionError) as error:
-        # ``ValueError`` is the base of ``json.JSONDecodeError`` and ``UnicodeDecodeError``, and it is what
-        # ``json.loads`` itself raises for an integer literal longer than the interpreter's digit limit.
-        raise ValueError(f"benchmark points manifest is not valid JSON: {error}") from error
-
-    if not isinstance(document, dict) or set(document) != set(_MANIFEST_KEYS):
-        raise ValueError(
-            "benchmark points manifest must be an object with exactly the keys schema_version, prefill and decode"
-        )
-    version = document["schema_version"]
-    if type(version) is not int or version not in MANIFEST_SCHEMA_VERSIONS:
-        raise ValueError(f"benchmark points manifest schema_version must be 1, 2 or 3, got {_shown(version)}")
-
-    parsed: dict = {"schema_version": version, PREFILL: [], DECODE: []}
-    for phase in (PREFILL, DECODE):
-        if not isinstance(document[phase], list):
-            raise ValueError(f"{phase}: must be a list of point objects")
-        seen: dict[tuple[int, ...], int] = {}
-        for index, point in enumerate(document[phase]):
-            label = f"{phase}[{index}]"
-            if not isinstance(point, dict):
-                raise ValueError(f"{label}: must be an object, got {_shown(point)}")
-            if phase == PREFILL:
-                _point_keys(label, point, _PREFILL_REQUIRED, _PREFILL_OPTIONAL)
-                coordinate = _prefill_coordinate(label, *(point[key] for key in _PREFILL_REQUIRED))
-                # A key that is present with the value null is the same as an absent key.
-                if point.get("partition") is not None:
-                    raise ValueError(f"{label}: partition is not supported (it asks for uneven requests)")
-                if point.get("rows") is not None:
-                    _refuse_uneven_rows(label, version, point["rows"], coordinate)
-                _refuse_duplicate(phase, index, coordinate, seen)
-            else:
-                _point_keys(label, point, _DECODE_REQUIRED, _DECODE_OPTIONAL)
-                coordinate = _decode_coordinate(label, *(point[key] for key in _DECODE_REQUIRED))
-                if "total_prefill_tokens" in point:
-                    value = point["total_prefill_tokens"]
-                    if type(value) is not int or value != 0:
-                        raise ValueError(
-                            f"{label}: a decode point's total_prefill_tokens must be 0, got {_shown(value)}"
-                        )
-                # With or without ``total_prefill_tokens: 0`` it is the same point.
-                _refuse_duplicate(phase, index, coordinate, seen)
-            parsed[phase].append(coordinate)
-    return parsed
-
-
-def _checked_manifest(manifest: object) -> dict:
-    """Re-check the parsed form handed to ``build_grid``; it may have crossed a module or JSON boundary.
-
-    Accepts lists as well as tuples for the coordinates and returns them as tuples.
-    """
-    if not isinstance(manifest, Mapping) or set(manifest) != set(_MANIFEST_KEYS):
-        raise ValueError("manifest must be the result of parse_points_manifest: schema_version, prefill and decode")
-    version = manifest["schema_version"]
-    if type(version) is not int or version not in MANIFEST_SCHEMA_VERSIONS:
-        raise ValueError(f"manifest schema_version must be 1, 2 or 3, got {_shown(version)}")
-    checked: dict = {"schema_version": version, PREFILL: [], DECODE: []}
-    for phase, width in ((PREFILL, 3), (DECODE, 2)):
-        if not isinstance(manifest[phase], list | tuple):
-            raise ValueError(f"{phase}: must be a list of coordinates")
-        seen: dict[tuple[int, ...], int] = {}
-        for index, entry in enumerate(manifest[phase]):
-            label = f"{phase}[{index}]"
-            if not isinstance(entry, list | tuple) or len(entry) != width:
-                raise ValueError(f"{label}: must be a coordinate of {width} integers, got {_shown(entry)}")
-            coordinate = _prefill_coordinate(label, *entry) if phase == PREFILL else _decode_coordinate(label, *entry)
-            _refuse_duplicate(phase, index, coordinate, seen)
-            checked[phase].append(coordinate)
-    return checked
+    return core_grid.parse_points_manifest(raw, _refuse_uneven_split)

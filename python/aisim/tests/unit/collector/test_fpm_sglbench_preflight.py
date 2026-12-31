@@ -499,7 +499,20 @@ def test_an_sglang_import_outside_a_function_is_refused_by_the_helper_of_the_sea
 
 
 def test_the_launcher_modules_are_the_runtime_files_and_the_seam_modules_are_those_that_import_sglang():
-    siblings = sorted(path.stem for path in RUNTIME.glob("sglbench_*.py") if path != MODULE_PATH)
+    # What the collector stages into an SGLang pod beside the preflight, in its order: the files of one pattern
+    # sorted, then those of the other (collector/fpm_forward/sglang_backend.py, ``_STAGED_PATTERNS``). A file
+    # that joins either pattern needs a place in LAUNCHER_MODULES.
+    shared = sorted(path.stem for path in RUNTIME.glob("selfbench_*.py"))
+    launcher = sorted(path.stem for path in RUNTIME.glob("sglbench_*.py") if path != MODULE_PATH)
+    assert shared == [
+        "selfbench_adapter",
+        "selfbench_artifact",
+        "selfbench_content",
+        "selfbench_contract",
+        "selfbench_driver",
+        "selfbench_grid",
+    ]
+    siblings = shared + launcher
     assert list(preflight.LAUNCHER_MODULES) == siblings
     importers = []
     for name in siblings:

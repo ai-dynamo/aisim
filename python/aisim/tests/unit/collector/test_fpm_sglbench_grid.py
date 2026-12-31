@@ -33,6 +33,7 @@ from pathlib import Path
 import pytest
 from collector.fpm_forward.config import _dynamo_cudagraph_axis_points, _freeze_benchmark_points
 from collector.fpm_forward.native_artifact import _expected_scheduled, _validate_seed_regime
+from collector.fpm_forward.runtime import selfbench_grid as core_grid
 from collector.fpm_forward.runtime import sglbench_grid as grid
 from collector.fpm_forward.runtime.sglbench_compat import TESTED_VERSIONS
 
@@ -536,10 +537,13 @@ def test_graph_axis_equals_the_collector_host_mirror_for_every_limit_from_one():
         sizes = tuple(rng.randint(-2, 60) for _ in range(rng.randint(0, 8)))
         vectors.append((sizes, rng.randint(1, 200)))
     for sizes, limit in vectors:
-        assert grid.graph_axis(sizes, limit) == list(_dynamo_cudagraph_axis_points(tuple(sizes), limit)), (sizes, limit)
+        assert core_grid.graph_axis(sizes, limit) == list(_dynamo_cudagraph_axis_points(tuple(sizes), limit)), (
+            sizes,
+            limit,
+        )
     # Below 1 the pod returns no values. The host mirror returns the limit itself there and is never called so.
     for sizes, limit in (((), 0), ((4,), 0), ((4,), -5)):
-        assert grid.graph_axis(sizes, limit) == []
+        assert core_grid.graph_axis(sizes, limit) == []
 
 
 @pytest.mark.parametrize(
@@ -556,14 +560,14 @@ def test_graph_axis_equals_the_collector_host_mirror_for_every_limit_from_one():
     ],
 )
 def test_limit_uniform_hand_worked(values, max_samples, expected):
-    assert grid.limit_uniform(values, max_samples) == expected
+    assert core_grid.limit_uniform(values, max_samples) == expected
 
 
 def test_limit_uniform_keeps_both_ends_and_exactly_max_samples_increasing_values():
     for length in range(3, 140):
         values = [3 * index + 1 for index in range(length)]
         for max_samples in range(2, length):
-            kept = grid.limit_uniform(values, max_samples)
+            kept = core_grid.limit_uniform(values, max_samples)
             assert len(kept) == max_samples
             assert kept[0] == values[0] and kept[-1] == values[-1]
             assert all(low < high for low, high in itertools.pairwise(kept))
@@ -595,7 +599,7 @@ def test_limit_uniform_keeps_both_ends_and_exactly_max_samples_increasing_values
     ],
 )
 def test_limit_graph_axis_hand_worked(values, sizes, max_samples, expected):
-    assert grid.limit_graph_axis(values, sizes, max_samples) == expected
+    assert core_grid.limit_graph_axis(values, sizes, max_samples) == expected
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -789,7 +793,7 @@ def test_generated_grid_invariants(page, chunked, graphs):
 
     # The artifact form: batch totals, six keys, stamps, and AISim's validator accepts each point.
     dicts = built.point_dicts()
-    assert built.digest == grid.grid_digest(dicts)
+    assert built.digest == core_grid.grid_digest(dicts)
     for point, record in zip(points, dicts, strict=True):
         assert list(record) == [
             "point_type",
@@ -1041,7 +1045,7 @@ def test_the_low_end_of_the_prefill_new_token_axis_hand_worked(sizes, n_limit, u
     smallest_cap = dataclasses.replace(NO_CAPS, prefill_max_new_token_samples=2)
     assert grid.prefill_new_token_axis(limits, smallest_cap) == cut_to_two
     # The same low end from the test-side model of SGLang's rule.
-    graph_values = grid.graph_axis(sizes, n_limit)
+    graph_values = core_grid.graph_axis(sizes, n_limit)
     low_end = _expected_low_end(sizes, n_limit)
     assert uncut == sorted({*graph_values, *low_end})
     ends = graph_values if len(graph_values) <= 2 else [graph_values[0], graph_values[-1]]
@@ -1617,7 +1621,7 @@ def test_manifest_grid_keeps_file_order_numbers_across_phases_and_marks_points_e
         (2, 0, 1000),
         (4, 0, 16),
     ]
-    assert built.digest == grid.grid_digest(built.point_dicts())
+    assert built.digest == core_grid.grid_digest(built.point_dicts())
 
     # One phase only: its own list, numbered from 1.
     decode_only = grid.build_grid("decode", MANIFEST_LIMITS, manifest=manifest)
@@ -1832,10 +1836,10 @@ def test_default_grid_for_the_engine_probe_limits(page, pool, first_prefill, fir
     # front after the cut: 66 values.
     new_axis = grid.prefill_new_token_axis(limits, caps)
     uncut = grid.prefill_new_token_axis(limits, NO_CAPS)
-    graph_values = grid.graph_axis(prefill_sizes, 8192)
+    graph_values = core_grid.graph_axis(prefill_sizes, 8192)
     assert len(graph_values) == 115 and uncut == [1, 2, *graph_values]
     assert uncut[:5] == [1, 2, 4, 5, 8] and uncut[-2:] == [7681, 8192]
-    assert new_axis[:2] == [1, 2] and new_axis[2:] == grid.limit_graph_axis(graph_values, prefill_sizes, 64)
+    assert new_axis[:2] == [1, 2] and new_axis[2:] == core_grid.limit_graph_axis(graph_values, prefill_sizes, 64)
     assert len(new_axis) == 66 and new_axis[-1] == 8192
     assert sorted({point.new_tokens for point in prefill if point.batch_size == 1}) == new_axis
 

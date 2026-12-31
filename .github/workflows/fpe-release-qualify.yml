@@ -195,7 +195,8 @@ jobs:
           FPE_BACKEND: ${{ matrix.shard.backend }}
         run: |
           if [ -f "${RELEASE_PROJECT}/src/aisim_core/data/op_latency_pin.json" ]; then
-            python scripts/ci/op_latency_handoff.py unpack "${RUNNER_TEMP}/fpe-handoff/op-latency-data.tar"
+            AISIM_OP_LATENCY_LOCAL=$(python scripts/ci/op_latency_handoff.py unpack --dataset-root "${RUNNER_TEMP}/fpe-handoff/op-latency-data.tar")
+            export AISIM_OP_LATENCY_LOCAL
           fi
           "${RELEASE_PROJECT}/.venv/bin/python" scripts/fpe/run_release_fpe.py probe \
             --system "${FPE_SYSTEM}" --backend "${FPE_BACKEND}" \
@@ -249,8 +250,11 @@ jobs:
         with:
           pattern: fpe-release-results-${{ inputs.release }}@*
           path: fpe-release-results
+          # Keep the reports compressed. Qualification reads only one JSON at
+          # a time and does not need the accompanying CSVs on the runner.
+          skip-decompress: true
       - name: Require complete same-wheel coverage and all required probes
-        run: python scripts/fpe/run_release_fpe.py package
+        run: python scripts/fpe/run_release_fpe.py package --report-archives
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fpe-support-matrix-web-release-${{ inputs.release }}

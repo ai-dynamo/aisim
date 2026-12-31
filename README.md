@@ -72,14 +72,17 @@ python3 -m pip install aisim
 aisim --help
 ```
 
+The base install supports prediction and random search. For the default
+Bayesian optimizer in `aisim recommend`, run `python3 -m pip install 'aisim[search]'`.
+
 ### Default operation data
 
-Since 0.15.0, AISim downloads the default operation database from [`ai-dynamo/aisim-data`](https://huggingface.co/datasets/ai-dynamo/aisim-data) on first use. It selects the revision pinned in the release, verifies file hashes and caches the results. The wheel still includes separate [DeepSeek V4.1 operator profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md).
+Without a configured source, AISim resolves [`ai-dynamo/aisim-data@main`](https://huggingface.co/datasets/ai-dynamo/aisim-data) to one commit per online process. It verifies file hashes and caches the results by commit. Offline runs without a configured source use the release's shipped revision from the cache. A source saved by `aisim init` takes precedence over these defaults.
 
 If your code read `aisim_core/systems/data` inside the installed package, use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a composed root instead.
 
 The first prediction downloads about 241 MiB of operation data and needs network
-access. Later runs reuse the cache. Use a [Hugging Face token](#hugging-face-token) to avoid rate
+access. Later runs reuse the cache if the revision is unchanged. Use a [Hugging Face token](#hugging-face-token) to avoid rate
 limits. Choose when the data arrives:
 
 | Command | Effect |
@@ -92,11 +95,18 @@ limits. Choose when the data arrives:
 | `aisim data status` | Show the pin, cache path and size, saved choice and cached files. |
 | `aisim data clear` | Remove the cache and the saved choice. |
 
-For an offline or air-gapped host, prefetch once while connected, copy the cache
-directory, then run with `AISIM_DATA_OFFLINE=1 AISIM_DATA_CACHE=<copy>`. The cache holds
-the operation data and the Hugging Face model configs. Roots you
-supply with `--systems-paths` or `AICONFIGURATOR_SYSTEMS_PATH` never download
-anything. The [CLI reference](docs/reference/cli.md#default-operation-data) lists
+For an offline or air-gapped host, prefetch while connected and copy the cache
+directory, including the operation data and Hugging Face model configs. Set
+`AISIM_DATA_OFFLINE=1 AISIM_DATA_CACHE=<copy>`. To select a cached commit, use
+`AISIM_DATASET=ai-dynamo/aisim-data@<full SHA>` with the SHA listed under
+`revisions[].revision` by `aisim data status`.
+
+For a [DeepSeek V4.1 operator profile](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md),
+call `dsv41_systems_path` with the cached commit selected. Then unset `AISIM_DATASET`
+before predicting with the returned root. An explicit dataset pin can override
+the profile's tables. Keep offline mode and the cache location set.
+
+The [CLI reference](docs/reference/cli.md#default-operation-data) lists
 every setting, and [Choose how data arrives](docs/reference/cli.md#init-status-clear)
 covers `init`, `status` and `clear`.
 
@@ -165,12 +175,14 @@ Use `aisim` and `aisim_core` for new Python imports; `aisimulate` and `aisimulat
 ### With Dynamo
 
 In a fresh Linux environment with Python 3.12, install the published AISim
-and Dynamo wheels together so pip can select compatible releases.
+and Dynamo wheels together so pip can select compatible releases. Dynamo 1.7.1
+is the first release that provides the integration for stable AISim wheels. This example
+includes Bayesian search. For prediction alone, replace `'aisim[search]'` with `aisim`.
 
 <!-- readme-check: dynamo-install -->
 ```bash
 python3 -m pip install --extra-index-url https://pypi.nvidia.com \
-  --only-binary=aisim,ai-dynamo,ai-dynamo-runtime aisim ai-dynamo
+  --only-binary=aisim,ai-dynamo,ai-dynamo-runtime 'aisim[search]' 'ai-dynamo>=1.7.1'
 python3 -m pip check
 aisim predict --help
 ```
@@ -523,16 +535,16 @@ git checkout "${AISIM_REF:-${AISIMULATE_REF:-main}}"
 
 uv venv --python 3.12 --seed .venv
 source .venv/bin/activate
-uv pip install -e ./python/aisim
+uv pip install -e './python/aisim[search]'
 python -m pip check
 ```
 
 After pulling native Rust changes, rebuild the editable installation with
-`uv pip install --reinstall-package aisim -e ./python/aisim`.
+`uv pip install --reinstall-package aisim -e './python/aisim[search]'`.
 Run the command in the environment that owns your `aisim` executable.
 
-Normal builds do not require Git LFS. AISim downloads operation tables
-from the pinned Hugging Face dataset on first use, including the
+Normal builds do not require Git LFS. AISim uses [the default operation data](#default-operation-data)
+from Hugging Face `main` online or the cached release revision offline, including the
 [DeepSeek-V4.1 SILICON profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md)
 for B300 and GB300. Select the matching profile for each prediction.
 
