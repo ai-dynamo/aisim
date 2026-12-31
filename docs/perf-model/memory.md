@@ -102,12 +102,135 @@ encoded by `mem_fraction_static`. Native estimates return it as
 `memory_breakdown.cuda_graph_reserved_bytes`; naive fallback estimates apply it
 but keep `memory_breakdown=None` because the other components are unavailable.
 
-The Rust `KvCacheEstimateRequest` exposes the same field. Engine replay accepts
-the value in its engine arguments and carries it through native AIC capacity
-rematerialization, so the Python estimator and native scheduler use the same
-rank-local KV capacity. The `aisim predict` YAML exposes it at
-`engine.workers.<role>.kv_cache.capacity.cuda_graph_reserved_bytes`. This API
-does not estimate the reservation; callers must supply a value from a source
+Both `estimate_kv_cache` and `estimate_num_gpu_blocks` accept an optional
+positive integer `context_length`. It is forwarded into the native model build
+as `ModelConfig.max_model_len`. Only `estimate_kv_cache` accepts
+`kv_block_size`, the tokens-per-block value for native SlidingWindowSpec
+reservation. `estimate_num_gpu_blocks` does not accept `kv_block_size`. It
+accepts `scheduler_block_size` and forwards that size into the native
+reservation internally. When `estimate_kv_cache` omits `kv_block_size`, it
+uses `scheduler_block_size` for the same reservation so the two calls agree
+on one block size. Invalid values (`0`, negative, boolean, non-integer) raise
+before any naive fallback.
+
+`ModelConfig` also carries optional positive integers `max_model_len`,
+`max_num_batched_tokens`, and `kv_block_size`. The estimator sets
+`max_num_batched_tokens` from the caller's `max_num_tokens` (the per-iteration
+token budget). An unset `max_model_len` leaves the idealized hybrid-SWA inverse
+in place; omitting only `kv_block_size` still uses the block-aligned path with
+its default block size once `max_model_len` is set.
+
+### Native vLLM SlidingWindowSpec token capacity
+
+For hybrid sliding-window models on **vLLM** (gpt-oss, Gemma 4 mix, Muse
+Glimmer, Step-3.7, and other callers of
+`BaseModel._vllm_swa_batch_capacity`), when `max_model_len` is set the native
+estimator uses `calc_vllm_swa_batch_cap` instead of the idealized
+window-capped byte inverse. Non-vLLM backends, or vLLM without
+`max_model_len`, keep `get_kvcache_max_tokens`. Decode context parallelism
+with `dcp_size > 1` is rejected on this SlidingWindowSpec path
+(`NotImplementedError` on the model; `estimate_kv_cache` surfaces it as a
+context-parallelism `ValueError` so naive fallback cannot hide it).
+
+The reservation matches vLLM's per-request SlidingWindowSpec block count. The
+number of in-flight batches follows the resolved vLLM release and
+`async_scheduling` (`estimate_kv_cache` and `estimate_num_gpu_blocks` forward
+that flag onto `ModelConfig`). The token count is a synthetic capacity from
+the byte budget, not a measured vLLM cache total.
+
+```text
+batches = 1
+    when async_scheduling is false,
+    or the resolved release is older than 0.26.0,
+    or the release is omitted or unparseable
+batches = 2
+    when the resolved release is 0.26.0 or newer, including 0.32.0,
+    and async_scheduling is true or omitted (vLLM's default at PP=1)
+swa_seq_tokens = min(W - 1 + batches * max_num_batched_tokens, max_model_len)
+swa_reservation = (ceil(swa_seq_tokens / block_size) + 1) * block_size
+effective_per_token = global_per_token
+    + swa_per_token * swa_reservation / max_model_len
+capacity_tokens = floor(kv_budget_bytes / effective_per_token)
+```
+
+Here `W` is the model sliding window, `block_size` is `kv_block_size` (or
+`scheduler_block_size` when that is omitted), and the per-token rates are the
+model's global-layer and SWA-layer byte rates. A direct call to
+`calc_vllm_swa_batch_cap` that omits `backend_version` keeps one batch, which
+is this helper's historical result. The estimator stores the database's
+resolved release on the model, so a fleet `current` pin of 0.32.0 uses two
+batches unless `async_scheduling` is false. `pp_size` greater than 1 raises
+`NotImplementedError` from the model and `ValueError` from `estimate_kv_cache`.
+The PP=1 reservation is unchanged. The grouped FPM pool bound later
+in this page still prices `2 * max_num_tokens` inside its own page count. That
+bound and this token-capacity formula are separate calculations.
+
+`capacity_tokens` is the hybrid pool size, not the longest sequence that fits.
+`get_kvcache_bytes_per_sequence` charges sliding layers only up to the window
+and global layers for the whole sequence. Those two charges diverge. The
+61-token count below is the one-batch result: `backend_version` is omitted, so
+the helper keeps a single in-flight batch. With window 16,
+`max_num_batched_tokens` 16, `max_model_len` 1024, both per-token rates 64,
+block size 16, and a 4096-byte budget, that pool count is 61 tokens and one
+sequence of that length costs 4928 bytes. vLLM 0.32 with async scheduling uses
+two batches and yields 60 tokens for those same inputs. The longest sequence
+that stays inside the budget is 48 tokens (`get_kvcache_max_tokens`). Gemma 4,
+gpt-oss, Muse Glimmer, and Step-3.7 take this pool count on the vLLM path only
+when `max_model_len` is set and the sliding window is at least 1. Other
+backends, and vLLM without a context limit, keep `get_kvcache_max_tokens`.
+
+Step-3.7 has 33 sliding layers and 12 global layers. vLLM 0.32 uniform-page
+grouping (`_get_kv_cache_groups_uniform_page_size` at
+`5df63a7203cdb9328d824a27b682e77c7b9928be`) uses group size 12, because 33 is
+not below 1.5 times 12. The stride split is three sliding groups of 11 and
+one global group of 12, so the shared block is 12 layers wide. Each
+sliding group is one layer short of that width, and vLLM logs those 3 as
+padding. It does not add phantom layers to the groups. Step-3.7's
+SlidingWindowSpec rates stay
+the real 33 and 12 layers. The config-only cold-request bound prices four
+groups of width 12 for that same pair.
+
+Rust `KvCacheEstimateRequest` forwards optional `context_length`, optional
+`async_scheduling` when it is set, and, when `engine.kv_block_size` is set,
+both `scheduler_block_size` and `kv_block_size`. An omitted `async_scheduling`
+stays off the keyword dict and keeps Python's default. AIC scalar capacity
+kwargs forward `context_length` from the rank's `max_model_len`,
+`scheduler_block_size`, and `async_scheduling` when the rank sets it
+(`estimate_num_gpu_blocks` rejects a direct `kv_block_size` kwarg and
+re-forwards the scheduler size). The grouped FPM branch of `estimate_kv_cache`
+validates `kv_block_size` and `async_scheduling`, then does not pass either
+value to `estimate_cache_budget`. Its window bound always counts two in-flight
+batches (`STARTUP_IN_FLIGHT_BATCHES` in
+`crates/core/src/perfmodel/fpm/resources.rs`) and the profile's own
+`block_size_tokens`. The scalar native path still fills an omitted
+`kv_block_size` from `scheduler_block_size` and forwards `async_scheduling`.
+`aisim.capacity.estimate_num_gpu_blocks` accepts the same
+flag. Python preflight and native rematerialization both pass the rank value,
+including `scheduler.async_scheduling: false` and the synchronous setting an
+ngram draft forces before the estimate. On vLLM 0.26.0 and later that false
+value reserves one in-flight batch. Callers that omit `context_length` keep
+the idealized SWA inverse even on vLLM. Sweeper load resolution (`kv_load`) and shape feasibility
+(`feasible_shape_tokens` / `model_hw`) pass `context_length` together with the
+engine's resolved page size (`resolve_block_size`: vLLM **64**, SGLang **1**,
+TRT-LLM **32**). When the search lists several `{role}_block_size` values,
+feasibility keeps a parallel shape that can hold the sequence at any listed
+page. SlidingWindowSpec reservation is not monotonic in page size, so the
+smallest listed page is not a capacity bound. Load resolution still prices
+each sampled page on its own. Support planning (`plan.py`) passes
+`context_length` and that resolved page size, and does not forward
+`async_scheduling`, so the estimate keeps the estimator default. It uses a
+linear profile's probe-measured block size when that evidence supplies one, and
+keeps the framework default for grouped profiles and for linear profiles
+without a measured block. Callers that
+omit `kv_block_size` / `scheduler_block_size` still fall back to the native
+SWA default of **16** tokens per block.
+
+The Rust `KvCacheEstimateRequest` also exposes `cuda_graph_reserved_bytes`.
+Engine replay accepts the value in its engine arguments and carries it through
+native AIC capacity rematerialization, so the Python estimator and native
+scheduler use the same rank-local KV capacity. The `aisim predict` YAML exposes
+it at `engine.workers.<role>.kv_cache.capacity.cuda_graph_reserved_bytes`. This
+API does not estimate the reservation; callers must supply a value from a source
 they trust.
 
 Serialized Rust requests and estimates that omit the field remain compatible
@@ -252,6 +375,14 @@ or replicate evenly across the tensor-parallel ranks. Sliding layers default
 to 512 tokens. With bidirectional attention set to `all`, a serialized window
 of 1,024 becomes 513 tokens in the initialized model. On vLLM 0.28 through 0.31, supported Transformers versions can read different head counts from the same Gemma checkpoint. The SDK checks the collection image in the selected performance database when that changes a rank’s attention geometry. A direct `get_model` call can pass that database with `database=...`.
 To identify the Gemma runtime for that estimate, the SDK requires collection metadata for each nonempty table in the selected version. Schema 1 uses the directory’s runtime. Schema 2 can identify the runtime separately for each collection that contributed rows.
+
+Gemma 4 HF configs may set `num_kv_shared_layers` for trailing decoder layers
+that reuse an earlier layer's KV. Those trailing layers do **not** own cache on
+any backend: `Gemma4MixModel` drops them from owner counts used by
+`get_kvcache_elements_per_token`, `get_kvcache_bytes_per_sequence`,
+`get_kvcache_max_tokens`, and `get_kvcache_batch_capacity`. Compute still walks
+every `layer_types` entry. Supported packaged configs currently set
+`num_kv_shared_layers` to 0.
 
 DeepSeek V4 Flash and Pro expose 3,915 and 5,610 marginal compressed-cache bytes
 per token. Their runtime also reserves compressor state, live sliding and prefill

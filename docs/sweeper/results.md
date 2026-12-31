@@ -19,10 +19,10 @@ the selected `recommendations/*.yaml` prediction inputs.
 ```python
 result = sweeper.run(config, top_n=5, candidate_retention="all")
 
-result.to_json()                 # lossless interchange
-result.to_csv()                  # documented analysis view
-result.counts.failed             # machine-readable outcome counts
-result.selected_candidates       # top-N or Pareto candidates
+result.to_json()  # lossless interchange
+result.to_csv()  # documented analysis view
+result.counts.failed  # machine-readable outcome counts
+result.selected_candidates  # top-N or Pareto candidates
 ```
 
 `Sweeper.run(config)` returns `SweepResult`, the single public execution result. Callers that need

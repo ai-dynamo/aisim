@@ -291,6 +291,39 @@ def test_block_size_must_be_positive():
         )
 
 
+def test_capacity_forwards_resolved_block_size_into_estimate(tmp_path, monkeypatch):
+    """Analytical load resolution must pass the engine page size into SWA capacity."""
+    from aisim.sweeper import kv_load
+
+    observed = []
+    systems_root = tmp_path / "systems"
+    systems_root.mkdir()
+
+    def capacity(*args, **kwargs):
+        observed.append(kwargs.get("kv_block_size"))
+        return 10_000
+
+    monkeypatch.setattr(kv_load, "estimate_kv_tokens", capacity)
+    kv_load._per_rank_capacity_tokens.cache_clear()
+    sample = _sample("agg")
+    sample["agg_block_size"] = None  # resolve_block_size(vllm) -> 64
+    sample["context_length"] = 128
+    # Avoid resolving the default systems tree before the capacity mock runs.
+    sample["forward_pass_estimators"] = {"agg": {"config": {"systems_paths": [str(systems_root)]}}}
+    try:
+        result = resolve_kv_load(
+            sample,
+            workload=Workload(isl=32, osl=32, kv_load_ratio=1.0, request_count=1),
+            parallel_config=ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1),
+            ratio=1.0,
+            backend_version="0.19.0",
+        )
+    finally:
+        kv_load._per_rank_capacity_tokens.cache_clear()
+    assert observed == [64]
+    assert result.role_capacity_tokens["agg"] == (10_000 // 64) * 64
+
+
 def test_average_tokens_per_request_must_be_positive(monkeypatch):
     config = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
     monkeypatch.setattr(

@@ -13,6 +13,7 @@ Covers the three things this model adds on top of HybridMoEModel:
 """
 
 import json
+import math
 
 import pytest
 
@@ -23,6 +24,26 @@ from aisim_core.sdk.models.step3p7 import Step3p7Model
 from aisim_core.sdk.utils import _parse_hf_config_json
 
 pytestmark = pytest.mark.unit
+
+
+def _uniform_page_group_widths(num_swa: int, num_global: int, version: str) -> tuple[int, ...]:
+    """vLLM uniform-page group width for one release.
+
+    0.31.0 through 0.33.0 use the larger count when it is under 1.5 times the
+    smaller count, and the smaller count otherwise. v0.14.0 uses 1.25.
+    """
+    smaller, larger = sorted((num_swa, num_global))
+    if version in {"0.31.0", "0.32.0", "0.33.0"}:
+        return (larger if 2 * larger < 3 * smaller else smaller,)
+    if version == "0.14.0":
+        return (larger if 4 * larger < 5 * smaller else smaller,)
+    raise ValueError(version)
+
+
+def _uniform_page_group_sizes(count: int, group_size: int) -> tuple[int, ...]:
+    """Real layers per group after ``layers[i::num_groups]``. No padding names."""
+    n_groups = math.ceil(count / group_size)
+    return tuple(len(range(i, count, n_groups)) for i in range(n_groups))
 
 
 def _step37_hf_config():
@@ -141,6 +162,37 @@ class TestStep3p7KVCache:
         model = self._make_model()
         assert model._swa_global_counts() == (33, 12)
 
+    def test_vllm_032_groups_33_swa_and_12_global_without_phantom_layers(self):
+        """vLLM 0.32 stride-splits this pair; SlidingWindowSpec keeps the real counts.
+
+        Group size is 12 because 33 is not below 1.5 * 12. The split is three
+        sliding groups of 11 and one global group of 12. The shared block is
+        12 layers wide, so each sliding group is one layer short of that width.
+        vLLM logs those 3 layers as padding and does not append them. The
+        config-only cold-request bound still prices four groups of width 12.
+        """
+        widths = _uniform_page_group_widths(33, 12, "0.32.0")
+        assert widths == (12,)
+        swa_groups = _uniform_page_group_sizes(33, widths[0])
+        global_groups = _uniform_page_group_sizes(12, widths[0])
+        assert swa_groups == (11, 11, 11)
+        assert global_groups == (12,)
+        assert sum(swa_groups) == 33
+        assert sum(global_groups) == 12
+        assert max(swa_groups + global_groups) == 12
+        assert widths[0] - (33 % widths[0]) == 3
+        assert _uniform_page_group_widths(33, 12, "0.14.0") == (12,)
+        # Gemma 4 is 50 and 10; Muse Glimmer is 39 and 13. Both divide evenly.
+        assert _uniform_page_group_widths(50, 10, "0.32.0") == (10,)
+        assert _uniform_page_group_sizes(50, 10) == (10, 10, 10, 10, 10)
+        assert _uniform_page_group_sizes(10, 10) == (10,)
+        assert _uniform_page_group_widths(39, 13, "0.32.0") == (13,)
+        assert _uniform_page_group_sizes(39, 13) == (13, 13, 13)
+        assert _uniform_page_group_sizes(13, 13) == (13,)
+
+        model = self._make_model()
+        assert model._swa_global_counts() == (33, 12)
+
     def test_kv_ratio_at_16k_is_about_0_29(self):
         """SWA-512 layers cap while global layers grow -> ~0.29x an all-global model."""
         model = self._make_model()
@@ -173,6 +225,40 @@ class TestStep3p7KVCache:
         # dense gate_up + act + down = 3 ops on each side.
         assert len(ctx) == 3
         assert len(gen) == 3
+
+    def test_vllm_swa_batch_capacity_and_fallbacks(self):
+        """vLLM SlidingWindowSpec capacity for Step3.7; falls back off-vLLM / without max_model_len."""
+        from aisim_core.sdk.models.helpers import calc_vllm_swa_batch_cap
+
+        budget = 1e12
+        max_batch = 256
+        model = self._make_model()
+        model._backend_name = "vllm"
+        model.config.max_model_len = 4096
+        model.config.max_num_batched_tokens = 8192
+        model.config.kv_block_size = 16
+
+        num_swa, num_global = model._swa_global_counts()
+        per = model._kv_per_layer_per_token()
+        expected = calc_vllm_swa_batch_cap(
+            model._hybrid_config.sliding_window_size,
+            model.config.max_num_batched_tokens,
+            model.config.max_model_len,
+            num_global * per,
+            num_swa * per,
+            model.config.kv_block_size,
+            budget,
+        )
+        assert model.get_kvcache_batch_capacity(budget, max_batch) == expected
+        assert expected != model.get_kvcache_max_tokens(budget)
+
+        model.config.max_model_len = None
+        assert model.get_kvcache_batch_capacity(budget, max_batch) == model.get_kvcache_max_tokens(budget)
+
+        non_vllm = self._make_model()
+        non_vllm.config.max_model_len = 4096
+        non_vllm.config.max_num_batched_tokens = 8192
+        assert non_vllm.get_kvcache_batch_capacity(budget, max_batch) == non_vllm.get_kvcache_max_tokens(budget)
 
 
 def test_step3p7_parses_the_published_checkpoint_schema():

@@ -1,0 +1,136 @@
+2026-09-16 22:41:01,479 - INFO - Successfully registered TerratorchFix model with vLLM, this is only required to support vLLM >0.21.0 <=0.24.0 due to a known bug
+2026-09-16 22:41:01,480 - INFO - Successfully registered BartForConditionalGeneration, Florence2ForConditionalGeneration with vLLM
+(APIServer pid=7031) INFO 09-16 22:41:01 [api_utils.py:339] 
+(APIServer pid=7031) INFO 09-16 22:41:01 [api_utils.py:339]        █     █     █▄   ▄█
+(APIServer pid=7031) INFO 09-16 22:41:01 [api_utils.py:339]  ▄▄ ▄█ █     █     █ ▀▄▀ █  version 0.24.0+rhaiv.13
+(APIServer pid=7031) INFO 09-16 22:41:01 [api_utils.py:339]   █▄█▀ █     █     █     █  model   /mnt/models
+(APIServer pid=7031) INFO 09-16 22:41:01 [api_utils.py:339]    ▀▀  ▀▀▀▀▀ ▀▀▀▀▀ ▀     ▀
+(APIServer pid=7031) INFO 09-16 22:41:01 [api_utils.py:339] 
+(APIServer pid=7031) INFO 09-16 22:41:01 [api_utils.py:273] non-default args: {'model_tag': '/mnt/models', 'disable_uvicorn_access_log': True, 'ssl_keyfile': '/var/run/kserve/tls/tls.key', 'ssl_certfile': '/var/run/kserve/tls/tls.crt', 'enable_ssl_refresh': True, 'model': '/mnt/models', 'served_model_name': ['gemma-4-31b-it-nvfp4']}
+(APIServer pid=7031) INFO 09-16 22:41:14 [model.py:598] Resolved architecture: Gemma4ForConditionalGeneration
+(APIServer pid=7031) INFO 09-16 22:41:14 [model.py:1725] Using max model len 262144
+(APIServer pid=7031) INFO 09-16 22:41:16 [scheduler.py:252] Chunked prefill is enabled with max_num_batched_tokens=8192.
+(APIServer pid=7031) INFO 09-16 22:41:16 [config.py:91] Gemma4 model has heterogeneous head dimensions (head_dim=256, global_head_dim=512). Using FA4 for all layers to avoid mixed FA3/FA4 penalty.
+(APIServer pid=7031) INFO 09-16 22:41:16 [vllm.py:1006] Asynchronous scheduling is enabled.
+(APIServer pid=7031) INFO 09-16 22:41:16 [kernel.py:276] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'])
+(APIServer pid=7031) WARNING 09-16 22:41:16 [cuda.py:322] Forcing --disable_chunked_mm_input for models with multimodal-bidirectional attention.
+(APIServer pid=7031) INFO 09-16 22:41:16 [compilation.py:310] Enabled custom fusions: act_quant
+(EngineCore pid=7318) 2026-09-16 22:41:31,645 - INFO - Successfully registered TerratorchFix model with vLLM, this is only required to support vLLM >0.21.0 <=0.24.0 due to a known bug
+(EngineCore pid=7318) 2026-09-16 22:41:32,280 - INFO - Successfully registered BartForConditionalGeneration, Florence2ForConditionalGeneration with vLLM
+(EngineCore pid=7318) INFO 09-16 22:41:32 [core.py:114] Initializing a V1 LLM engine (v0.24.0+rhaiv.13) with config: model='/mnt/models', speculative_config=None, tokenizer='/mnt/models', skip_tokenizer_init=False, tokenizer_mode=auto, revision=None, tokenizer_revision=None, trust_remote_code=False, dtype=torch.bfloat16, max_seq_len=262144, download_dir=None, load_format=auto, tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs, disable_custom_all_reduce=False, quantization=compressed-tensors, quantization_config=None, enforce_eager=False, enable_return_routed_experts=False, kv_cache_dtype=auto, device_config=cuda, structured_outputs_config=StructuredOutputsConfig(backend='auto', disable_any_whitespace=False, disable_additional_properties=False, reasoning_parser='', reasoning_parser_plugin='', enable_in_reasoning=False), observability_config=ObservabilityConfig(show_hidden_metrics_for_version=None, otlp_traces_endpoint=None, collect_detailed_traces=None, kv_cache_metrics=False, kv_cache_metrics_sample=0.01, cudagraph_metrics=False, enable_layerwise_nvtx_tracing=False, enable_mfu_metrics=False, enable_mm_processor_stats=False, enable_logging_iteration_details=False, jit_monitor_verbose=False), seed=0, served_model_name=gemma-4-31b-it-nvfp4, enable_prefix_caching=True, enable_chunked_prefill=True, pooler_config=None, compilation_config={'mode': <CompilationMode.VLLM_COMPILE: 3>, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'inductor', 'custom_ops': ['none'], 'ir_enable_torch_wrap': True, 'splitting_ops': ['vllm::unified_attention_with_output', 'vllm::unified_mla_attention_with_output', 'vllm::mamba_mixer2', 'vllm::mamba_mixer', 'vllm::short_conv', 'vllm::linear_attention', 'vllm::plamo2_mamba_mixer', 'vllm::qwen_gdn_attention_core', 'vllm::gdn_attention_core_xpu', 'vllm::olmo_hybrid_gdn_full_forward', 'vllm::kda_attention', 'vllm::sparse_attn_indexer', 'vllm::rocm_aiter_sparse_attn_indexer', 'vllm::deepseek_v4_attention', 'vllm::unified_kv_cache_update', 'vllm::unified_mla_kv_cache_update'], 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'compile_sizes': [], 'compile_ranges_endpoints': [8192], 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'size_asserts': False, 'alignment_asserts': False, 'scalar_asserts': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>, 'cudagraph_num_of_warmups': 1, 'cudagraph_capture_sizes': [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512], 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': False, 'pass_config': {'fuse_norm_quant': False, 'fuse_act_quant': True, 'fuse_attn_quant': False, 'enable_sp': False, 'fuse_gemm_comms': False, 'fuse_allreduce_rms': False, 'fuse_rope_kvcache_cat_mla': False, 'fuse_act_padding': False}, 'max_cudagraph_capture_size': 512, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': False, 'static_all_moe_layers': []}, kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native']), enable_flashinfer_autotune=True, moe_backend='auto', linear_backend='auto')
+(EngineCore pid=7318) INFO 09-16 22:41:34 [parallel_state.py:1588] world_size=1 rank=0 local_rank=0 distributed_init_method=tcp://10.131.22.47:32831 backend=nccl
+(EngineCore pid=7318) INFO 09-16 22:41:34 [parallel_state.py:1923] rank 0 in world size 1 is assigned as DP rank 0, PP rank 0, PCP rank 0, TP rank 0, EP rank N/A, EPLB rank N/A
+(EngineCore pid=7318) INFO 09-16 22:41:35 [topk_topp_sampler.py:55] Using FlashInfer for top-p & top-k sampling.
+(EngineCore pid=7318) INFO 09-16 22:41:36 [gpu_model_runner.py:5198] Starting to load model /mnt/models...
+(EngineCore pid=7318) INFO 09-16 22:41:36 [vllm.py:1006] Asynchronous scheduling is enabled.
+(EngineCore pid=7318) INFO 09-16 22:41:36 [kernel.py:276] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'])
+(EngineCore pid=7318) INFO 09-16 22:41:36 [compilation.py:310] Enabled custom fusions: act_quant
+(EngineCore pid=7318) INFO 09-16 22:41:36 [__init__.py:937] Using MarlinNvFp4LinearKernel for NVFP4 GEMM
+(EngineCore pid=7318) INFO 09-16 22:41:36 [cuda.py:480] Using FLASH_ATTN attention backend out of potential backends: ['FLASH_ATTN', 'TRITON_ATTN', 'FLEX_ATTENTION'].
+(EngineCore pid=7318) INFO 09-16 22:41:36 [flash_attn.py:670] Using FlashAttention version 4
+(EngineCore pid=7318) INFO 09-16 22:41:37 [weight_utils.py:849] Filesystem type for checkpoints: XFS. Checkpoint size: 21.67 GiB. Available RAM: 1688.09 GiB.
+(EngineCore pid=7318) INFO 09-16 22:41:37 [weight_utils.py:872] Auto-prefetch is disabled because the filesystem (XFS) is not a recognized network FS (NFS/Lustre). If you want to force prefetching, start vLLM with --safetensors-load-strategy=prefetch.
+(EngineCore pid=7318) 
+Loading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]
+(EngineCore pid=7318) 
+Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:05<00:00,  5.49s/it]
+(EngineCore pid=7318) 
+Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:05<00:00,  5.49s/it]
+(EngineCore pid=7318) 
+(EngineCore pid=7318) INFO 09-16 22:41:43 [default_loader.py:430] Loading weights took 5.70 seconds
+(EngineCore pid=7318) WARNING 09-16 22:41:43 [marlin.py:34] Your GPU does not have native support for FP4 computation but FP4 quantization is being used. Weight-only FP4 compression will be used leveraging the Marlin kernel. This may degrade performance for compute-heavy workloads.
+(EngineCore pid=7318) WARNING 09-16 22:41:43 [compressed_tensors_w4a4_nvfp4.py:102] In NVFP4 linear, the weight global scale is different for parallel layers (e.g. q_proj, k_proj, v_proj). This  will likely result in reduced accuracy. Please verify the model accuracy. Consider using a checkpoint with a shared global NVFP4 scale for fused layers.
+(EngineCore pid=7318) INFO 09-16 22:41:44 [gpu_model_runner.py:5293] Model loading took 19.78 GiB memory and 6.900585 seconds
+(EngineCore pid=7318) INFO 09-16 22:41:44 [gpu_model_runner.py:6309] Encoder cache will be initialized with a budget of 8192 tokens, and profiled with 3 video items of the maximum feature size.
+(EngineCore pid=7318) INFO 09-16 22:42:21 [backends.py:1089] Using cache directory: /tmp/vllm/torch_compile_cache/3bccc62505/rank_0_0/backbone for vLLM's torch.compile
+(EngineCore pid=7318) INFO 09-16 22:42:21 [backends.py:1148] Dynamo bytecode transform time: 11.69 s
+(EngineCore pid=7318) INFO 09-16 22:42:28 [backends.py:378] Cache the graph of compile range (1, 8192) for later use
+(EngineCore pid=7318) INFO 09-16 22:42:41 [backends.py:393] Compiling a graph for compile range (1, 8192) takes 18.25 s
+(EngineCore pid=7318) INFO 09-16 22:42:49 [decorators.py:708] saved AOT compiled function to /tmp/vllm/torch_compile_cache/torch_aot_compile/99336e9b4cacfa26bfefd3e00c7aa032b41c5c24b3d3dda935c34684df91fa66/rank_0_0/model
+(EngineCore pid=7318) INFO 09-16 22:42:49 [monitor.py:53] torch.compile took 39.29 s in total
+(EngineCore pid=7318) INFO 09-16 22:42:50 [monitor.py:81] Initial profiling/warmup run took 1.49 s
+(EngineCore pid=7318) INFO 09-16 22:42:58 [gpu_model_runner.py:6521] Profiling CUDA graph memory: PIECEWISE=51 (largest=512), FULL=51 (largest=512)
+(EngineCore pid=7318) INFO 09-16 22:43:12 [gpu_model_runner.py:6626] Estimated CUDA graph memory: 0.76 GiB total
+(EngineCore pid=7318) INFO 09-16 22:43:13 [gpu_worker.py:508] Available KV cache memory: 103.92 GiB
+(EngineCore pid=7318) INFO 09-16 22:43:13 [gpu_worker.py:523] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9200 is equivalent to --gpu-memory-utilization=0.9146 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9254. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(EngineCore pid=7318) INFO 09-16 22:43:13 [kv_cache_utils.py:2146] GPU KV cache size: 1,007,303 tokens
+(EngineCore pid=7318) INFO 09-16 22:43:13 [kv_cache_utils.py:2147] Maximum concurrency for 262,144 tokens per request: 3.84x
+(EngineCore pid=7318) INFO 09-16 22:43:13 [deep_gemm.py:175] deep_gemm not found in site-packages, trying vendored vllm.third_party.deep_gemm
+(EngineCore pid=7318) INFO 09-16 22:43:13 [deep_gemm.py:202] DeepGEMM PDL enabled on vllm.third_party.deep_gemm.
+(EngineCore pid=7318) 2026-09-16 22:43:13,569 - INFO - autotuner.py:622 - flashinfer.jit: [Autotuner]: Autotuning process starts ...
+(EngineCore pid=7318) 2026-09-16 22:43:14,389 - INFO - autotuner.py:641 - flashinfer.jit: [Autotuner]: Autotuning process ends
+(EngineCore pid=7318) 
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):   0%|          | 0/51 [00:00<?, ?it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):   2%|▏         | 1/51 [00:00<00:06,  7.92it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):   4%|▍         | 2/51 [00:00<00:06,  7.94it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):   6%|▌         | 3/51 [00:00<00:05,  8.01it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):   8%|▊         | 4/51 [00:00<00:05,  8.10it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  10%|▉         | 5/51 [00:00<00:05,  8.37it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  12%|█▏        | 6/51 [00:00<00:05,  8.39it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  14%|█▎        | 7/51 [00:00<00:05,  8.46it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  16%|█▌        | 8/51 [00:00<00:05,  8.57it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  18%|█▊        | 9/51 [00:01<00:04,  8.90it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  20%|█▉        | 10/51 [00:01<00:04,  9.02it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  22%|██▏       | 11/51 [00:01<00:04,  9.11it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  24%|██▎       | 12/51 [00:01<00:04,  9.23it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  27%|██▋       | 14/51 [00:01<00:03,  9.78it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  31%|███▏      | 16/51 [00:01<00:03, 10.10it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  35%|███▌      | 18/51 [00:01<00:03, 10.66it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  39%|███▉      | 20/51 [00:02<00:02, 10.97it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  43%|████▎     | 22/51 [00:02<00:02, 11.22it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  47%|████▋     | 24/51 [00:02<00:02, 11.55it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  51%|█████     | 26/51 [00:02<00:02, 12.06it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  55%|█████▍    | 28/51 [00:02<00:01, 12.40it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  59%|█████▉    | 30/51 [00:02<00:01, 12.77it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  63%|██████▎   | 32/51 [00:03<00:01, 13.10it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  67%|██████▋   | 34/51 [00:03<00:01, 13.70it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  71%|███████   | 36/51 [00:03<00:01, 14.04it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  75%|███████▍  | 38/51 [00:03<00:00, 14.33it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  78%|███████▊  | 40/51 [00:03<00:00, 14.78it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  82%|████████▏ | 42/51 [00:03<00:00, 15.79it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  86%|████████▋ | 44/51 [00:03<00:00, 16.76it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  92%|█████████▏| 47/51 [00:03<00:00, 18.04it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  98%|█████████▊| 50/51 [00:04<00:00, 18.88it/s]
+Capturing CUDA graphs (mixed prefill-decode, PIECEWISE): 100%|██████████| 51/51 [00:04<00:00, 12.44it/s]
+(EngineCore pid=7318) 
+Capturing CUDA graphs (decode, FULL):   0%|          | 0/51 [00:00<?, ?it/s]
+Capturing CUDA graphs (decode, FULL):   2%|▏         | 1/51 [00:00<00:08,  6.20it/s]
+Capturing CUDA graphs (decode, FULL):   4%|▍         | 2/51 [00:00<00:07,  6.18it/s]
+Capturing CUDA graphs (decode, FULL):   6%|▌         | 3/51 [00:00<00:07,  6.23it/s]
+Capturing CUDA graphs (decode, FULL):   8%|▊         | 4/51 [00:00<00:07,  6.33it/s]
+Capturing CUDA graphs (decode, FULL):  10%|▉         | 5/51 [00:00<00:06,  6.58it/s]
+Capturing CUDA graphs (decode, FULL):  12%|█▏        | 6/51 [00:00<00:06,  6.72it/s]
+Capturing CUDA graphs (decode, FULL):  14%|█▎        | 7/51 [00:01<00:06,  6.88it/s]
+Capturing CUDA graphs (decode, FULL):  16%|█▌        | 8/51 [00:01<00:06,  7.04it/s]
+Capturing CUDA graphs (decode, FULL):  18%|█▊        | 9/51 [00:01<00:05,  7.35it/s]
+Capturing CUDA graphs (decode, FULL):  20%|█▉        | 10/51 [00:01<00:05,  7.55it/s]
+Capturing CUDA graphs (decode, FULL):  22%|██▏       | 11/51 [00:01<00:05,  7.76it/s]
+Capturing CUDA graphs (decode, FULL):  24%|██▎       | 12/51 [00:01<00:04,  7.98it/s]
+Capturing CUDA graphs (decode, FULL):  25%|██▌       | 13/51 [00:01<00:04,  8.40it/s]
+Capturing CUDA graphs (decode, FULL):  27%|██▋       | 14/51 [00:01<00:04,  8.68it/s]
+Capturing CUDA graphs (decode, FULL):  29%|██▉       | 15/51 [00:01<00:04,  8.98it/s]
+Capturing CUDA graphs (decode, FULL):  33%|███▎      | 17/51 [00:02<00:03,  9.71it/s]
+Capturing CUDA graphs (decode, FULL):  37%|███▋      | 19/51 [00:02<00:03, 10.16it/s]
+Capturing CUDA graphs (decode, FULL):  41%|████      | 21/51 [00:02<00:02, 10.60it/s]
+Capturing CUDA graphs (decode, FULL):  45%|████▌     | 23/51 [00:02<00:02, 11.01it/s]
+Capturing CUDA graphs (decode, FULL):  49%|████▉     | 25/51 [00:02<00:02, 11.65it/s]
+Capturing CUDA graphs (decode, FULL):  53%|█████▎    | 27/51 [00:03<00:01, 12.12it/s]
+Capturing CUDA graphs (decode, FULL):  57%|█████▋    | 29/51 [00:03<00:01, 12.67it/s]
+Capturing CUDA graphs (decode, FULL):  61%|██████    | 31/51 [00:03<00:01, 13.24it/s]
+Capturing CUDA graphs (decode, FULL):  65%|██████▍   | 33/51 [00:03<00:01, 14.11it/s]
+Capturing CUDA graphs (decode, FULL):  69%|██████▊   | 35/51 [00:03<00:01, 14.80it/s]
+Capturing CUDA graphs (decode, FULL):  73%|███████▎  | 37/51 [00:03<00:00, 15.50it/s]
+Capturing CUDA graphs (decode, FULL):  76%|███████▋  | 39/51 [00:03<00:00, 16.30it/s]
+Capturing CUDA graphs (decode, FULL):  82%|████████▏ | 42/51 [00:03<00:00, 18.09it/s]
+Capturing CUDA graphs (decode, FULL):  88%|████████▊ | 45/51 [00:04<00:00, 20.05it/s]
+Capturing CUDA graphs (decode, FULL):  94%|█████████▍| 48/51 [00:11<00:02,  1.18it/s]
+Capturing CUDA graphs (decode, FULL):  98%|█████████▊| 50/51 [00:18<00:01,  1.51s/it]
+Capturing CUDA graphs (decode, FULL): 100%|██████████| 51/51 [00:19<00:00,  2.65it/s]
+(EngineCore pid=7318) INFO 09-16 22:43:39 [gpu_model_runner.py:6694] Graph capturing finished in 25 secs, took 0.67 GiB
+(EngineCore pid=7318) INFO 09-16 22:43:39 [gpu_worker.py:667] CUDA graph pool memory: 0.67 GiB (actual), 0.76 GiB (estimated), difference: 0.09 GiB (13.5%).
+(EngineCore pid=7318) INFO 09-16 22:43:39 [jit_monitor.py:60] Kernel JIT monitor activated — Triton JIT compilations during inference will be logged as warnings.
+(EngineCore pid=7318) INFO 09-16 22:43:39 [core.py:337] init engine (profile, create kv cache, warmup model) took 115.20 s (compilation: 39.29 s)
+(EngineCore pid=7318) INFO 09-16 22:43:39 [kernel.py:276] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'])
+(APIServer pid=7031) INFO 09-16 22:43:39 [api_server.py:577] Supported tasks: ['generate']
+(APIServer pid=7031) WARNING 09-16 22:43:39 [model.py:1477] Default vLLM sampling parameters have been overridden by the model's `generation_config.json`: `{'temperature': 1.0, 'top_k': 64, 'top_p': 0.95}`. If this is not intended, please relaunch vLLM instance with `--generation-config vllm`.
+(APIServer pid=7031) INFO 09-16 22:43:41 [hf.py:548] Detected the chat template content format to be 'openai'. You can set `--chat-template-content-format` to override this.

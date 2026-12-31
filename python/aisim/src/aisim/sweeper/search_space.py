@@ -452,6 +452,15 @@ def _runner_supports_parallel_config(
     )
 
 
+def _speculation_payload(search_space):
+    """Role speculation as a mapping ``resolve_ngram_async_scheduling`` can read."""
+    spec = getattr(search_space, "speculation", None)
+    if spec is None:
+        return None
+    dump = getattr(spec, "model_dump", None)
+    return dump(mode="json") if callable(dump) else spec
+
+
 def _engine_memory_kwargs(search_space):
     model_controls = {
         name: getattr(search_space, name)
@@ -498,7 +507,10 @@ def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, floa
     default_memory = 0.88 if backend == "sglang" else 0.9
     block_values = block_size if isinstance(block_size, list) else [block_size]
     concrete_blocks = [int(value) for value in block_values if value is not None]
-    fixed_tokens = int(blocks) * min(concrete_blocks) if blocks is not None and concrete_blocks else None
+    # A pinned block count scales tokens with the page, so the largest listed
+    # page is the one that holds a sequence when any listed page does. Load
+    # resolution still multiplies the page on the sample.
+    fixed_tokens = int(blocks) * max(concrete_blocks) if blocks is not None and concrete_blocks else None
     return (
         int(search_space.engine_integer_log_ranges.get(token_name, [0, max(tokens)])[1]),
         int(search_space.engine_integer_log_ranges.get(sequence_name, [0, max(sequences)])[1]),
@@ -510,6 +522,36 @@ def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, floa
 def _runtime_by_role(search_space, backend: str, mode: str) -> dict[str, tuple[int, int, float, int | None]]:
     roles = ("agg",) if mode == "agg" else ("prefill", "decode")
     return {role: _role_runtime(search_space, backend, role) for role in roles}
+
+
+def _configured_block_size(search_space, role: str) -> int | list[int] | None:
+    """Pages the search can select for this role's KV feasibility.
+
+    One configured size is that size. Several stay in listed order. Feasibility
+    keeps a parallel shape when any of those pages can hold the sequence:
+    SlidingWindowSpec reservation is not monotonic in page size, so the smallest
+    page is not a capacity bound. Load resolution still prices each sampled
+    ``{role}_block_size`` on its own.
+    """
+    configured = getattr(search_space, f"{role}_block_size")
+    values = configured if isinstance(configured, list) else [configured]
+    concrete = [int(value) for value in values if value is not None]
+    if not concrete:
+        return None
+    if len(concrete) == 1:
+        return concrete[0]
+    return concrete
+
+
+def _block_size_by_role(search_space, mode: str) -> dict[str, int | None]:
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    return {role: _configured_block_size(search_space, role) for role in roles}
+
+
+def _timing_model_by_role(search_space, mode: str) -> dict[str, Any]:
+    """Role timing models so feasibility sees ngram under ``config.speculation``."""
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    return {role: getattr(search_space, f"{role}_timing_model", None) for role in roles}
 
 
 def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[str, int] | None:
@@ -740,6 +782,9 @@ def _heterogeneous_disagg_configs(
                     if getattr(search_space, f"{role}_context_length") is not None or max_seq_len is not None
                     else None
                 ),
+                role_kv_block_size={"agg": _configured_block_size(search_space, role)},
+                speculation=_speculation_payload(search_space),
+                role_timing_model={"agg": getattr(search_space, f"{role}_timing_model", None)},
                 **_engine_memory_kwargs(search_space),
                 **role_roots(role),
                 **(
@@ -1045,6 +1090,9 @@ def _legal_parallel_configs(
             else {}
         ),
         role_max_seq_len=_context_by_role(search_space, deployment_mode, max_seq_len),
+        role_kv_block_size=_block_size_by_role(search_space, deployment_mode),
+        speculation=_speculation_payload(search_space),
+        role_timing_model=_timing_model_by_role(search_space, deployment_mode),
         **(
             {"config_filter": lambda config: matches_parallel_domains(config, choices, bounds)}
             if choices or bounds
@@ -1204,6 +1252,9 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                 role_max_seq_len={"agg": getattr(ss, f"{legacy_role}_context_length") or max_seq_len}
                 if legacy_role != "agg"
                 else None,
+                role_kv_block_size={"agg": _configured_block_size(ss, legacy_role)},
+                speculation=_speculation_payload(ss),
+                role_timing_model={"agg": getattr(ss, f"{legacy_role}_timing_model", None)},
                 **_engine_memory_kwargs(ss),
                 **_estimator_root_kwargs(ss, legacy_role, backend),
                 **({"candidate_configs": pinned} if pinned else {}),

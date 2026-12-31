@@ -17,9 +17,13 @@ also applies the [modeled-power coverage gate](../power.md#publication-gate).
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 
 config = ForwardPassPerfModelConfig(
-    model="Qwen/Qwen3-32B", system="h200_sxm", backend="vllm",
-    worker_type="aggregated", tp=2,
-    estimation_mode="auto", fallback_policy="deny",
+    model="Qwen/Qwen3-32B",
+    system="h200_sxm",
+    backend="vllm",
+    worker_type="aggregated",
+    tp=2,
+    estimation_mode="auto",
+    fallback_policy="deny",
 )
 model = RustForwardPassPerfModel.best_available(config)
 ```
@@ -124,7 +128,9 @@ def load(
     base_dir: str | os.PathLike[str] | None = None,
 ) -> AisPerfModelDocument: ...
 
+
 def expand_template(entry: Mapping[str, Any]) -> dict[str, Any]: ...
+
 
 def resolve(
     entry: Mapping[str, Any],
@@ -135,7 +141,9 @@ def resolve(
     workspace: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]: ...
 
+
 def warn_deprecated(old: str | Sequence[str], new: str, *, stacklevel: int = 2) -> None: ...
+
 
 @dataclass(frozen=True)
 class AisPerfModelDocument:
@@ -148,13 +156,22 @@ class AisPerfModelDocument:
     def select(self, worker_type: str) -> dict[str, Any]: ...
     def to_data(self) -> dict[str, Any] | list[dict[str, Any]]: ...
 
+
 class AisPerfModelError(ValueError): ...
+
+
 class AisPerfModelDeprecationWarning(FutureWarning): ...
+
 
 WORKER_TYPES = ("prefill", "decode", "aggregated")
 ESTIMATOR_KEYS = (
-    "estimation_mode", "fallback_policy", "estimator_config", "systems_paths",
-    "database_mode", "transfer_policy", "fpm_profile",
+    "estimation_mode",
+    "fallback_policy",
+    "estimator_config",
+    "systems_paths",
+    "database_mode",
+    "transfer_policy",
+    "fpm_profile",
 )
 DEPRECATION_PREFIX = "ais-perf-model: "
 ```
@@ -209,6 +226,33 @@ from aisim_core.sdk.memory import estimate_kv_cache, estimate_num_gpu_blocks
 facade resolves lazily, so importing it does not load the model registry,
 performance database, or native engine until a name is used.
 
+### Memory estimate and ModelConfig SWA fields
+
+`estimate_kv_cache` and `estimate_num_gpu_blocks` are the public scalar KV
+capacity APIs. `scheduler_block_size` is required by `estimate_num_gpu_blocks`.
+`context_length`, `kv_block_size`, and `async_scheduling` are optional.
+
+| Parameter | Meaning |
+| --- | --- |
+| `context_length` | Positive prompt-plus-output bound; becomes native `ModelConfig.max_model_len`. |
+| `kv_block_size` | `estimate_kv_cache` only. Positive tokens per KV block for native SlidingWindowSpec reservation. |
+| `scheduler_block_size` | Required by `estimate_num_gpu_blocks` (keyword-only, no default). That API does not accept `kv_block_size`; it forwards `scheduler_block_size` into the native reservation and the block conversion. Optional on `estimate_kv_cache`, which uses this size when `kv_block_size` is omitted. |
+| `async_scheduling` | vLLM async scheduling for the sliding-window reservation. `None` follows vLLM's default. `False` reserves one in-flight batch at PP=1. |
+
+`ModelConfig` accepts the same optional positive integers `max_model_len`,
+`max_num_batched_tokens`, and `kv_block_size` (or leave them unset), plus
+`async_scheduling` (`None` by default). `True`, `False`, and `None` are
+accepted. Any other value raises `ValueError`. On vLLM hybrid SWA models with
+`max_model_len` set, capacity uses `calc_vllm_swa_batch_cap` (exported from
+`aisim_core.sdk.models.helpers`). That path rejects `dcp_size > 1` and
+`pp_size > 1`. The reservation formula, its difference from the async pool
+bound (`2 * max_num_tokens`), and Rust forwarding are documented under
+[GPU memory and cache capacity](../memory.md#native-vllm-slidingwindowspec-token-capacity).
+
+Support planning (`aisim.support.plan`) forwards `context_length` and the
+resolved page size into `estimate_kv_cache`. It does not forward
+`async_scheduling`, so that call keeps the estimator default.
+
 The top-level `aisim_core` module exposes the lower-level native
 extension contract:
 
@@ -251,13 +295,15 @@ options.
 The same model returned by `RustForwardPassPerfModel.best_available(config)` exposes `estimate_forward_pass_detailed(metrics)` (also available on the Rust `ForwardPassPerfModel`). Its `latency_ms` equals `estimate_forward_pass_time_ms(metrics)` with the same query options. The schema below applies when `draft_length` is omitted; speculative queries retain this evidence under `stp_reference`. Four-element per-operation tuple APIs are unchanged.
 
 ```python
-result = model.estimate_forward_pass_detailed({
-    "scheduled_requests": {
-        "num_prefill_requests": 1,
-        "sum_prefill_tokens": 512,
-        "sum_prefill_kv_tokens": 256,
-    },
-})
+result = model.estimate_forward_pass_detailed(
+    {
+        "scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 512,
+            "sum_prefill_kv_tokens": 256,
+        },
+    }
+)
 for rank in result["ranks"]:
     for query in rank["queries"]:
         print(query["resolution"], query["query"], query["support"])

@@ -9,3 +9,6 @@ python/aisim/src/aisim_core/model_configs/*_hf_quant_config.json linguist-genera
 pages/fpm-accuracy/assets/plotly.min.js -whitespace linguist-vendored=true
 # Preserve byte-addressed unified-patch context, including blank context lines.
 scripts/fpm_self_service/native_patches/sglang-native-five-fields.patch -whitespace
+# Preserve measured vLLM startup logs byte-for-byte (pinned SHA-256 in tests).
+benchmarks/evidence/gemma-4-31b-swa-kv-20261207/gemma-4-31b-it-logs.txt -text -whitespace
+benchmarks/evidence/gemma-4-31b-swa-kv-20261207/gemma-4-31b-it-nvfp4-logs.txt -text -whitespace
