@@ -32,6 +32,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -174,6 +175,17 @@ class Transport(Protocol):
         """
 
 
+@contextmanager
+def _hub_request(error: type[DataFetchError], target: str) -> Iterator[None]:
+    """Raise ``error`` for a failed request: ``huggingface_hub`` lets its HTTP client's own exceptions through."""
+    from huggingface_hub.errors import HTTPError  # the base class of whichever client this version uses
+
+    try:
+        yield
+    except (HTTPError, OSError) as exc:
+        raise error(f"{target}: {type(exc).__name__}: {exc}") from exc
+
+
 class HfTransport:
     """Hugging Face dataset transport (``huggingface_hub`` is imported lazily).
 
@@ -187,7 +199,8 @@ class HfTransport:
         from huggingface_hub import HfApi
 
         show_external_materials_notice()
-        return HfApi(token=self._token).repo_info(repo, repo_type="dataset", revision=revision).sha
+        with _hub_request(RevisionError, f"{repo}@{revision}"):
+            return HfApi(token=self._token).repo_info(repo, repo_type="dataset", revision=revision).sha
 
     def file_size(self, repo: str, sha: str, path: str) -> int | None:
         """Size of ``path`` at ``sha`` from the Hub's metadata, before any bytes move; ``None`` when it is unknown."""
@@ -208,14 +221,15 @@ class HfTransport:
         # temporary copy is streamed into our own cache and removed.
         with tempfile.TemporaryDirectory(prefix="aisim-hf-") as scratch:
             show_external_materials_notice()
-            local = hf_hub_download(
-                repo_id=repo,
-                filename=path,
-                repo_type="dataset",
-                revision=sha,
-                token=self._token,
-                local_dir=scratch,
-            )
+            with _hub_request(TransferError, path):
+                local = hf_hub_download(
+                    repo_id=repo,
+                    filename=path,
+                    repo_type="dataset",
+                    revision=sha,
+                    token=self._token,
+                    local_dir=scratch,
+                )
             with open(local, "rb") as stream:
                 while chunk := stream.read(_CHUNK):
                     yield chunk

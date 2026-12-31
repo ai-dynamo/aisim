@@ -7546,10 +7546,17 @@ def test_naive_sizing_with_an_offline_catalog_uses_the_unknown_version_bound(tmp
         raise MissingDataError("offline catalog is unavailable")
 
     monkeypatch.setattr(perf_database, "get_version_slots", unavailable)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     opts = _missing_system_cache_options(tmp_path, tp_size=1, capacity=80 * _GIB)
     for function in (memory.estimate_kv_cache, memory.estimate_num_gpu_blocks):
         for version in (None, "current", "previous", "next"):
             assert function("Qwen/Qwen3-0.6B", "missing", "vllm", version, **opts)
+
+    # Online the same error is a failed download. The unknown-version bound would hide it behind a wrong size.
+    monkeypatch.delenv("AISIM_DATA_OFFLINE")
+    for function in (memory.estimate_kv_cache, memory.estimate_num_gpu_blocks):
+        with pytest.raises(MissingDataError):
+            function("Qwen/Qwen3-0.6B", "missing", "vllm", None, **opts)
 
 
 @pytest.mark.parametrize("method", ["fp8", "mxfp8"])
