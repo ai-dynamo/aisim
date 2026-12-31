@@ -304,7 +304,7 @@ def _with_prefix_evidence(profile, *, hash_block=64, version="0.31.0"):
             group.update(block_size_tokens=hash_block, page_size_bytes=64, prefix_cacheable=True)
             if group["kind"] == "state":
                 group["blocks_per_request"] = 1
-                if version in ("0.32.0", "0.33.0"):
+                if version in ("0.32.0", "0.33.0", "0.35.0"):
                     group["prefill_checkpoint_blocks"] = 0
     return profile
 
@@ -339,7 +339,7 @@ _PD_MARKERS = (
     "set both on each cache group of the profile, with the transfer_bytes_per_block from evidence for each group, "
     "for the deployment's vLLM version"
 )
-_PD_VERSION = "grouped FPM cache P/D is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0 only"
+_PD_VERSION = "grouped FPM cache P/D is modeled for vLLM 0.31.0, 0.32.0, 0.33.0 and 0.35.0 only"
 _PD_INTERVAL = (
     "grouped FPM cache P/D on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at "
     "attention DP size 1 too, and replay does not model that"
@@ -2306,8 +2306,9 @@ def test_native_grouped_pd_checks_the_entire_build_when_prefix_caching_is_enable
 
 
 @pytest.mark.parametrize("prefix_caching", [False, True])
-def test_grouped_pd_rank_on_vllm_0330_refuses_a_prefill_schedule_interval_above_one(grouped_case, prefix_caching):
-    # vLLM 0.33.0 applies the interval without data parallelism, with prefix caching on or off, and replay does not
+@pytest.mark.parametrize("gated_version", ["0.33.0", "0.35.0"])
+def test_grouped_pd_rank_refuses_a_prefill_schedule_interval_above_one(grouped_case, prefix_caching, gated_version):
+    # These releases apply the interval without data parallelism, with prefix caching on or off, and replay does not
     # model that. A prefill or decode rank gets the P/D text first, whose remedy holds with prefix caching off too.
     profile, root = grouped_case
 
@@ -2321,21 +2322,22 @@ def test_grouped_pd_rank_on_vllm_0330_refuses_a_prefill_schedule_interval_above_
         raw["engine"]["workers"][role]["scheduler"]["prefill_schedule_interval"] = interval
         return raw
 
+    interval_error = _PD_INTERVAL.replace("0.33.0", gated_version)
     for role in ("prefill", "decode"):
-        with pytest.raises(ValidationError, match=re.escape(_PD_INTERVAL)):
-            CorePredictionConfig.model_validate(prediction("0.33.0", role, 2))
-        CorePredictionConfig.model_validate(prediction("0.33.0", role, 1))
+        with pytest.raises(ValidationError, match=re.escape(interval_error)):
+            CorePredictionConfig.model_validate(prediction(gated_version, role, 2))
+        CorePredictionConfig.model_validate(prediction(gated_version, role, 1))
         # The interval comes before the markers.
-        unmarked = prediction("0.33.0", role, 2)
+        unmarked = prediction(gated_version, role, 2)
         for deployment in unmarked["engine"]["fpm_profile"]["deployments"]:
             for group in deployment["resources"]["cache_groups"]:
                 del group["transfer_bytes_per_block"]
-        with pytest.raises(ValidationError, match=re.escape(_PD_INTERVAL)):
+        with pytest.raises(ValidationError, match=re.escape(interval_error)):
             CorePredictionConfig.model_validate(unmarked)
         # The rows of 0.31.0 and 0.32.0 keep the interval.
         for version in ("0.31.0", "0.32.0"):
             CorePredictionConfig.model_validate(prediction(version, role, 2))
-    if not prefix_caching:
+    if not prefix_caching and gated_version == "0.33.0":
         # A prefill worker beside the aggregated worker of an aggregated prediction is no P/D rank. It fails on its
         # role, not on the P/D text.
         raw = _prediction(_with_prefix_evidence(_with_state_group(profile), version="0.33.0"), root)
@@ -2628,7 +2630,7 @@ def test_grouped_prediction_whose_roles_do_not_fit_its_mode_keeps_the_role_error
         assert _PD_REPLAY_WINDOW not in str(refused.value), (mode, role)
 
 
-@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0", "0.35.0"])
 def test_grouped_pd_prediction_replays_one_p_one_d(grouped_case, tmp_path, version):
     profile, root = grouped_case
     profile = _with_transfer_markers(_with_state_group(profile, blocks_per_request=1), version=version)
@@ -2640,7 +2642,7 @@ def test_grouped_pd_prediction_replays_one_p_one_d(grouped_case, tmp_path, versi
         # A grouped rank derives the transfer payload from its groups, so it has no scalar bytes per token.
         assert "kv_transfer_bytes_per_token" not in args
         assert (args["kv_transfer_bandwidth"], args["kv_transfer_timing_mode"]) == (1.0, "destination_missing")
-        # The Rust gate refuses a grouped prefill or decode rank without vLLM 0.31.0, 0.32.0 or 0.33.0, also with
+        # The Rust gate refuses a grouped prefill or decode rank without a supported vLLM release, even with
         # prefix caching off.
         assert (args["enable_prefix_caching"], args["vllm_version"]) == (False, version)
         assert "prefix_match_unit" not in args
@@ -5736,7 +5738,7 @@ def _prefix_search(profile, root, version):
         ),
         ("vllm_0320", None),
         ("vllm_0330", None),
-        ("vllm_0300", "is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0 only"),
+        ("vllm_0300", "is modeled for vLLM 0.31.0, 0.32.0, 0.33.0 and 0.35.0 only"),
         ("unequal_pages", "requires equal page_size_bytes across cache groups"),
         (
             "other_unit",
@@ -5997,8 +5999,7 @@ def test_grouped_plan_without_the_probe_hash_block_stays_cold(grouped_case, tmp_
 
 @pytest.mark.parametrize("version", ["0.30.0", "0.25.1"])
 def test_grouped_plan_on_an_unmodeled_vllm_version_stays_cold(grouped_case, tmp_path, monkeypatch, version):
-    # Replay models grouped prefix caching for vLLM 0.31.0, 0.32.0 and 0.33.0 only, so a hand-made profile of another
-    # version with evidence and markers plans the cold replay that it planned before.
+    # A profile from an unmodeled release plans cold replay even with prefix-caching evidence.
     profile, _root = grouped_case
     profile = _with_prefix_evidence(profile, version=version)
     plan, output = _plan_and_validate_weka(profile, tmp_path, monkeypatch, version=version, context_length=1024)
@@ -7628,11 +7629,9 @@ _INTERVAL_TEXT = (
 
 @pytest.mark.parametrize(
     "version,interval,refused",
-    [("0.33.0", 1, False), ("0.33.0", 2, True), ("0.32.0", 2, False)],
+    [("0.33.0", 1, False), ("0.33.0", 2, True), ("0.35.0", 1, False), ("0.35.0", 2, True), ("0.32.0", 2, False)],
 )
-def test_grouped_prefix_caching_on_vllm_0330_refuses_a_prefill_schedule_interval_above_one(
-    grouped_case, version, interval, refused
-):
+def test_grouped_prefix_caching_refuses_a_prefill_schedule_interval_above_one(grouped_case, version, interval, refused):
     profile, root = grouped_case
     profile = _with_prefix_evidence(_with_state_group(profile), version=version)
     raw = _prefix_caching_prediction(profile, root, version)
@@ -7640,7 +7639,7 @@ def test_grouped_prefix_caching_on_vllm_0330_refuses_a_prefill_schedule_interval
     if not refused:
         CorePredictionConfig.model_validate(raw)
         return
-    with pytest.raises(ValidationError, match=_INTERVAL_TEXT):
+    with pytest.raises(ValidationError, match=re.escape(_INTERVAL_TEXT.replace("0.33.0", version))):
         CorePredictionConfig.model_validate(raw)
     # With prefix caching off the rank does not read the version, so the cold replay keeps the interval.
     raw["engine"]["workers"]["aggregated"]["kv_cache"] = {"prefix_caching": False}
@@ -7907,7 +7906,7 @@ def _glm_shaped_profile(profile, version):
     return profile
 
 
-@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0", "0.35.0"])
 def test_glm_shaped_grouped_profile_replays_a_multi_turn_trace_with_hits(
     grouped_case, tmp_path, monkeypatch, supervised_child_budget, version
 ):
