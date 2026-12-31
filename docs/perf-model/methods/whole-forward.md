@@ -402,7 +402,10 @@ query with missing same-regime support returns unsupported coverage. For mixed
 steps, the limit applies to the `P + B` token coordinate. SOL ignores the field.
 All prefill rows in the table must share the limit, so the collector refuses to
 add prefill rows from another collection plan to a table that declares one.
-Profiles that omit the field keep their existing lookup behavior.
+Publication and sealed-commit validation accept the field only for vLLM, and
+only as a positive integer that fits in a 32-bit unsigned value. A present null
+or any other value is rejected before either published file changes. Profiles
+that omit the field keep their existing lookup behavior.
 
 Readiness is phase-specific: prefill needs real prefill rows, decode needs real
 decode rows, and aggregated needs both. A ready table still can lack an individual
