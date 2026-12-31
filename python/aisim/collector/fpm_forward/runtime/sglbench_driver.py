@@ -1705,7 +1705,8 @@ class BenchmarkRun:
         """
         leader = self._leaders[0]
         header = headers[leader]
-        limits = self._limits.as_dict()
+        # The keys that restate the limits record, which ``native.limits`` holds whole (``_native_facts``).
+        restated = rules.restated_limits(self._limits.as_dict())
         parts = self.settings.engine
         expert_layers = self._request["target"]["model"]["has_expert_layers"]
         try:
@@ -1732,18 +1733,11 @@ class BenchmarkRun:
             "argv": parts["argv"],
             "layout": {**layout, "dp_size": self._dp_size},
             "limits": {
-                "max_num_batched_tokens": limits["chunked_prefill_size"],
-                "max_num_seqs": limits["max_running_requests"],
+                **restated["limits"],
                 "context_length": _header_value(leader, header, _CONTEXT_LENGTH_NAME),
-                "max_kv_tokens": limits["max_total_num_tokens"],
-                "kv_block_tokens": limits["page_size"],
                 "scope": "identical",
             },
-            "graphs": {
-                "decode_batch_sizes": limits["decode_graph_sizes"],
-                "prefill_token_sizes": limits["prefill_graph_sizes"],
-                "resolution": "resolved",
-            },
+            "graphs": {**restated["graphs"], "resolution": "resolved"},
             "kv_cache": {
                 "dtype": self._request["engine"]["kv_cache_dtype"],
                 "stored_dtype": self._kv_cache_stored_dtype,

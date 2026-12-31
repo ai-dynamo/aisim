@@ -15,6 +15,7 @@ No engine wrote any result here: every time, energy and power value is FAKE and 
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
 import re
@@ -227,6 +228,33 @@ def test_a_plan_with_power_refuses_the_switch_of_an_adapter_that_measures_none(t
         with pytest.raises(ValueError, match=f"^{re.escape(text)}$"):
             selfbench_host.render_cell(plan, cell, folder, request=request, entries=entries, resolve_environment=bound)
     assert list(folder.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["DYN_FPM_DSV41_REAL_KV", "DYN_FPM_GLM53FLASH_REAL_KV"])
+def test_the_switch_of_an_adapter_is_read_from_the_digest_of_a_private_entry(tmp_path, name):
+    def inputs(value: str) -> dict:
+        """Deployment inputs in their archived form: the entry names a variable of the caller and its digest."""
+        entry = {"name": name, "value_from_env": name, "value_sha256": hashlib.sha256(value.encode()).hexdigest()}
+        return {"K8sConfig": {"k8s_image": FAKE_IMAGE, "extra_env": [entry]}}
+
+    def base_entry(value: str) -> dict:
+        base = selfbench_host._placeholder_base(inputs(value))
+        (entry,) = [item for item in base["K8sConfig"]["extra_env"] if item["name"] == name]
+        return entry
+
+    def window(value: str) -> float | None:
+        values = selfbench_host.request_values(plan, plan.cells[0], inputs(value), smoke=False)
+        return values["measurement.power_window_seconds"]
+
+    plan = _power_plan(tmp_path)
+    # The digest of the value 1 says that the adapter is switched on. The base then holds the value itself and
+    # the collector gives the cell no window, as it does where the value is bound.
+    assert base_entry("1") == {"name": name, "value": "1"}
+    assert window("1") is None
+    # Any other digest keeps the placeholder, which the collector reads as no switch: the cell has its window.
+    digest = hashlib.sha256(b"0").hexdigest()
+    assert base_entry("0") == {"name": name, "value": f"/__aisimulate_environment_reference__/{name}/{digest}"}
+    assert window("0") == 2.0
 
 
 # -----------------------------------------------------------------------------------------------------------------

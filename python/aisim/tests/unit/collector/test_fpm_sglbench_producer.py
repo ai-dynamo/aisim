@@ -265,11 +265,9 @@ def _publish_with_fake_times(
         request["engine"]["limits"] = dict.fromkeys(request["engine"]["limits"])
         engine = _engine(request)
         engine["native"]["limits"] = limits.as_dict()
-        engine["limits"] |= {
-            "max_num_batched_tokens": limits.chunked_prefill_size,
-            "max_num_seqs": limits.max_running_requests,
-            "context_length": limits.max_req_input_len + 6,
-        }
+        restated = rules.restated_limits(engine["native"]["limits"])
+        engine["limits"] |= restated["limits"] | {"context_length": limits.max_req_input_len + 6}
+        engine["graphs"] |= restated["graphs"]
         pod = _pod(cell_dir, cell, request=request)
         assert output_path == str(pod / "benchmark.json")
         points = built.point_dicts()
