@@ -85,12 +85,15 @@ count** (`score._avg_gpu`):
 avg_gpu = gpu_hours / e2e_hours        # e2e_hours = duration_ms / 3_600_000
 ```
 
-This is the integral of provisioned GPUs over the run divided by its duration:
+When the provisioning and throughput windows match, this is the time average
+of provisioned GPUs. A static deployment then gives its fixed GPU count.
 
-- **static deployment** — `avg_gpu` collapses to the fixed GPU count
-  (`gpu_hours = gpu_count * e2e_hours`).
-- **runtime-scaled run** — `avg_gpu` averages provisioned GPUs over startup + serve +
-  drain.
+For an agentic profile, `duration_ms` spans the earliest arrival through the
+latest terminal time of the successful cohort, including grace completions.
+Provisioning can also include idle time and canceled work. For example, two
+GPUs billed over 10 seconds with a 5-second successful cohort give an
+`avg_gpu` divisor of 4. Dividing tokens/s over those 5 seconds by 4 gives the
+token count per provisioned GPU-second.
 
 Dividing the rate by `gpu_hours` directly would be wrong: the rate already has time
 divided out. `_avg_gpu` returns `0.0` when `gpu_hours` **or** `duration_ms` is `<= 0`
@@ -99,24 +102,19 @@ values), and the `*_per_gpu` targets then return `0.0` (divide-by-zero guard).
 
 ### SLA requirement rule
 
-The **goodput** targets need an SLA because their metric
-(`goodput_output_throughput_tok_s`) counts only SLA-satisfying requests (the replay
-bridge's per-request goodput SLA). `_SLA_TARGETS = {goodput, goodput_per_gpu}`.
-
-`OptimizationGoal._validate_goal` computes the *effective* objective set — `{target}` for
-a scalar goal, or the resolved `pareto_objectives` for a Pareto goal — and requires an SLA
-iff that set intersects `_SLA_TARGETS`. So an SLA is mandatory when:
-
-- `target` is `goodput` or `goodput_per_gpu`, **or**
-- `target` is `pareto` **and** its objectives include one of those.
+The scalar targets `goodput`, `goodput_per_gpu`, and `min_gpus` each require an
+SLA with at least one configured bound. Pareto searches require one if any
+objective is `goodput` or `goodput_per_gpu`. A Pareto search cannot include
+`min_gpus`. With `strict_sla: true`, supply at least one SLA bound or metric
+constraint in addition to meeting the selected target's requirements.
 
 A satisfying per-request goodput SLA has at least one configured bound. TTFT and ITL are
 independently optional; an unset field is unbounded. `e2e_ms` remains mutually exclusive
 with either token-latency field.
-By default SLA is *not* gated during aggregate feasibility (`is_feasible` checks only
-the GPU budget) — it lives inside the goodput metric, so an unconditional aggregate
-latency gate would double-count it. `strict_sla: true` is the explicit legacy-compatible
-opt-in: it filters aggregate mean metrics before scalar ranking or Pareto dominance.
+Goodput already uses the per-request bounds. Setting `strict_sla: true` adds
+the aggregate means and any configured metric constraints as eligibility
+checks before ranking. The `min_gpus` target always checks the configured
+latency means. Its metric constraints still require `strict_sla: true`.
 
 `SLATarget` shape (ms, each `> 0`, `extra="forbid"`):
 
@@ -193,9 +191,10 @@ The native definitions follow ordinary metrics in
   `--per-chunk-usage`.
 - User TPS is `1000 / ITL` for each request with positive ITL. A zero ITL remains
   an ITL sample but contributes no user TPS. Aggregation happens after inversion.
-- Counts and means match AIPerf. Percentiles use the nearest rank, the sample at
-  index `round((n - 1) * p / 100)`. AIPerf interpolates linearly, so percentiles can
-  differ for small samples or sparse tails.
+- The replay percentile selects the zero-based sorted index
+  `round((n - 1) * p / 100)`, with half-integers rounded up. For two samples,
+  p50 selects the larger value. AIPerf uses linear interpolation, so the
+  reported values can differ for small samples or sparse tails.
 
 These selectors require native offline request replay. FPM, op-level timing,
 and native AFD use that path. Analytical EPD rejects them explicitly.
@@ -211,6 +210,9 @@ They are not AIPerf goodput:
   goodput counts qualifying requests/s.
 - The native ITL filter divides by the actual output length minus one and
   admits a single-token response. AIPerf has no ITL value for such a response.
+  If every response has one token, the replay has zero TPOT samples. An
+  `itl_ms` bound then fails the aggregate mean check for `min_gpus` or
+  `strict_sla: true`, even when all requests contribute to goodput.
 - The `aiperf` constraints apply to aggregate statistics, not to each request.
 
 ## Minimum GPUs
@@ -220,9 +222,11 @@ It always enforces the configured aggregate-mean latency bounds, even when `stri
 false. Open-loop traffic also needs a positive `goal.min_goodput_rps`: a synthetic request or
 session rate, or trace timestamps without agentic lanes. Under open-loop arrivals, latency bounds
 alone can pass a deployment that falls behind, for example when only ITL is bounded; the floor
-rejects it. The measured `goodput_request_throughput_rps` must meet that floor. This metric counts
-only requests satisfying the per-request SLA, divided by the complete replay duration, including
-startup and drain. Choose the measurement duration and offered traffic explicitly; offering
+rejects it. The measured `goodput_request_throughput_rps` must meet that floor.
+It divides qualifying requests by the replay duration, including startup and
+drain for ordinary replay. An agentic profile uses the successful cohort's
+observation duration used for the `avg_gpu` divisor.
+Choose the measurement duration and offered traffic explicitly. Offering
 exactly the required rate can fall below the floor on a short run. The floor must not exceed the
 offered request rate; a session rate offers its turns per session as requests. Trace timestamps
 set their own rate, which validation does not read, so a floor above it rejects every candidate.

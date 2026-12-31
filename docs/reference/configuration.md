@@ -118,11 +118,11 @@ evaluation:
 |---|---:|---|---|---|
 | `evaluation.sla.ttft_ms` | `null` | `x` | `-` | Positive and independently optional; an unset field is unbounded. |
 | `evaluation.sla.itl_ms` | `null` | `x` | `-` | Positive and independently optional; an unset field is unbounded. |
-| `evaluation.sla.e2e_ms` | `null` | `x` | `-` | Positive; mutually exclusive with TTFT plus ITL. |
+| `evaluation.sla.e2e_ms` | `null` | `x` | `-` | Set a positive value on its own. Omit both `ttft_ms` and `itl_ms` when using `e2e_ms`. |
 
-`goodput` and `goodput_per_gpu` optimization require at least one SLA bound. Planner throughput
-scaling specifically uses the `ttft_ms` plus `itl_ms` form when the recommendation target is
-SLA-based.
+Set at least one SLA bound for `goodput`, `goodput_per_gpu`, or `min_gpus`.
+A Pareto search with either goodput objective also requires a bound. Planner
+throughput scaling uses the `ttft_ms` plus `itl_ms` form for SLA-based targets.
 
 ## Optimization fields
 
@@ -136,7 +136,7 @@ The `optimization` section is required, even when its target uses a default.
 | `optimization.pareto_objectives` | `null` | `x` | `-` | Only with `target: pareto`: at least two distinct objectives, each a scalar target other than `min_gpus` or an [AIPerf metric selector](../sweeper/optimization-goals.md#aiperf-metric-selectors). The front is sorted by the last entry. Unset uses `throughput_per_gpu` and `throughput_per_user`. See [choose the axes](../sweeper/optimization-goals.md#choose-the-axes). |
 | `optimization.hardware` | `null` | `x` | `-` | One nonempty hardware identifier; required for `engine.hardware: auto`. |
 | `optimization.max_topology_candidates` | `10000` | `x` | `-` | Positive integer. Limits each AFD role domain and complete legal compositions in branches containing AFD; overflow is an error, never truncation. Ordinary branches retain their current search behavior. |
-| `optimization.strict_sla` | `false` | `x` | `-` | When true, enforce the configured mean SLA bounds and `constraints.metrics` before ranking or Pareto analysis. |
+| `optimization.strict_sla` | `false` | `x` | `-` | When true, enforce the configured mean SLA bounds and `constraints.metrics` before ranking or Pareto analysis. `min_gpus` enforces the mean bounds even when this is false. |
 | `optimization.constraints.metrics` | `[]` | `x` | `-` | Aggregate constraints on the [AIPerf metric selectors](../sweeper/optimization-goals.md#aiperf-metric-selectors), with `metric`, `operator` (`lte` or `gte`), and nonnegative `threshold`. Enforced only when `strict_sla` is true. |
 | `optimization.constraints.min_candidate_gpus` | `null` | `x` | `-` | Positive when set and no greater than the maximum. |
 | `optimization.constraints.max_candidate_gpus` | `32` | `x` | `-` | Positive. |
