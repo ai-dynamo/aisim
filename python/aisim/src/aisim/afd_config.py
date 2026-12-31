@@ -71,7 +71,15 @@ def validate_afd_worker(worker):
             raise ValueError("AFD kv_cache.block_size supports only 1")
         if cache.bytes_per_token != "auto":
             raise ValueError("AFD kv_cache.bytes_per_token requires auto")
-        for name in ("host_offload", "hicache", "g3_offload", "kvcr", "state_cache", "prefix_match_unit"):
+        for name in (
+            "host_offload",
+            "hicache",
+            "g3_offload",
+            "kvcr",
+            "state_cache",
+            "mamba_cache",
+            "prefix_match_unit",
+        ):
             if getattr(cache, name, None) is not None:
                 raise ValueError(f"AFD kv_cache.{name} is unsupported")
         if cache.decode_radix_cache:
@@ -95,6 +103,15 @@ def validate_afd_worker(worker):
         raise ValueError("scheduler.chunked_prefill_size is unsupported for AFD; use afd.chunked_prefill_size")
     if scheduler is not None and getattr(scheduler, "scheduler_select_time_ms", 0.0):
         raise ValueError("scheduler.scheduler_select_time_ms is unsupported for AFD")
+    if scheduler is not None and getattr(scheduler, "scheduler_recv_interval", 1) != 1:
+        raise ValueError("scheduler.scheduler_recv_interval is unsupported for AFD")
+    if scheduler is not None and getattr(scheduler, "overlap_output_release", None) is not None:
+        raise ValueError("scheduler.overlap_output_release is unsupported for AFD")
+    for field in ("min_free_slots_delay", "prefill_max_requests", "prefill_delayer"):
+        if scheduler is not None and getattr(scheduler, field, None) is not None:
+            raise ValueError(f"scheduler.{field} is unsupported for AFD")
+    if scheduler is not None and getattr(scheduler, "schedule_policy", None) is not None:
+        raise ValueError("scheduler.schedule_policy is unsupported for AFD")
     if scheduler is not None and (
         getattr(scheduler, "prefill_schedule_interval", 1) not in (None, 1)
         or getattr(scheduler, "async_scheduling", None) is not None

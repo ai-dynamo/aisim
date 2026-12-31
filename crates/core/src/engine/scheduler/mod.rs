@@ -482,9 +482,9 @@ fn ensure_consistent_work(work: &RankWork) -> anyhow::Result<()> {
 }
 
 impl EngineCore {
-    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64) {
+    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, now_ms: f64) {
         match self {
-            Self::Sglang(core) => core.prepare_group_pass(wave_step),
+            Self::Sglang(core) => core.prepare_group_pass(wave_step, now_ms),
             Self::Vllm(core) => core.begin_group_pass(),
             Self::Custom(_) => {}
         }
@@ -503,6 +503,25 @@ impl EngineCore {
             Self::Sglang(core) => core.model_work_in_pass(),
             Self::Vllm(core) => core.model_work_in_pass(),
             Self::Custom(_) => false,
+        }
+    }
+
+    /// SGLang `overlap_output_release`: free finished requests once no next
+    /// batch will be formed.
+    pub(crate) fn release_idle_finishing(&mut self) {
+        if let Self::Sglang(core) = self {
+            core.release_idle_finishing();
+        }
+    }
+
+    /// SGLang overlap loop: forget the last `count` output tokens of a
+    /// request retracted before its previous result was processed.
+    pub(crate) fn discard_retracted_output_tokens(&mut self, request_id: Uuid, count: usize) {
+        match self {
+            Self::Sglang(core) => core.discard_retracted_output_tokens(request_id, count),
+            Self::Vllm(_) | Self::Custom(_) => {
+                unreachable!("only SGLang ranks hold overlap-loop results")
+            }
         }
     }
 

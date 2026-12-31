@@ -254,7 +254,7 @@ checkpoint, so an `mtp` deployment records the profile `model` and
 enforce this, but selectors compare these fields exactly. A table recorded with
 other draft values fails with `No FPM cell matches`.
 
-The initial identity contract permits vLLM pure TP with DP1/PP1/CP1 and 1–5
+The initial identity contract permits vLLM pure TP with DP1/PP1/CP1 and 1–16
 draft tokens. Acceptance length belongs to replay progress, not this timing
 selector. Omitting `execution_profile` preserves existing AR profile JSON and
 cell keys. Consumption requires explicit `estimation_mode: fpm_interpolation`,
@@ -486,9 +486,15 @@ Ordinary replay uses this returned model for FPM timing and emits
 pass with one `estimate_forward_pass_time_ms()` query over every attention-DP
 rank (see [engine replay timing](../configuration.md#engine-replay-timing)).
 A vLLM or TensorRT-LLM rank that computes prefill alongside decode steps runs
-as one forward: the prefill at the rank's exact totals plus only the latency
-the decode requests add, `max(0, decode - decode_pass_baseline)` at their
-totals. A tuned model applies the online correction of that mixed iteration,
+as one forward: a prefill lookup at every token the pass computes, plus
+`max(0, decode - decode_pass_baseline)` at the decode totals. With `P` new
+prefill tokens and `B` decode requests, the prefill lookup uses `P + B` tokens
+and the rank's own prefill request and KV totals. The pass baseline is a decode
+pass of the same `B` requests at their smallest measured KV, so the difference
+keeps only their added KV cost; the `B` in the prefill lookup carries their
+token cost. The static mixed step uses the same composition. The prefill table
+must therefore cover `P + B`, and a prefill curve without points near a CUDA
+graph boundary interpolates across it. A tuned model applies the online correction of that mixed iteration,
 so the pass costs what `estimate_forward_pass_time_ms()` returns for it.
 Measured SD-round profiles define no such decode share: their mixed rank costs
 the prefill plus a full decode round as one forward. Without online corrections
@@ -662,6 +668,12 @@ does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
   it as NaN rather than inventing a zero-watt measurement.
 - Units are ms, W and W-ms. Power is never derived from latency, TDP or power
   limits.
+- For `aic_fpm_forward_perf/v8`, the Python data library and `aisim data validate`
+  currently accept only `vllm` with `dynamo_native_single_sample_power_window_v1`.
+  The native reader also supports the TRT-LLM observer pair above. The CLI checks
+  the sidecar backend and policy, each row's policy and execution identity, and
+  the `power_w` column type and values. The Python schema snapshots are
+  `aic_fpm_forward_perf.v8.json` and `aic_fpm_forward_perf.metadata.v8.json`.
 
 Schema 6 and 7 pairs load as before, do not read `power_w`, and their latency
 is unchanged. A loader that predates schema 8 rejects a schema-8 pair instead
@@ -685,6 +697,8 @@ validation does not establish predictor support or measured serving accuracy.
 vLLM profiles with the `dynamo_native_settled_tgp_window_v1` policy provide
 default-TGP energy from the baseline rows when measured draw is available.
 The usual [Replay power coverage gate](../power.md#supported-paths) applies.
+Only the native reader loads these pairs; the Python data library and
+`aisim data validate` reject the policy.
 Synthetic contract tests verify baseline latency and power readback. The
 direct method also supports Replay lookup at a requested cap through
 `estimator_config.fpm_interpolation.tgp_cap_w`. Its qualification is tracked in
@@ -791,7 +805,8 @@ energy 0. Its latency is unchanged. Energy 0 is the missing-data sentinel, so
 the query counts as uncovered and coverage drops by exactly its latency.
 Queries whose rows all carry power stay covered.
 
-In a non-speculative mixed step, the prefill contributes its own energy.
+In a non-speculative mixed step, the prefill lookup at `P + B` tokens
+contributes its own energy.
 Effective decode energy is `max(0, E_target - E_floor)` only when the marginal
 latency is positive and both target and KV-floor baseline queries have power;
 otherwise it is zero. Coverage is tracked per component, so powered prefill

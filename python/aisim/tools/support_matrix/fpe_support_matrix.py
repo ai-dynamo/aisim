@@ -518,9 +518,8 @@ def classify_failure(error: BaseException, *, stage: str) -> str:
             match = re.fullmatch(hopper_kv_rejection, str(item).strip())
             if match and match.groups() in {("vllm", "0.32.0"), ("sglang", "0.5.22")}:
                 return STATUS_FRAMEWORK_INCOMPATIBLE
-    # Explicit SDK preflights from moe_comm_resolver and models/base, moe,
-    # hybrid_moe, gemma4, deepseek_v41, glm53flash. Match type and complete diagnostic only while building;
-    # unrelated or query-time failures must retain their blocking category.
+    # Match the exception type and complete diagnostic from explicit SDK
+    # preflights only while building. Unrelated and query-time failures block.
     sdk_rejections = (
         (
             ValueError,
@@ -542,6 +541,16 @@ def classify_failure(error: BaseException, *, stage: str) -> str:
         (
             ValueError,
             r"DeepSeek-V4\.1 EP must divide experts; TP must divide index heads and output groups",
+        ),
+        (
+            NotImplementedError,
+            r"Qwen3\.8-Flash-Next is modeled with TP attention \(DP=PP=CP=1\) and the standard "
+            r"local-expert MoE; data-parallel attention, PP, CP and DeepEP/large-EP are not supported",
+        ),
+        (
+            NotImplementedError,
+            r"Qwen3\.8-Flash-Next attention, GDN and hyper-connection projections are BF16 in every "
+            r"supported checkpoint; got projection quant mode fp8_block",
         ),
         (
             NotImplementedError,

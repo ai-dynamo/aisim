@@ -79,7 +79,8 @@ def prediction_to_replay_spec(
     pinned ``host-cost`` dataset (:mod:`aisim_core.host_cost.replay`) for token replay without adapters. It
     fills ``engine.tokenization`` and ``engine.extra_cpu_overhead`` only where the config leaves them unset, and only
     for a deployment that has been measured; there is no default for any other. ``cpu_overhead_host_cpu`` is the
-    serving nodes' host CPU model (for example ``"Intel(R) Xeon(R) Platinum 8559C"``) and is required with it: a
+    serving nodes' host CPU model as ``lscpu`` reports it (for example ``"Intel(R) Xeon(R) Platinum 8559C"``, or
+    ``"Neoverse-V2"`` on Grace) and is required with it: a
     system name does not say which CPU its hosts have, and a measurement is used only on the CPU it was taken on.
     """
     if (cpu_overhead_endpoint is None) != (cpu_overhead_host_cpu is None):
@@ -1489,11 +1490,18 @@ def _worker_engine_args(
     # After the host arguments, which replace the `sglang` entry.
     swa_prefix_tails = _swa_prefix_tails(engine, worker, role)
     if swa_prefix_tails is not None:
+        if cache.mamba_cache is not None:
+            raise ValueError(
+                f"workers.{role}.kv_cache.mamba_cache does not support swa_prefix_tails; "
+                "set kv_cache.swa_prefix_tails to null to disable automatic SWA tails"
+            )
         sglang = payload.setdefault("sglang", {})
         assert isinstance(sglang, dict)
         sglang["swa_prefix_tails"] = swa_prefix_tails
     if cache.hicache is not None:
         payload.setdefault("sglang", {})["hicache"] = cache.hicache.model_dump(mode="json")
+    if cache.mamba_cache is not None:
+        payload.setdefault("sglang", {})["mamba_cache"] = cache.mamba_cache.model_dump(mode="json", exclude_none=True)
     if worker.scheduler.load_balance_method != "round_robin":
         if role not in ("aggregated", "decode"):
             raise ValueError(
@@ -1507,6 +1515,21 @@ def _worker_engine_args(
     if backend == "sglang":
         if worker.scheduler.scheduler_select_time_ms:
             payload.setdefault("sglang", {})["scheduler_select_time_ms"] = worker.scheduler.scheduler_select_time_ms
+        if worker.scheduler.scheduler_recv_interval != 1:
+            payload.setdefault("sglang", {})["scheduler_recv_interval"] = worker.scheduler.scheduler_recv_interval
+        if worker.scheduler.overlap_output_release is not None:
+            payload.setdefault("sglang", {})["overlap_output_release"] = (
+                worker.scheduler.overlap_output_release.model_dump(mode="json")
+            )
+        for field in ("min_free_slots_delay", "prefill_max_requests"):
+            if (value := getattr(worker.scheduler, field)) is not None:
+                payload.setdefault("sglang", {})[field] = value
+        if worker.scheduler.prefill_delayer is not None:
+            payload.setdefault("sglang", {})["prefill_delayer"] = worker.scheduler.prefill_delayer.model_dump(
+                mode="json", exclude_none=True
+            )
+        if worker.scheduler.schedule_policy == "shortest_prefill_first":
+            payload.setdefault("sglang", {})["schedule_policy"] = "shortest_prefill_first"
         # SGLang chunks a prefill at `--chunked-prefill-size`, the public `max_batched_tokens`. Without it
         # the scheduler keeps its 8192 default, and a PD prefill or aggregate worker launched with a smaller
         # chunk is priced on passes several times larger than any it runs. Replay chunks whole pages,
@@ -1530,8 +1553,8 @@ def _worker_model_control(engine, worker, name: str, saved: dict):
     value = getattr(worker.timing, name, None)
     if value is None:
         value = getattr(engine, name)
-        if name == "enable_eplb" and name not in engine.model_fields_set and name in saved:
-            return saved[name]
+        if name in {"enable_eplb", "linear_attention_replayssm_spec"} and name not in engine.model_fields_set:
+            return saved.get(name, value)
     return saved.get(name) if value is None else value
 
 
@@ -1630,7 +1653,16 @@ def _resolve_kv_bytes_per_token(
             else {}
         ),
         **_kv_geometry_controls(engine, worker),
+        nextn=_mtp_depth(engine),
     )
+
+
+def _mtp_depth(engine: EnginePredictionConfig) -> int:
+    """MTP draft depth, from `nextn` or the equivalent `speculation: {kind: mtp}`."""
+    speculation = engine.speculation
+    if speculation is not None and getattr(speculation, "kind", None) == "mtp":
+        return speculation.num_speculative_tokens
+    return engine.nextn or 0
 
 
 def _traffic(

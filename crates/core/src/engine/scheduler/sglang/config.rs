@@ -30,6 +30,7 @@ pub enum SchedulePolicy {
     #[default]
     Fifo,
     Lpm,
+    ShortestPrefillFirst,
 }
 
 pub(super) struct SglangConfig {
@@ -43,6 +44,8 @@ pub(super) struct SglangConfig {
     pub(super) chunked_prefill_size: usize,
     pub(super) prefill_decode_interval: usize,
     pub(super) scheduler_select_time_ms: f64,
+    /// `--scheduler-recv-interval`: loop iterations per socket read, weighted by batch.
+    pub(super) scheduler_recv_interval: usize,
     pub(super) clip_max_new_tokens: usize,
     pub(super) init_new_token_ratio: f64,
     pub(super) min_new_token_ratio: f64,
@@ -64,6 +67,17 @@ pub(super) struct SglangConfig {
     pub(super) vlm_cache_bytes: u64,
     /// Whether a pass is one iteration of the overlap scheduler loop.
     pub(super) host_loop: bool,
+    /// `overlap_output_release`: SGLang's overlap loop forms the next batch
+    /// before it processes the previous result, so a request that finished in
+    /// one pass still holds its running slot and KV while the next pass is
+    /// formed, without running in it.
+    pub(super) hold_finishing_slots: bool,
+    /// Resolved `--min-free-slots-delay` (`None` disables it).
+    pub(super) min_free_slots: Option<usize>,
+    /// `--prefill-max-requests`: the most requests in one prefill batch.
+    pub(super) prefill_max_requests: Option<usize>,
+    /// `--enable-prefill-delayer` and its controls.
+    pub(super) prefill_delayer: Option<crate::engine::SglangPrefillDelayerConfig>,
     /// Frontend worker pools ahead of the scheduler inbox.
     pub(super) frontend: Option<FrontendConfig>,
 }
@@ -112,6 +126,7 @@ impl SglangConfig {
         };
         let schedule_policy = match policy_str {
             Some("lpm") => SchedulePolicy::Lpm,
+            Some("shortest-prefill-first") => SchedulePolicy::ShortestPrefillFirst,
             Some("fifo") | Some("fcfs") | None => SchedulePolicy::Fifo,
             Some(other) => {
                 tracing::warn!(
@@ -144,6 +159,7 @@ impl SglangConfig {
             schedule_policy,
             prefill_decode_interval: args.prefill_decode_interval,
             scheduler_select_time_ms: sglang.map_or(0.0, |s| s.scheduler_select_time_ms),
+            scheduler_recv_interval: sglang.and_then(|s| s.scheduler_recv_interval).unwrap_or(1),
             max_running_requests,
             decode_request_slots: max_running_requests.saturating_add(extra_decode_slots),
             decode_metadata_slots: max_running_requests.saturating_mul(2),
@@ -179,6 +195,15 @@ impl SglangConfig {
                 .and_then(|s| s.vlm_cache_bytes)
                 .unwrap_or(DEFAULT_VLM_CACHE_BYTES),
             host_loop: sglang.is_some_and(|s| s.host_loop),
+            hold_finishing_slots: sglang.is_some_and(|s| s.hold_finishing_slots),
+            min_free_slots: sglang.and_then(|s| {
+                super::admission::resolve_min_free_slots(
+                    s.min_free_slots_delay,
+                    max_running_requests,
+                )
+            }),
+            prefill_max_requests: sglang.and_then(|s| s.prefill_max_requests),
+            prefill_delayer: sglang.and_then(|s| s.prefill_delayer),
             frontend: sglang.and_then(|s| s.frontend.clone()),
         }
     }

@@ -452,6 +452,53 @@ def test_deepseek_v41_rejected_topology_keeps_all_probe_evidence(topology, error
     )
 
 
+@pytest.mark.parametrize(
+    "model,topology,quant,message",
+    [
+        (
+            "Qwen/Qwen3.8-Flash-Next",
+            ParallelTopology(1, 1, 2, 1, 2, 1),
+            "bfloat16",
+            "Qwen3.8-Flash-Next is modeled with TP attention (DP=PP=CP=1) and the standard "
+            "local-expert MoE; data-parallel attention, PP, CP and DeepEP/large-EP are not supported",
+        ),
+        (
+            "Qwen/Qwen3.8-Flash-Next-FP8",
+            ParallelTopology(1, 1, 1, 1, 1, 1),
+            "fp8_block",
+            "Qwen3.8-Flash-Next attention, GDN and hyper-connection projections are BF16 in every "
+            "supported checkpoint; got projection quant mode fp8_block",
+        ),
+    ],
+)
+def test_qwen38_preflight_rejections_preserve_the_requested_plan(model, topology, quant, message):
+    plan = _plan(
+        model=model,
+        architecture="Qwen4ExpForConditionalGeneration",
+        topology=topology,
+        gemm_quant_mode=quant,
+        moe_quant_mode=quant,
+    )
+
+    def factory(request):
+        assert request is plan
+        raise NotImplementedError(message)
+
+    rows = probe_plan(
+        plan, workload=ProbeWorkload(), source_version="0.16.0", source_sha="a" * 40, engine_factory=factory
+    )
+    assert {r.phase for r in rows} == {"prefill", "decode_start", "decode_end", "mixed"}
+    for row in rows:
+        assert row.status == STATUS_SDK_UNREPRESENTABLE
+        assert row.failure_stage == "build" and row.latency_ms is None
+        assert row.error_type == "NotImplementedError" and row.error_message == message
+        assert row.attention_dp_size == topology.attention_dp_size
+        assert row.gemm_quant_mode == row.moe_quant_mode == quant
+    assert classify_failure(NotImplementedError(message), stage="query") == STATUS_QUERY_FAILED
+    assert classify_failure(RuntimeError(message), stage="build") == STATUS_BUILD_FAILED
+    assert classify_failure(NotImplementedError(message + " unexpected failure"), stage="build") == STATUS_BUILD_FAILED
+
+
 def test_unrecognized_quantized_moe_error_remains_blocking():
     error = ValueError("Invalid quantized MoE configuration: malformed metadata")
     assert classify_failure(error, stage="build") == STATUS_BUILD_FAILED

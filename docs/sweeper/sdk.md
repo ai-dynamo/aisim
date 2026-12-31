@@ -116,6 +116,8 @@ spaces. Public config adapters and SDK providers are distinct contracts; see
 | `parallel_configs` | `[]` | optional pinned parallel configurations |
 | `startup_time` | `None` | optional simulated worker startup time |
 | `aic_nextn` | `None` | optional speculative-decoding depth |
+| `aic_nextn_choices` | `None` | optional draft depths to search; set together with `nextn_accepted_by_nextn` |
+| `nextn_accepted_by_nextn` | `None` | accepted draft tokens for each positive depth in `aic_nextn_choices` |
 
 <a id="ais-perf-model"></a>
 
@@ -363,13 +365,36 @@ its cells cannot represent. Custom timing and analytical encoder runs reject
 these model controls. AFD roles accept precision overrides, kernel selectors and
 MTP, while rejecting EPLB, redundant slots and nondefault `moe_backend`.
 
-`aic_nextn` is the compute-side MTP draft depth (0–5); zero disables MTP.
+`SearchSpace` also accepts five pinned SGLang controls. Setting a backend
+selector or enabling ReplaySSM requires `backend: [sglang]` alone and default
+timing in every language role. AFD, analytical encoders, whole-forward FPM
+interpolation and `fpm_profile` do not support these overrides.
+
+- For models with [Gated DeltaNet layers](../perf-model/configuration.md#linear-attention-kernel-lanes),
+  `linear_attention_prefill_backend`, `linear_attention_decode_backend` and
+  `linear_attention_verify_backend` each accept `triton` or `flashinfer`.
+  An omitted verify backend follows decode. `linear_attention_replayssm_spec`
+  (boolean, default `false`) enables ReplaySSM in place of the MTP verify
+  recurrence. Only Qwen3.8-Flash-Next prices these two verify controls.
+- `cuda_graph_backend_prefill` accepts `breakable`, `full` or `disabled`.
+  Leave it unset when the deployment's [prefill CUDA graph backend](../replay/engine/README.md#prefill-cuda-graph-backend)
+  is unknown. Only Qwen3.8-Flash-Next uses it to price prefill host overhead.
+
+`aic_nextn` is the compute-side MTP draft depth (0–16); zero disables MTP.
 For a positive depth, set `nextn_accepted`
 explicitly to the expected number of accepted draft tokens, between zero and
 that depth. Replay realizes a fractional expected count with guaranteed whole
 tokens followed by one Bernoulli token; it does not estimate model acceptance.
 `enable_chunked_prefill` is optional and applies to aggregated/prefill roles;
 omission preserves the backend default.
+
+To search the depth, list at least two depths in `aic_nextn_choices` and give
+`nextn_accepted_by_nextn` one accepted count per positive depth. Depth zero is
+a candidate without MTP, recorded with `aic_nextn: None`. `aic_nextn` and
+`nextn_accepted` must then hold the deepest depth and its accepted count:
+parallel shapes are enumerated at that depth, and each candidate is timed at
+its own. The search is rejected with `fpm_profile`, AFD roles and a calibrated
+snapshot. See [searching the draft depth](../replay/engine/speculation.md#searching-the-draft-depth).
 
 `Workload.cached_prefix_tokens` is an exact shared prefix for synthetic traffic.
 It must fit the shortest generated input, including a configured random-length

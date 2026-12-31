@@ -11,11 +11,11 @@ schema-v8 FPM component energy. Unified prediction and recommendation display
 breakdown. Combined EPD power remains unavailable.
 
 SDK static and aggregate results use the same 90% coverage
-threshold. For mixed FPM, measured prefill energy
-is retained and decode marginal energy subtracts the measured KV-floor
-baseline. A marginal with zero latency or missing target or floor power
-contributes zero energy. A positive-latency marginal with zero energy is
-uncovered.
+threshold. For mixed FPM, measured prefill energy, looked up at the prefill
+tokens plus one per decode request, is retained and decode marginal energy
+subtracts the measured KV-floor baseline. A marginal with zero latency or
+missing target or floor power contributes zero energy. A positive-latency
+marginal with zero energy is uncovered.
 
 FPM and op-level Replay with attention DP sum active energy and covered
 component time across working ranks. The summary divides each by summed
@@ -254,8 +254,9 @@ or direct method over a schema-8 power table. Sources include the vLLM
 self-benchmark and the opt-in stock SGLang 0.5.23 eager dense TP2/DP1
 collector points under the `sglbench_single_sample_power_window_v1` policy.
 For vLLM tables using `dynamo_native_settled_tgp_window_v1`, queries at
-default TGP use baseline watts under the same coverage rules. The loader and
-default-TGP power path have contract tests. The direct method also supports
+default TGP use baseline watts under the same coverage rules. Only the native
+reader loads these tables; the Python data library and `aisim data validate`
+reject the policy. The loader and default-TGP power path have contract tests. The direct method also supports
 Replay lookup at a [requested cap](configuration.md#estimator-controls)
 through `estimator_config.fpm_interpolation.tgp_cap_w`. Its qualification is
 tracked in [AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
@@ -269,11 +270,12 @@ Numeric power is available on these paths:
   which are [withheld](#withheld-or-unsupported).
 
 An aggregated run combines mixed steps with pure-decode steps. Non-speculative
-mixed steps retain measured prefill energy and subtract measured KV-floor
-energy from the decode target when both have power and marginal latency is
-positive. Each component contributes its own covered latency. Aggregated watts
-are total energy over total active latency and follow the same gate.
-Mixed-step watts remain unqualified pending measured validation.
+mixed steps retain measured prefill energy at the pass's total tokens (prefill
+plus one per decode request) and subtract measured KV-floor energy from the
+decode target when both have power and marginal latency is positive. Each
+component contributes its own covered latency. Aggregated watts are total
+energy over total active latency and follow the same gate. Mixed-step watts
+remain unqualified pending measured validation.
 
 Each FPM query contributes `E_i = power_w * L_i`. A query that touched a row
 without power contributes `E_i = 0` and is uncovered. Every step of a static
