@@ -221,7 +221,8 @@ jobs:
     if: needs.select.outputs.run_comparison == 'true'
     name: Build simulation wheel (${{ matrix.side }})
     runs-on: prod-aisim-default-amd64-v1
-    timeout-minutes: 30
+    # Cold runners need time to install dependencies, build the wheels, and clean up.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
