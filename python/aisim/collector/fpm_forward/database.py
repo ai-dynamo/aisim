@@ -18,7 +18,10 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from aisim.fpm_contract import FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION, FPM_RESOLVED_CONFIG_GLOB
+from aisim.fpm_contract import (
+    FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION,  # noqa: F401  (a name of this module that callers read)
+    FPM_RESOLVED_CONFIG_GLOB,
+)
 from aisim_core.decoder_config import decoder_config_key
 from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
 
@@ -97,11 +100,30 @@ _MEDIAN_PROTOCOLS = {
     ),
 }
 TRTLLM_POWER_MEASUREMENT_POLICY = "trtllm_observer_single_sample_power_window_v1"
+# The power-window policy of the backends outside the self-benchmark registry. A backend of the registry names
+# its own (``Backend.power_measurement_policy``); ``_power_policy`` reads both.
 _POWER_POLICIES = {
     "vllm": POWER_WINDOW_MEASUREMENT_POLICY,
     "trtllm": TRTLLM_POWER_MEASUREMENT_POLICY,
-    "sglang": "sglbench_single_sample_power_window_v1",
 }
+
+
+def _power_policy(backend: object) -> str | None:
+    """The measurement policy of the rows ``backend`` publishes with power; None for one that publishes none."""
+    from .selfbench_registry import selfbench_backend
+
+    selfbench = selfbench_backend(backend)
+    if selfbench is not None:
+        return selfbench.power_measurement_policy
+    return _POWER_POLICIES.get(backend) if isinstance(backend, str) else None
+
+
+def _power_policies() -> set[str]:
+    """Every measurement policy that says a row was published with power, of any backend."""
+    from .selfbench_registry import BACKENDS
+
+    of_the_registry = {backend.power_measurement_policy for backend in BACKENDS.values()}
+    return {*_POWER_POLICIES.values(), *(policy for policy in of_the_registry if policy is not None)}
 
 
 def _dotted_get(payload: object, path: str) -> object:
@@ -470,6 +492,7 @@ def aggregate_cell(
         expected_attempt_id=expected_attempt_id,
         expected_moe=plan_is_moe(plan),
         expected_points=plan_points_source(plan),
+        expected_power=bool(getattr(plan.options, "measure_power", False)),
         deployment=deployment or plan_deployment,
         **attempt_pins,
     )
@@ -510,13 +533,16 @@ def aggregate_cell(
         and kvwarm_meta.get("skip_reason") == "dense_model_content_insensitive"
         and _dense_synthetic_kv_eligible(plan, cell, cell_dir / "raw", collection)
     )
-    # Only a validated schema-3 collection selects the power policy (P4).
-    powered = collection.artifact_schema_version == FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION
-    if plan.backend == "sglang" and not powered and getattr(plan.options, "measure_power", False):
-        raise ValueError(f"{cell.cell_id} did not write schema-3 artifacts for its SGLang power plan")
-    if powered and (plan.backend not in _POWER_POLICIES or not getattr(plan.options, "measure_power", False)):
+    # Only a validated collection that carries power selects the power policy (``NativeCollection.powered``).
+    powered = collection.powered
+    if powered and not getattr(plan.options, "measure_power", False):
         # An image-level DYN_BENCHMARK_POWER_WINDOW_S bypasses the plan's identity.
         raise ValueError(f"{cell.cell_id} wrote power-window artifacts under a plan without measure_power")
+    if powered and _power_policy(plan.backend) is None:
+        raise ValueError(
+            f"{cell.cell_id} wrote power-window artifacts, and backend {plan.backend!r} names no measurement "
+            "policy for rows with power"
+        )
     if powered and collection.execution_mode == "native_graph_policy":
         # The median label holds no power, and the power-window label names a single sample: neither is true here.
         raise ValueError(
@@ -544,8 +570,53 @@ def aggregate_cell(
         policy_columns = {
             "warmup_repeats": 0,
             "measurement_repeats": 1,
-            "measurement_policy": _POWER_POLICIES[plan.backend] if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY,
+            "measurement_policy": _power_policy(plan.backend) if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY,
         }
+        from .selfbench_registry import selfbench_backend
+
+        selfbench = selfbench_backend(plan.backend)
+        if selfbench is not None:
+            # A backend of the self-benchmark registry says how its rows publish a point. The latency of a row
+            # is the largest wall time of its ranks, so a backend that publishes another time is refused, and
+            # so is a collection whose times are another time than the wall time: a collection holds the one
+            # time its results name (``NativeCollection.measurement_metric``).
+            # The sidecar of a publication states the policy and the repeats of rows without a power window
+            # and without a median itself (``write_formal_database``) and asks no backend: a backend that
+            # returned others here would publish rows that the sidecar contradicts. The sidecar of rows with a
+            # power window holds the backend's own power policy (``Backend.power_measurement_policy``) and
+            # one sample without a warm-up, so the rows of a collection with power must say the same.
+            published = selfbench.published_measurement(collection)
+            if not powered and published.measurement_policy in _power_policies():
+                raise ValueError(
+                    f"{cell.cell_id}: backend {plan.backend!r} publishes the points of a collection without "
+                    f"power under {published.measurement_policy!r}, which is the policy of rows with power"
+                )
+            if powered and (
+                published.measurement_policy != selfbench.power_measurement_policy
+                or published.warmup_repeats != 0
+                or published.measurement_repeats != 1
+            ):
+                raise ValueError(
+                    f"{cell.cell_id}: backend {plan.backend!r} publishes the points of a collection with power "
+                    f"under {published.measurement_policy!r} with {published.warmup_repeats} warm-up and "
+                    f"{published.measurement_repeats} measurement repeats, and the sidecar of such a publication "
+                    f"holds {selfbench.power_measurement_policy!r}, no warm-up and one repeat"
+                )
+            if published.metric != "wall_time":
+                raise ValueError(
+                    f"{cell.cell_id}: backend {plan.backend!r} publishes the time {published.metric!r} of a point, "
+                    "and a collection holds the wall time of each rank only"
+                )
+            if collection.measurement_metric != published.metric:
+                raise ValueError(
+                    f"{cell.cell_id}: the results of the cell name the time {collection.measurement_metric!r}, and "
+                    f"backend {plan.backend!r} publishes the time {published.metric!r} of a point"
+                )
+            policy_columns = {
+                "warmup_repeats": published.warmup_repeats,
+                "measurement_repeats": published.measurement_repeats,
+                "measurement_policy": published.measurement_policy,
+            }
 
     def _kv_seed_regime(point: dict[str, Any], phase: str, native_regime: str | None) -> str:
         if phase == "prefill" and (not cell.execution_identity[0] or int(point["total_kv_read_tokens"]) == 0):
@@ -835,7 +906,7 @@ def _validate_power_schema(metadata: dict[str, Any], schema: Any) -> None:
     if metadata.get("schema_version") != 8:
         return
 
-    policy = TGP_MEASUREMENT_POLICY if cap_aware else _POWER_POLICIES.get(metadata.get("backend"))
+    policy = TGP_MEASUREMENT_POLICY if cap_aware else _power_policy(metadata.get("backend"))
     if policy is None or metadata.get("measurement_policy") != policy:
         raise ValueError("schema-8 FPM sidecar measurement_policy must be the power-window policy")
     if not pa.types.is_float64(schema.field("power_w").type):
@@ -1278,8 +1349,8 @@ def write_formal_database(
         # Schema 8 binds every row to the power-window policy, so one pair
         # cannot hold power-window and latency-only rows. Refuse the merge
         # before anything is written; the existing pair stays as committed.
-        policy = TGP_MEASUREMENT_POLICY if cap_aware else _POWER_POLICIES.get(plan.backend)
-        powered = cap_aware or bool(policies.intersection(_POWER_POLICIES.values()))
+        policy = TGP_MEASUREMENT_POLICY if cap_aware else _power_policy(plan.backend)
+        powered = cap_aware or bool(policies.intersection(_power_policies()))
         if powered and (policy is None or policies != {policy}):
             raise ValueError(
                 "cannot mix power-window and latency-only FPM rows in one database: schema 8 requires every "

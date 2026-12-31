@@ -52,6 +52,7 @@ pytestmark = pytest.mark.unit
 
 _SGLANG_VERSION = "0.5.11"
 _IMAGE = "example.invalid/sglang:test"
+_WORKER_ID_ENV = "DYN_FPM_WORKER_ID"
 # What a backend declares: its own launcher with its own flags. The Generator reads none of them, also not the
 # two that the argv path parses.
 _COMMAND = (
@@ -98,6 +99,12 @@ def _sglang_params(*, is_moe: bool = False, gpus: int = 4, **sizes: int) -> dict
     role["extra_cli_args"] = []
     role.update({"tensor_parallel_size": 1, "data_parallel_size": 1, "gpus_per_worker": gpus, **sizes})
     return params
+
+
+def _without_engine_output_path(params: dict) -> None:
+    """Take the engine-side name of the output path out of the worker's environment of ``params``."""
+    extra_env = params["K8sConfig"]["extra_env"]
+    extra_env[:] = [entry for entry in extra_env if entry["name"] != FPM_ENGINE_BENCHMARK_OUTPUT_ENV]
 
 
 def _render(params: dict | None = None, launch: FpmLaunchSpec | None = None, backend: str = "sglang") -> dict:
@@ -220,7 +227,8 @@ def test_declared_sglang_cell_renders_in_each_launcher_layout(is_moe, sizes, lay
     ]
     assert lines[-1] == _FOREGROUND_EXEC_LINE
     assert _consumed_fpm_variables(run_script) <= set(FPM_ENV_EXPORTED_VARS) | {FPM_RUN_ID_ENV}
-    # The rest of the wrapper is the vLLM cell's, less the one run of lines that changes the command.
+    # The rest of the wrapper is the vLLM cell's, less one run of lines: the cache folder of the dataset and
+    # what changes the command.
     assert _is_with_one_run_of_lines_taken_out(
         _wrapper_lines(run_script), _wrapper_lines(vllm_cell[FPM_RUN_SCRIPT_FILENAME])
     )
@@ -239,9 +247,8 @@ def test_declared_values_reach_fpm_env():
         result_schema_versions=(4, 2),
     )
     params = _sglang_params(tensor_parallel_size=4)
-    extra_env = params["K8sConfig"]["extra_env"]
-    extra_env[:] = [entry for entry in extra_env if entry["name"] != FPM_ENGINE_BENCHMARK_OUTPUT_ENV]
-    extra_env.append({"name": FPM_BARRIER_TIMEOUT_ENV, "value": "45"})
+    _without_engine_output_path(params)
+    params["K8sConfig"]["extra_env"].append({"name": FPM_BARRIER_TIMEOUT_ENV, "value": "45"})
 
     artifacts = _render(params, launch)
     env_script = artifacts[FPM_ENV_FILENAME]
@@ -254,41 +261,56 @@ def test_declared_values_reach_fpm_env():
     assert _export_value(env_script, "FPM_EXITS_WHEN_DONE") == "0"
     assert _export_value(env_script, "FPM_DISCOVERY") == "etcd"
     assert _export_value(env_script, FPM_BARRIER_TIMEOUT_ENV) == "45"
-    # The engine-side name of the output path is added with the declared path when the request has none.
+    # The engine-side name of the output path is not added when the request has none: the declared command
+    # carries the path.
     run_script = artifacts[FPM_RUN_SCRIPT_FILENAME]
-    assert _export_value(run_script, FPM_ENGINE_BENCHMARK_OUTPUT_ENV) == "/results/run1/benchmark.json"
+    assert FPM_ENGINE_BENCHMARK_OUTPUT_ENV not in run_script
     assert FPM_BARRIER_TIMEOUT_ENV not in run_script
+    # A request that has the name with the declared path keeps its entry.
+    params["K8sConfig"]["extra_env"].append(
+        {"name": FPM_ENGINE_BENCHMARK_OUTPUT_ENV, "value": "/results/run1/benchmark.json"}
+    )
+    sent = _render(params, launch)[FPM_RUN_SCRIPT_FILENAME]
+    assert _export_value(sent, FPM_ENGINE_BENCHMARK_OUTPUT_ENV) == "/results/run1/benchmark.json"
 
 
 def test_declared_run_script_starts_the_declared_command_token_for_token(tmp_path):
     # Nothing but run.sh and the process it starts reads a declared cell's command. The tokens are ones a shell
     # or the argv path would change: an empty one, spaces, a quote, an expansion, and the placeholder that the
-    # argv path replaces with the node rank. The stand-in also prints what it inherits: the lifecycle of the
-    # launch, the worker id that run.sh sets and the worker's own environment.
+    # argv path replaces with the node rank. The stand-in also prints what it inherits, and "unset" for a name
+    # it does not inherit: the lifecycle of the launch and the worker's own environment, and no worker id,
+    # which run.sh sets for the engine of the argv path alone.
     tokens = ("--flag", "", "two words", "it's", "$HOME", "__FPM_NODE_RANK__")
-    inherited = ("FPM_EXITS_WHEN_DONE", "FPM_DISCOVERY", "DYN_FPM_WORKER_ID", "NCCL_DEBUG", "HF_HOME")
-    printed = " ".join(f'"${name}"' for name in inherited)
+    inherited = ("FPM_EXITS_WHEN_DONE", "FPM_DISCOVERY", _WORKER_ID_ENV, "NCCL_DEBUG", "HF_HOME")
+    printed = " ".join(f'"${{{name}-unset}}"' for name in inherited)
     stand_in = f'printf "%s\\n" {printed} "$@"; exit 23'
     launch = _launch(engine_command=("bash", "-c", stand_in, "argv0", *tokens))
-    # The model cache is a folder of this test, so that run.sh makes its cache folders there.
+    # The model cache is a folder of this test, so that run.sh makes the folder of the FlashInfer cubins there.
     model_cache = tmp_path / "models"
     model_cache.mkdir()
     params = _sglang_params(tensor_parallel_size=4)
     params["K8sConfig"].update({"k8s_pvc_mount_path": str(model_cache), "k8s_hf_home": f"{model_cache}/GLM-5"})
     script_path = _write_runtime(tmp_path, _render(params, launch))
+    # The shell of the test may hold a worker id of its own; run.sh is started without one.
+    environment = _clean_env(TMPDIR=str(tmp_path))
+    environment.pop(_WORKER_ID_ENV, None)
 
     completed = subprocess.run(
         ["bash", str(script_path)],
         text=True,
         capture_output=True,
-        env=_clean_env(TMPDIR=str(tmp_path)),
+        env=environment,
         timeout=8,
         check=False,
     )
 
     assert completed.returncode == 23, completed.stderr
-    worker_id = "glm52-fpm-a3-example-node0"
-    assert completed.stdout.splitlines() == ["1", "none", worker_id, "INFO", f"{model_cache}/GLM-5", *tokens]
+    assert completed.stdout.splitlines() == ["1", "none", "unset", "INFO", f"{model_cache}/GLM-5", *tokens]
+    # run.sh made the cubin folder under HF_HOME and no folder for a dataset beside it.
+    assert sorted(path.relative_to(model_cache).as_posix() for path in model_cache.rglob("*")) == [
+        "GLM-5",
+        "GLM-5/flashinfer-cubins",
+    ]
 
 
 def test_declared_launch_travels_in_the_typed_request(tmp_path):

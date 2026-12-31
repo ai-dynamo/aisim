@@ -12,14 +12,104 @@ set -Eeuo pipefail
 
 workdir=/tmp/fpm-bench
 
+# The lifecycle of a declared launch reaches this script as two exports of
+# fpm_env.sh, FPM_EXITS_WHEN_DONE and FPM_DISCOVERY (fpm_contract.py), and a
+# cell without a launch description exports neither. A value of either name
+# that this process inherited, from the image, from the shell that started it
+# or from the worker's private environment, is no fact of the cell. It is held
+# here and taken out of the environment, so that what is set after fpm_env.sh
+# is what that file exported.
+inherited_exits_when_done_set=0
+inherited_exits_when_done=""
+if [[ -n "${FPM_EXITS_WHEN_DONE+x}" ]]; then
+  inherited_exits_when_done_set=1
+  inherited_exits_when_done="${FPM_EXITS_WHEN_DONE}"
+fi
+inherited_discovery_set=0
+inherited_discovery=""
+if [[ -n "${FPM_DISCOVERY+x}" ]]; then
+  inherited_discovery_set=1
+  inherited_discovery="${FPM_DISCOVERY}"
+fi
+unset -v FPM_EXITS_WHEN_DONE FPM_DISCOVERY
+
 # Fail-closed: fpm_env.sh exits 2 on incomplete multinode rank/leader
 # discovery or an invalid rank, which terminates this sourcing shell with
 # the same status before any resource is started.
 source "${workdir}/fpm_env.sh"
 
+# The two values as fpm_env.sh exported them, kept in variables of this
+# script: every line below reads these and never the two names. A cell that
+# exports neither has an engine that runs until it is stopped and that needs
+# etcd. An inherited value goes back into the environment when fpm_env.sh
+# exported none, so that the engine of such a cell inherits what this process
+# was started with.
+gate_exits_when_done="${FPM_EXITS_WHEN_DONE-0}"
+gate_discovery="${FPM_DISCOVERY-etcd}"
+if [[ -z "${FPM_EXITS_WHEN_DONE+x}" ]] && (( inherited_exits_when_done_set )); then
+  export FPM_EXITS_WHEN_DONE="${inherited_exits_when_done}"
+fi
+if [[ -z "${FPM_DISCOVERY+x}" ]] && (( inherited_discovery_set )); then
+  export FPM_DISCOVERY="${inherited_discovery}"
+fi
+
+# The preflight of a declared cell is a command that collector-runtime-env.sh
+# names in a shell array, fpm_preflight_command=(program argument ...). An
+# inherited value of that name is held and taken out of the environment
+# first, for the reason given for the two names above.
+inherited_preflight_command_set=0
+inherited_preflight_command=""
+if [[ -n "${fpm_preflight_command+x}" ]]; then
+  inherited_preflight_command_set=1
+  inherited_preflight_command="${fpm_preflight_command}"
+fi
+unset -v fpm_preflight_command
+
 # This is staged by the Collector from the same resolved deployment settings
 # used by run.sh. It carries startup configuration across both transports.
 source "${workdir}/collector-runtime-env.sh"
+
+# What counts as the declared preflight: the name as collector-runtime-env.sh
+# set it, when it is an indexed array whose first word, the program, is not
+# empty. Such an array is copied into a variable of this script and run word
+# for word: the preflight step reads the copy and never the name, which holds
+# the inherited value again after these lines. A file that does not set the
+# name declares no preflight, and the preflight step runs preflight.py. A
+# file that sets the name in any other way is refused before anything is
+# started: a text that is no array, exported or not, a name declared without
+# a value, an array without a word, and an array whose first word is empty.
+#
+# What the file set is what "declare -p" prints for the name, which tells
+# these apart where "${name+x}" cannot: nothing for a name that is not set,
+# and a line that begins with "declare -a" for an indexed array and for
+# nothing else, whatever further attributes and words the array has. A name
+# for which it prints nothing counts as not set by the file. On some versions
+# of bash that holds for a name that the file names in an "export" or a
+# "readonly" without a value and in no other line; where "declare -p" prints
+# a line for such a name, the file is refused. The copy is written so that an
+# empty array is no unbound-variable error under "set -u" in a bash older
+# than 4.4.
+gate_preflight_declared=0
+gate_preflight_command=()
+case "$(declare -p fpm_preflight_command 2>/dev/null)" in
+  "") ;;
+  "declare -a"*)
+    gate_preflight_declared=1
+    gate_preflight_command=(${fpm_preflight_command[@]+"${fpm_preflight_command[@]}"})
+    ;;
+  *)
+    gate_preflight_declared=1
+    ;;
+esac
+if (( gate_preflight_declared )) && [[ -z "${gate_preflight_command[0]-}" ]]; then
+  echo "fpm_preflight_command in collector-runtime-env.sh must be an array with the preflight program as its first word" >&2
+  exit 2
+fi
+unset -v fpm_preflight_command
+if (( inherited_preflight_command_set )); then
+  export fpm_preflight_command="${inherited_preflight_command}"
+fi
+
 # This runs inside the SAME Slurm step/container as the engine, before model
 # initialization. Separate provenance steps cannot establish the engine's mask.
 if [[ -n "${FPM_SLURM_CPUS_PER_TASK:-}" ]]; then
@@ -55,28 +145,42 @@ if [[ ! "$finalization_timeout_seconds" =~ ^[1-9][0-9]*$ ]] ||
   exit 2
 fi
 
-# An SGLang self-benchmark cell is one sglbench_launcher.py process on one
-# node. It has no Dynamo runtime and so no discovery service. The Collector
-# writes this switch into collector-runtime-env.sh for such a cell only. In
-# the mode etcd is neither started nor awaited, ETCD_ENDPOINTS is not
-# exported, sglbench_preflight.py replaces preflight.py, and the result files
-# are read once more after the launcher has exited. Unset or empty, every
-# step below is the one of a Dynamo cell.
-sglbench_mode=0
-case "${AISIMULATE_SGLBENCH_GATE:-}" in
-  "") ;;
-  1)
-    # A headless follower takes the leader's etcd port as the leader's liveness
-    # signal, and the DP completion barrier exists to keep the leader's etcd up
-    # until every rank has finished, so the mode has no multinode form.
-    if [[ "${FPM_NODE_COUNT}" != "1" || "${FPM_NODE_RANK}" != "0" ]]; then
-      echo "AISIMULATE_SGLBENCH_GATE=1 requires FPM_NODE_COUNT=1 and FPM_NODE_RANK=0" >&2
-      exit 2
-    fi
-    sglbench_mode=1
-    ;;
+# The two lifecycle values decide the steps below that not every engine
+# needs, each value its own steps, in any pairing of the two. Discovery
+# "etcd": rank 0 starts etcd, every node waits for it, and ETCD_ENDPOINTS is
+# exported. Discovery "none": etcd is neither started nor awaited and the name
+# is not exported. Exits-when-done "1": the engine ends by itself once its
+# result files are in place, so the files are read once more after its exit
+# before that exit counts as a failure. Exits-when-done "0": an engine that
+# ends by itself has failed. Each value is one of a closed list
+# (fpm_contract.py); a cell with another word is refused before etcd, the
+# preflight or the engine is started. Which layouts a cell without a
+# discovery service may have is a rule of the launch description
+# (fpm_contract.py), applied when the cell is rendered, and is not held here:
+# a follower takes the leader's etcd port as the leader's liveness signal.
+case "${gate_exits_when_done}" in
+  0|1) ;;
   *)
-    echo "AISIMULATE_SGLBENCH_GATE must be unset, empty or 1" >&2
+    echo "FPM_EXITS_WHEN_DONE in fpm_env.sh must be 0 or 1" >&2
+    exit 2
+    ;;
+esac
+case "${gate_discovery}" in
+  etcd|none) ;;
+  *)
+    echo "FPM_DISCOVERY in fpm_env.sh must be etcd or none" >&2
+    exit 2
+    ;;
+esac
+# The result check (check_result_files) reads version 4 with the contract
+# module and every other version with the program this script carries, and
+# it chooses by the text of FPM_RESULT_SCHEMA_VERSION. A list that names 4
+# beside another version would hand version 4 files to the program that
+# cannot read them, at the end of the run. Such a cell is refused here.
+case ",${FPM_RESULT_SCHEMA_VERSION}," in
+  ,4,) ;;
+  *,4,*)
+    echo "FPM_RESULT_SCHEMA_VERSION in fpm_env.sh must name result version 4 alone or not at all" >&2
     exit 2
     ;;
 esac
@@ -179,7 +283,7 @@ trap 'exit 143' TERM
 # after it: preflight imports vLLM/torch, whose cold-vs-warm page-cache delta
 # across nodes is unbounded. Start etcd first so the probe budget only has to
 # cover pod-exec skew.
-if (( ! sglbench_mode )) && [[ "${FPM_NODE_RANK}" == "0" ]]; then
+if [[ "${gate_discovery}" == "etcd" && "${FPM_NODE_RANK}" == "0" ]]; then
   data_dir=/tmp/fpm-forward-etcd
   rm -rf "${data_dir}"
   etcd \
@@ -193,15 +297,17 @@ fi
 
 # Adapter activation and its import path have already been sourced from the
 # frozen startup settings; no image-specific path belongs in this wrapper.
-if (( sglbench_mode )); then
-  # Started by path, as the launcher is: Python then puts this directory on
-  # sys.path and the preflight finds its sglbench_* siblings without PYTHONPATH.
-  python3 "${workdir}/sglbench_preflight.py"
+if (( gate_preflight_declared )); then
+  # The command collector-runtime-env.sh named, word for word. A Python script
+  # among its words is started by path: Python then puts the script's
+  # directory on sys.path, and the script finds the modules staged beside it
+  # without PYTHONPATH.
+  "${gate_preflight_command[@]}"
 else
   python3 "${workdir}/preflight.py"
 fi
 
-if (( sglbench_mode )); then
+if [[ "${gate_discovery}" == "none" ]]; then
   # No etcd was started, so there is no port to wait for.
   :
 elif [[ "${FPM_NODE_RANK}" == "0" ]]; then
@@ -246,7 +352,7 @@ else:
 PY
 fi
 
-if (( ! sglbench_mode )); then
+if [[ "${gate_discovery}" == "etcd" ]]; then
   export ETCD_ENDPOINTS="${etcd_endpoint}"
 fi
 
@@ -303,6 +409,17 @@ if (( ! fpm_is_follower )); then
 fi
 
 check_result_files() {
+  if [[ "${FPM_RESULT_SCHEMA_VERSION}" == "4" ]]; then
+    # A cell that declares result version 4 alone is checked by the contract
+    # module staged beside this script, with the arguments and the statuses of
+    # the check below: 0 complete, 10 a rank file pending, 11 the merged file
+    # pending, 20 invalid. The rank paths are passed as this script derived
+    # them from the output path: the module compares each as text with the
+    # path that follows from the output path of the request in the file.
+    python3 "${workdir}/selfbench_contract.py" check-results \
+      "$local_dp_start" "$FPM_BENCHMARK_MODE" "$FPM_RESULT_SCHEMA_VERSION" "${expected_results[@]}"
+    return
+  fi
   python3 - "$local_dp_start" "$FPM_BENCHMARK_MODE" "$FPM_RESULT_SCHEMA_VERSION" "${expected_results[@]}" <<'PY'
 import json
 import pathlib
@@ -562,12 +679,12 @@ while true; do
     wait "$engine_pid"
     engine_status=$?
     set -e
-    if (( sglbench_mode )); then
-      # The launcher ends by itself once its files are in place. The check
+    if [[ "${gate_exits_when_done}" == "1" ]]; then
+      # The engine ends by itself once its files are in place. The check
       # above may have started before its last rename, so the files are read
-      # once more before the exit counts as a failure. This stays in the
-      # mode: a Dynamo worker that exits by itself is a failure even when its
-      # files are complete.
+      # once more before the exit counts as a failure. An engine that runs
+      # until it is stopped gets no second read: its own exit is a failure
+      # even when its files are complete.
       set +e
       check_result_files
       result_status=$?
@@ -577,8 +694,8 @@ while true; do
       fi
       if (( result_status == 20 )); then
         # The rule of the loop above: files that are there and are not
-        # complete give 1, whatever status the launcher ended with. The EXIT
-        # trap clears what is left of the launcher's process group.
+        # complete give 1, whatever status the engine ended with. The EXIT
+        # trap clears what is left of the engine's process group.
         exit 1
       fi
       if (( result_status != 10 && result_status != 11 )); then

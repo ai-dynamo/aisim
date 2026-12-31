@@ -957,7 +957,7 @@ the place of each guided step of
 | 1–2. Inspect; choose the worker and limits | Fields of the `onboard init` request | Collector options and a stock SGLang 0.5.22 or 0.5.23 image |
 | 3. Profile | `onboard init`; a reviewed request and profile | No request or profile. The frozen collector plan records the model config and its hash |
 | 4. Plan | `onboard plan`; the `onboard collect-fpm` preview | The collector command with `--plan-only` |
-| 5. Collect and verify | `collect-fpm --execute --smoke`, then `--execute`; `validate-collection`; `finalize` | The collector command with `--smoke`, then without it; the pair check of B4. No repeatability validation and no memory finalization |
+| 5. Collect and verify | `collect-fpm --execute --smoke`, then `--execute`; `validate-collection`; `finalize` | The collector command with `--smoke`, then without it; the pair check of B4; the collector's readiness check and repeatability comparison (E6, not part of this example's run). No collection validation and no memory finalization |
 | 6. Use | SDK query; `validate-fpm`; `validate-serving` | SDK query. No guided Replay or serving validation |
 
 Read [SGLang cells](../../../python/aisim/collector/README.md#sglang-cells)
@@ -1064,9 +1064,11 @@ export FPM_PARQUET="$FPM_RUN/systems/data/h200_sxm/sglang/$FPM_SGLANG_VERSION/fp
 
 Expect `backend` `sglang`, `backend_version` equal to `FPM_SGLANG_VERSION`,
 and metadata schema 7. This TP1 plan collects latency only. The
-`validate-collection` and `finalize` steps of B4 and B5 do not apply.
-Collection repeatability and runtime memory therefore remain unverified for an
-SGLang table; record them as open results.
+`validate-collection` and `finalize` steps of B4 and B5 do not take an SGLang
+campaign. [E6](#e6-check-readiness-and-repeatability) gives the two collector
+commands that stand in for part of the first. Runtime memory remains unverified
+for an SGLang table, and so does collection repeatability until the comparison
+of E6 has run; record them as open results.
 
 ### E5. Check queries
 
@@ -1116,6 +1118,86 @@ is expected for this systems tree. A measured-point match validates the lookup
 path; it is not held-out accuracy evidence. `onboard validate-fpm` and
 `onboard validate-serving` do not accept an SGLang plan, so Replay coverage and
 matched serving accuracy are separate work.
+
+### E6. Check readiness and repeatability
+
+The guided `onboard` commands take a request for vLLM only, so
+`collect-fpm --check-readiness` and `validate-collection` read no SGLang
+campaign: they stop at the request or at the onboarding plan, before a campaign
+is opened, with a message that does not name what to run instead. Two commands
+of the collector entry point read one. Neither needs a model, a system or
+`--backend`: the campaign folder holds its plan. The campaign folder is the
+folder under `--fpm-artifact-root` named by the first 16 characters of the plan
+hash, which the checkpoint records:
+
+```bash
+plan_hash="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["plan_sha256"])' \
+  "$FPM_RUN/fpm-checkpoint/fpm_forward.json")"
+export FPM_CAMPAIGN="$FPM_RUN/fpm-artifacts/${plan_hash:0:16}"
+```
+
+**Not verified on GPUs.** The two commands of this step were not part of the
+run this example reports. They have run on unit-test campaigns whose times were
+typed in: the readiness check has read no campaign that an engine collected,
+and no repeat of a collected SGLang cell has run on GPUs.
+
+The readiness check reads the files of the campaign and launches nothing:
+
+```bash
+python3 -m collector.fpm_forward \
+  --readiness-source-campaign "$FPM_CAMPAIGN" \
+  --readiness-source-checkpoint "$FPM_RUN/fpm-checkpoint/fpm_forward.json"
+```
+
+It prints a report as JSON and exits with 0 when every cell is `ready`, and
+with 1 when one is not; `blockers` says what holds a cell back. The report is
+worded for a check before a full collection (`ready_for_full_collection`,
+`next_action`); on a formal campaign it says that every collected cell
+validates. It takes no onboarding request, so it says nothing of runtime
+memory, query coverage, repeatability or serving accuracy.
+
+Before the formal run of E3, the same check reads the smoke: give the folder
+`smoke` of the campaign folder and
+`$FPM_RUN/fpm-checkpoint/fpm_forward_smoke.json`, which records the same plan
+hash. A smoke collects the first cell of each phase, so for a plan with more
+cells the check holds the others back and exits with 1.
+
+The repeatability comparison launches every cell of the campaign again, five
+times unless `--repeatability-samples` says otherwise, with the deployment
+inputs the campaign archived. It needs the deployment the campaign ran on, a
+formal campaign in which every cell passed, and the collector source revision
+that collected the campaign: a launch from another revision is refused, and a
+change to a tracked file counts as another revision. A smoke campaign is no
+source of a comparison: the command refuses it before a launch.
+
+```bash
+python3 -m collector.fpm_forward \
+  --repeatability-source-campaign "$FPM_CAMPAIGN" \
+  --repeatability-source-checkpoint "$FPM_RUN/fpm-checkpoint/fpm_forward.json" \
+  --repeatability-output-dir "$FPM_RUN/repeatability"
+```
+
+With `--plan-only` the command prints the frozen plan of the comparison and
+launches nothing. The report is `repeatability.json` of the output folder; the
+command exits with 0 when its `status` is `passed` and with 1 for another
+status. Either command ends with 2 and a message for a source or an option it
+refuses.
+
+Both reports state two facts of an SGLang cell, and neither holds a cell back:
+
+- the execution evidence is the record of the result files, because an SGLang
+  run writes no observation of its workers;
+- the CPUs the processes of a cell ran on were not recorded. For a cell on
+  Slurm the count of CPUs allocated on each node is recorded and checked
+  against `--fpm-slurm-cpus-per-task` before the cell starts, so a CPU policy
+  of the plan is what the job asked of Slurm, and nothing shows that the
+  binding held.
+
+These two commands do not make a collection validation. The interpolation gate
+of `validate-collection` runs on no SGLang campaign, and the comparison does
+not show which graph each sample ran on.
+[Readiness and repeatability of an SGLang campaign](../../../python/aisim/collector/README.md#readiness-and-repeatability-of-an-sglang-campaign)
+states what each report reads and compares.
 
 ### Boundaries of an SGLang table
 

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# The dataset record in the kvwarm block of a result file (FAKE_DATASET) has the key names of ai-dynamo/dynamo
+# The dataset record of a result file (FAKE_DATASET) has the key names of ai-dynamo/dynamo
 # (Apache-2.0, https://github.com/ai-dynamo/dynamo), components/src/dynamo/vllm/instrumented_scheduler.py at
 # b20fe6fe94021b854597965c7305931175e8f482. See THIRD_PARTY_NOTICES.md.
 
@@ -9,32 +9,36 @@
 One packaged MoE model is planned on one and two GPUs through the functions of the entry point, with the TEP
 preset or with the default preset, which also plans the DEP cell of two data-parallel ranks and the pure TP
 cell of two tensor-parallel ranks. Its capability, the memory estimate of each topology and its backend policy
-are therefore the ones a user gets. The cells are rendered by the real Generator and the real cell builder, a
-cluster double leaves the files of a launcher run, and the real validator, row builder and table writer read
-them.
+are therefore the ones a user gets. The request of a cell is derived as the cell loop of the runner derives
+it. In a campaign the cells are rendered by the host with the real Generator, a cluster double leaves the
+result files of a run of the request that was staged for it, and the validation of the host, the row builder
+and the table writer read them.
 
-The rule that holds the result files of a dense plan against their cells has its tests here too, beside the
-rule of a MoE plan: one packaged dense model is planned the same way, with a one-GPU cell and a TP cell of two
-GPUs, and its result files are typed in like the others.
+A result is held against its cell in three steps: the contract validator holds it to the request it echoes,
+with SGLang's rules; the evidence check of the backend holds that request to the request file of the cell
+folder and to the cell; and the provenance file of the pod holds the attempt. The rules that hold what SGLang
+resolved for a cell of a dense plan have their tests here too, beside those of a MoE plan: one packaged dense
+model is planned the same way, with a one-GPU cell and a TP cell of two GPUs.
 
-So has the rule that holds the dtype of the engine's KV pool against the KV-cache label of the cell, which is
-asked of every SGLang rank file: both models are planned with bfloat16 cells, with fp8 cells and with both, and
-the two keys of the producer block are typed in like the rest of it. No engine stored a KV cache for them. For
-the label nvfp4, which no plan carries, a planned cell is relabelled.
+So has the rule that holds the dtype of the engine's KV pool against the KV-cache label of the cell: both
+models are planned with bfloat16 cells, with fp8 cells and with both. No engine stored a KV cache for them.
+For the labels nvfp4 and int8, which no plan carries, a planned cell is relabelled.
 
 No SGLang, no GPU and no cluster are involved, and a fixture counts every attempt to open a network
 connection. Every result file is a FAKE of ``test_fpm_sglbench_artifact.py``: its times were typed in and
 never measured, and the dataset it names was never read. That holds for the two rank files of a DEP cell and
-for the file of a pure TP cell too: no launcher run with DP attention or with pure TP produced them.
+for the file of a pure TP cell too: no launcher run with DP attention or with pure TP produced them. The
+writer of the pod refuses a result that the contract validator refuses, so a result that the host must refuse
+is a written one that was changed on disk.
 """
 
 from __future__ import annotations
 
 import collections
+import copy
 import dataclasses
 import hashlib
 import json
-import re
 import shlex
 import socket
 from pathlib import Path
@@ -42,7 +46,7 @@ from types import SimpleNamespace
 
 import pyarrow.parquet as pq
 import pytest
-from collector.fpm_forward import cli, native_artifact, planner, runner
+from collector.fpm_forward import cli, planner, runner, selfbench_host
 from collector.fpm_forward.database import aggregate_cell
 from collector.fpm_forward.entry import resolve_inputs
 from collector.fpm_forward.native_artifact import (
@@ -52,18 +56,22 @@ from collector.fpm_forward.native_artifact import (
     plan_points_source,
     validate_native_collection,
 )
+from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
 from collector.fpm_forward.runtime import sglbench_content as content
+from collector.fpm_forward.runtime import sglbench_rules as rules
 from collector.fpm_forward.runtime_memory import saved_plan_identity
+from collector.fpm_forward.selfbench_api import REQUEST_FILENAME
+from collector.fpm_forward.selfbench_registry import selfbench_backend
 from collector.fpm_forward.types import ParallelTopology
 from collector.model_cases import build_collection_case_plan
 
 from .test_fpm_sglbench_artifact import (
-    EXPECTED_KVWARM,
-    POD_KV_CACHE,
-    POD_POINTS_FILE,
     POD_SGLANG_VERSION,
+    _cell_documents,
+    _engine,
     _points,
+    _protocol,
     _rank_artifacts,
 )
 
@@ -75,62 +83,27 @@ FAKE_IMAGE = "example.invalid/sglang:test"
 # AISim's data holds the operator tables of this SGLang version for the system, so the planner gets a memory
 # estimate for it.
 LABEL_WITH_TABLES = "0.5.21"
+BACKEND = selfbench_backend("sglang")
+# The attempt of every cell folder that a test writes itself: the provenance file and the request name it.
+ATTEMPT = "attempt"
+refusal = selfbench_host.refusal
 
-# What a text run records about its dataset in the kvwarm block of a decode artifact: the four keys of Dynamo's
-# vLLM self-benchmark. Every value is FAKE.
+# What a text run records about its dataset in the protocol block of a result, and what the host hands on of
+# it with the warm-up record of a decode cell: the four keys of Dynamo's vLLM self-benchmark. Every value is
+# FAKE.
 FAKE_DATASET = {
     "path": "/models/fpm_datasets/fake-conversations.json",
     "sha256": "0123456789abcdef" * 4,
     "collection_pool": "conversation_sha256_even",
     "conversations": 3,
 }
-
-
-def _fake_producer(cell) -> dict:
-    """The producer block of a text run of ``cell``, under the names the launcher and the driver write.
-
-    The host reads the release, the dtype of the KV pool and, for a cell of a MoE plan, the content source and
-    the three sizes (``native_artifact._validate_sglang_moe_producer``). The sizes are the ones SGLang resolves
-    for the cell: its ``tp_size`` counts the ranks of every data-parallel rank. The two keys of the KV cache
-    are those of the KV-cache label of the cell (``POD_KV_CACHE``). Every other value is FAKE and has no reader.
-    """
-    ranks = cell.topology.tp * cell.topology.dp
-    producer = {
-        "sglang_version": POD_SGLANG_VERSION,
-        **POD_KV_CACHE[cell.kv_cache_dtype],
-        **POD_POINTS_FILE,
-        "tp_size": ranks,
-        "attn_dp_size": cell.topology.dp,
-        # One scheduler process per rank of the engine.
-        "scheduler_processes": ranks,
-        "staging": "one_batch_call" if cell.topology.dp == 1 else "balanced_batch_call",
-        "expert_keys": {"num_experts": 128, "num_experts_per_tok": 8, "moe_intermediate_size": 768},
-        "moe": {
-            "ep_size": cell.topology.moe_ep,
-            "moe_a2a_backend": "none",
-            "moe_runner_backend": "auto",
-            "moe_dense_tp_size": None,
-            "enable_eplb": False,
-        },
-        "content": {
-            "source": "dataset_text_chains",
-            "dataset": {**FAKE_DATASET, "url": None, "downloaded": False},
-            "pool": {
-                "id_range": [0, 151936],
-                "conversations": 3,
-                "tokens": 4096,
-                "dropped_tokens": 2,
-                "dropped_conversations": 0,
-            },
-        },
-    }
-    if cell.topology.dp > 1:
-        producer["dp_attention"] = {
-            "local_control_broadcast": False,
-            "input_blocker": True,
-            "placement": "round_robin_checked",
-        }
-    return producer
+# What the FAKE pod of a cell records of its KV cache beside the label, by the KV-cache label of the cell: the
+# argument SGLang resolves for the command of the cell and the text of the torch dtype of its KV pool. Typed
+# here on their own.
+KV_CACHE_OF_A_LABEL = {
+    "bfloat16": {"argument": "auto", "stored_dtype": "torch.bfloat16"},
+    "fp8": {"argument": "fp8_e4m3", "stored_dtype": "torch.float8_e4m3fn"},
+}
 
 
 @pytest.fixture(autouse=True)
@@ -185,21 +158,56 @@ def _cell(plan, phase: str, strategy: str):
     return cell
 
 
-def _launcher_files(cell, producer: dict | None = None) -> list[dict]:
-    """The rank artifacts a launcher run leaves for ``cell``: one per data-parallel rank, whatever the TP size.
+def _request(plan, cell) -> dict:
+    """The request of the attempt ``ATTEMPT`` of ``cell``, as the cell loop of the runner derives it: the rule on
+    the entries of the operator, then the request values, then the request."""
+    entries = selfbench_host.operator_entries(BACKEND, plan, cell, {})
+    values = selfbench_host.request_values(
+        plan, cell, entries.generator_overrides, smoke=False, entries=entries.request_values
+    )
+    return selfbench_host.build_request(plan, cell, values, attempt_id=ATTEMPT)[0]
 
-    A decode artifact names the dataset in its kvwarm block, as a run with dataset text does. A prefill
-    artifact has no such block. ``producer`` replaces the producer block of every rank.
+
+def _with_points(request: dict, points_file: dict | None) -> dict:
+    """``request`` with the points of ``points_file``, or with the generated grid for None.
+
+    The points block of a request holds the text of a points file with the digest of that text, or neither.
+    """
+    changed = copy.deepcopy(request)
+    if points_file is None:
+        changed["workload"]["points"].update(source="generated", sha256=None, manifest=None)
+    else:
+        text = json.dumps(points_file)
+        changed["workload"]["points"].update(source="manifest", sha256=_digest(text), manifest=text)
+    return changed
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _results(cell, request: dict, points: list[dict] | None = None, **extra) -> list[dict]:
+    """The rank results of a complete FAKE run of ``request`` for ``cell``: one per data-parallel rank, whatever
+    the TP size. Without ``points`` they are the points of the phase of the cell.
+
+    The run resolved what the request asks for. A request of a model with expert layers is answered with
+    dataset text, and the protocol block then names ``FAKE_DATASET``. ``extra`` replaces arguments of the
+    writer's ``build_rank_artifact``.
     """
     phase = cell.workload_kind
-    keywords = {"producer": _fake_producer(cell) if producer is None else producer}
-    if phase == "decode":
-        keywords["kvwarm_dataset"] = dict(FAKE_DATASET)
-    return _rank_artifacts(phase, _points(phase), dp=cell.topology.dp, **keywords)
+    points = _points(phase) if points is None else points
+    if request["target"]["model"]["has_expert_layers"] and "protocol" not in extra:
+        extra["protocol"] = _protocol(request, points)
+        extra["protocol"]["content"]["dataset"] = dict(FAKE_DATASET)
+    return _rank_artifacts(phase, points, dp=cell.topology.dp, request=request, **extra)
 
 
-def _pod(root: Path, plan, cell) -> Path:
-    """The folder of the one pod of ``cell`` under ``root``, with the provenance file the collector writes."""
+def _pod(root: Path, plan, cell, request: dict) -> Path:
+    """The cell folder ``root`` of a collected cell without its result files. Returns its pod folder.
+
+    The pod folder holds the provenance file the collector writes, and the cell folder the request file and the
+    record of the launch of ``request``, as the render of a cell writes them.
+    """
     pod = root / "raw" / "pod-0"
     pod.mkdir(parents=True)
     provenance = {
@@ -207,28 +215,45 @@ def _pod(root: Path, plan, cell) -> Path:
         "schema_version": 1,
         "cell_id": cell.cell_id,
         "plan_sha256": plan.sha256,
-        "attempt_id": "attempt",
+        "attempt_id": ATTEMPT,
         "runtime": {"backend": "sglang", "backend_version": POD_SGLANG_VERSION},
     }
     (pod / "collector-provenance.json").write_text(json.dumps(provenance))
+    _cell_documents(root, request)
     return pod
 
 
-def _collected(root: Path, plan, cell, payloads: list[dict]) -> dict:
-    """Write ``payloads`` as the launcher does, into the pod folder of ``cell``. Returns the paths."""
-    return artifact.write_artifacts(str(_pod(root, plan, cell) / "benchmark.json"), payloads)
+def _collected(root: Path, plan, cell, *, points=None, request: dict | None = None, **extra) -> Path:
+    """Write the cell folder ``root`` of a collected cell of ``plan`` and return its pod folder.
 
-
-def _written_past_the_writer(root: Path, plan, cell, payloads: list[dict]) -> list[Path]:
-    """Write ``payloads`` under the names of the launcher's writer, which is not asked whether it would take them.
-
-    No merged file is written: the validator does not read one.
+    The run is that of ``request``, and without one that of the request of ``cell``. The result files are
+    written as the launcher writes them: the rank files and the merged file. ``points`` and ``extra`` are
+    those of ``_results``.
     """
-    pod = _pod(root, plan, cell)
-    paths = [Path(artifact.rank_output_path(str(pod / "benchmark.json"), rank)) for rank in range(len(payloads))]
-    for rank_path, payload in zip(paths, payloads, strict=True):
-        artifact.atomic_write_json(str(rank_path), payload)
-    return paths
+    request = _request(plan, cell) if request is None else request
+    pod = _pod(root, plan, cell, request)
+    artifact.write_artifacts(str(pod / "benchmark.json"), _results(cell, request, points, **extra))
+    return pod
+
+
+def _rank_file(pod: Path, rank: int) -> Path:
+    return Path(artifact.rank_output_path(str(pod / "benchmark.json"), rank))
+
+
+def _edit_file(path: Path, edit) -> None:
+    """Change the JSON document of ``path`` on disk."""
+    document = json.loads(path.read_text())
+    edit(document)
+    path.write_text(json.dumps(document))
+
+
+def _edit_results(pod: Path, cell, edit, ranks=None) -> None:
+    """Change the rank results of ``cell`` in ``pod`` on disk with ``edit``: those of ``ranks``, or all of them.
+
+    The merged file is left as it was written: the host holds the rank files before it reads the merged one.
+    """
+    for rank in range(cell.topology.dp) if ranks is None else ranks:
+        _edit_file(_rank_file(pod, rank), edit)
 
 
 def _validate(plan, cell, root: Path, **keywords):
@@ -240,10 +265,66 @@ def _validate(plan, cell, root: Path, **keywords):
         cell,
         root / "raw",
         expected_plan_sha256=plan.sha256,
-        expected_attempt_id="attempt",
+        expected_attempt_id=ATTEMPT,
         expected_backend="sglang",
         **keywords,
     )
+
+
+def _refused(call) -> str:
+    """The text with which ``call`` refuses a cell folder whose files are there and contradict the cell: the
+    error on which a resume fails a passed cell (runner.py, the refresh of a passed cell)."""
+    with pytest.raises(ValueError) as refused:
+        call()
+    assert type(refused.value) is _InvalidGlmMeasurement
+    return str(refused.value)
+
+
+def _refused_plainly(call) -> str:
+    """The text with which ``call`` refuses a cell folder whose files are absent or cannot be read: a plain
+    ``ValueError``, on which a resume leaves a passed cell passed."""
+    with pytest.raises(ValueError) as refused:
+        call()
+    assert type(refused.value) is ValueError
+    return str(refused.value)
+
+
+def _refusals_of_every_reader(plan, cell, root: Path) -> set[str]:
+    """The texts with which every reader of a collected cell refuses the cell folder ``root``.
+
+    The readers are the validation as the cell loop and the row builder call it, the row builder, the summary
+    the runner keeps of a cell, and the validation and the summary of a caller without a plan.
+    """
+    raw = root / "raw"
+    calls = (
+        lambda: _validate(plan, cell, root),
+        lambda: aggregate_cell(plan, cell, root, expected_attempt_id=ATTEMPT),
+        lambda: runner._runtime_collection_summary(cell, raw, backend="sglang", is_moe=plan_is_moe(plan)),
+        lambda: _validate(plan, cell, root, expected_moe=None),
+        lambda: runner._runtime_collection_summary(cell, raw, backend="sglang"),
+    )
+    return {_refused(call) for call in calls}
+
+
+def _contract_refusal(cell, pod: Path, problem: str, rank: int = 0) -> str:
+    """The text of the host when the contract validator refuses rank result ``rank`` of ``cell`` for ``problem``."""
+    return refusal("contract", cell_id=cell.cell_id, folder=pod, error=f"rank results[{rank}]: {problem}")
+
+
+def _evidence_refusal(cell, pod: Path, name: str, **values) -> str:
+    """The text of the refusal ``name`` of the evidence check of the backend, as the host words it for ``cell``."""
+    return refusal("evidence", cell_id=cell.cell_id, folder=pod, error=refusal(name, **values))
+
+
+def _no_such_row(row: dict) -> str:
+    """What the contract validator says of a result whose ``checks[]`` lacks ``row``.
+
+    It runs SGLang's rules over the engine block again, and every row they give must be a row of the result.
+    A row is shown as its JSON with sorted keys, cut after 200 characters.
+    """
+    text = json.dumps(row, sort_keys=True)
+    shown = text if len(text) <= 200 else f"{text[:200]}... ({len(text)} characters)"
+    return f"result.checks: holds no row equal to {shown}, which the rules give for the engine block"
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -331,152 +412,182 @@ def test_the_files_of_one_data_parallel_rank_are_no_result_of_a_dep_cell(tmp_pat
     dep = dataclasses.replace(
         tep, parallel_strategy="dep", topology=ParallelTopology(tp=1, pp=1, dp=2, moe_tp=1, moe_ep=2, cp=1)
     )
-    _collected(tmp_path, plan, tep, _launcher_files(tep))
+    pod = _collected(tmp_path, plan, tep)
 
     assert len(_validate(plan, tep, tmp_path).points) == len(_points("decode"))
-    with pytest.raises(ValueError, match="native DP metadata mismatch"):
-        _validate(plan, dep, tmp_path)
+    # The files are asked for by the names of the ranks of the cell, and the second rank left none.
+    assert _refused_plainly(lambda: _validate(plan, dep, tmp_path)) == refusal(
+        "missing_rank", path=_rank_file(pod, 1), cell_id=dep.cell_id, ranks=2
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # What the pod recorded, held against the cell
 # ---------------------------------------------------------------------------------------------------------------
 
-
-def _not_text(found: str) -> str:
-    return (
-        "native SGLang rank artifact of a MoE plan did not send dataset text: "
-        f"expected producer.content.source 'dataset_text_chains', found {found}: "
-    )
-
-
-def _not_the_layout(tp: int, ep: int, found_tp: str, found_ep: str, *, dp: int = 1, found_dp: str = "1") -> str:
-    """The refusal of a layout. ``tp`` is SGLang's ``tp_size`` for the cell: every rank of the engine."""
-    return (
-        "native SGLang rank artifact of a MoE plan did not run the layout of its cell: "
-        f"expected producer.tp_size {tp}, producer.moe.ep_size {ep} and producer.attn_dp_size {dp}, "
-        f"found {found_tp}, {found_ep} and {found_dp}: "
-    )
+# The sentence of SGLang's rule for a result of a model with expert layers that did not send dataset text
+# (runtime/sglbench_rules.py ``protocol_refusal``), as the contract validator gives it. The braces take the
+# content word the result holds. Typed here on its own.
+_NOT_TEXT = (
+    "result.protocol: native SGLang rank artifact of a MoE plan did not send dataset text: "
+    "expected protocol.content.source 'dataset_text', found {}"
+)
+# What the contract validator says of the block of SGLang's sizes (``engine.native``) when a size is no size.
+_NO_ATTENTION_DP_SIZE = "result.engine.native: attn_dp_size is required"
+_NO_EXPERT_PARALLEL_SIZE = (
+    "result.engine.native: moe must be null or a mapping whose ep_size is a whole number of at least 1"
+)
 
 
-def _no_expert_layers_found(producer: dict) -> None:
-    """What a pod records whose SGLang finds no expert count in the model config: no keys and no moe block."""
-    producer.update(expert_keys={}, moe=None)
+def _says(problem: str):
+    """A refusal of the contract validator that is the same for every cell."""
+    return lambda _cell: problem
 
 
-def _seeded_ids(producer: dict) -> None:
-    """Such a pod without a content word: the launcher sends seeded token ids."""
-    _no_expert_layers_found(producer)
-    producer["content"] = {"source": "seeded_token_ids", "seed": "0", "token_range": [1000, 2000], "issued": 7}
+def _native(**sizes):
+    """The change of a rank result whose engine resolved other sizes than its cell asks for.
+
+    ``sizes`` replace keys of ``engine.native``, which holds what SGLang resolved under SGLang's names. The
+    six sizes of ``engine.layout`` stay those of the request, so SGLang's rules alone tell the run from one of
+    the cell.
+    """
+    return lambda result: result["engine"]["native"].update(sizes)
 
 
-def _dep_refusal(found_tp: str, found_ep: str, found_dp: str) -> str:
-    """The refusal of a layout for the DEP cell of two ranks, for which SGLang resolves 2, 2 and 2."""
-    return _not_the_layout(2, 2, found_tp, found_ep, dp=2, found_dp=found_dp)
+def _layout(detail: str, tp_size: object, attn_dp_size: object, ep_size: object):
+    """The refusal of a result whose engine resolved these three sizes: the failing row of SGLang's layout rule
+    (runtime/sglbench_rules.py ``layout_check``) is not among its checks.
+
+    The row names the four sizes of the cell the rule reads, the three sizes SGLang resolved (``ep_size`` is
+    None for a pod that found no expert layers) and ``detail``, the sentence of the rule. Typed here on its own.
+    """
+
+    def problem(cell) -> str:
+        sizes = cell.topology
+        row = {
+            "rule": "layout",
+            "verdict": "fail",
+            "requested": {"tp": sizes.tp, "dp": sizes.dp, "moe_tp": sizes.moe_tp, "moe_ep": sizes.moe_ep},
+            "resolved": {"tp_size": tp_size, "attn_dp_size": attn_dp_size, "ep_size": ep_size},
+            "detail": detail,
+        }
+        return _no_such_row(row)
+
+    return problem
 
 
-# name: (the strategy of the cell, the change to the producer block, the refusal)
+def _no_expert_layers_found(result: dict) -> None:
+    """What a pod records whose SGLang finds no expert count in the model config: no expert layers in the model
+    and no block of expert-parallel sizes."""
+    result["engine"]["model"]["has_expert_layers"] = False
+    result["engine"]["native"]["moe"] = None
+
+
+def _seeded_ids(result: dict) -> None:
+    """A result that says its prompts were seeded token ids."""
+    result["protocol"]["content"].update(source="seeded_token_ids", dataset=None)
+
+
+# name: (the strategy of the cell, the change of each rank result on disk, the refusal of the contract validator)
 DIFFERS_FROM_THE_CELL = {
-    # The pod found no expert layers, although the plan's config has them.
-    "seeded-ids": ("single", _seeded_ids, _not_text("'seeded_token_ids'")),
-    "no-content-block": ("single", lambda producer: producer.pop("content"), _not_text("None")),
-    # Text was asked for by name in such a pod: the content is text, and no layout was recorded.
-    "text-without-expert-layers": ("single", _no_expert_layers_found, _not_the_layout(1, 1, "1", "None")),
+    # The prompts were seeded token ids, although the request is for a model with expert layers.
+    "seeded-ids": ("single", _seeded_ids, _says(_NOT_TEXT.format("'seeded_token_ids'"))),
+    "no-content-block": (
+        "single",
+        lambda result: result["protocol"].pop("content"),
+        _says("result.protocol.content: is required"),
+    ),
+    # The pod found no expert layers, although the plan's config has them, and sent text all the same.
+    "text-without-expert-layers": (
+        "single",
+        _no_expert_layers_found,
+        _layout("ep_size must be 1, and the pod found no expert layers in the model", 1, 1, None),
+    ),
     # The command reached the pod without --ep-size: every rank holds a slice of every expert. That is the layout
     # of the pure TP cell of the same GPUs, which the launcher accepts, and it is no result of the TEP cell.
     "tep-without-the-expert-parallel-size": (
         "tep",
-        lambda producer: producer["moe"].update(ep_size=1),
-        _not_the_layout(2, 2, "2", "1"),
+        _native(moe={"ep_size": 1}),
+        _layout("ep_size must be 2, SGLang resolved 1", 2, 1, 1),
     ),
-    "single-on-two-ranks": ("single", lambda producer: producer.update(tp_size=2), _not_the_layout(1, 1, "2", "1")),
+    "single-on-two-ranks": ("single", _native(tp_size=2), _layout("tp_size must be 1, SGLang resolved 2", 2, 1, 1)),
     # True equals 1 and is no size.
-    "a-bool": ("single", lambda producer: producer["moe"].update(ep_size=True), _not_the_layout(1, 1, "1", "True")),
+    "a-bool": ("single", _native(moe={"ep_size": True}), _says(_NO_EXPERT_PARALLEL_SIZE)),
     # The attention-DP size of a cell with one data-parallel rank must be 1. A pod of the TEP cell that ran DP
     # attention ran another cell on the same GPUs.
     "tep-run-with-dp-attention": (
         "tep",
-        lambda producer: producer.update(attn_dp_size=2),
-        _not_the_layout(2, 2, "2", "2", found_dp="2"),
+        _native(attn_dp_size=2),
+        _layout("attn_dp_size must be 1, SGLang resolved 2", 2, 2, 2),
     ),
     # A block without the key is no record of one rank: the launcher writes the size into every result file,
     # with 1 for a run without DP attention.
     "tep-without-an-attention-dp-size": (
         "tep",
-        lambda producer: producer.pop("attn_dp_size"),
-        _not_the_layout(2, 2, "2", "2", found_dp="None"),
+        lambda result: result["engine"]["native"].pop("attn_dp_size"),
+        _says(_NO_ATTENTION_DP_SIZE),
     ),
     # The DEP cell of two ranks. SGLang's tp_size counts both ranks, so the sizes of the cell are 2, 2 and 2.
     # The command reached the pod without --attn-dp-size: two tensor-parallel ranks of one scheduler group.
     "dep-run-without-dp-attention": (
         "dep",
-        lambda producer: producer.update(attn_dp_size=1),
-        _dep_refusal("2", "2", "1"),
+        _native(attn_dp_size=1),
+        _layout("attn_dp_size must be 2, SGLang resolved 1", 2, 1, 2),
     ),
     # A block without the key holds no attention-DP size, in a DEP cell as in any other.
     "dep-without-an-attention-dp-size": (
         "dep",
-        lambda producer: producer.pop("attn_dp_size"),
-        _dep_refusal("2", "2", "None"),
+        lambda result: result["engine"]["native"].pop("attn_dp_size"),
+        _says(_NO_ATTENTION_DP_SIZE),
     ),
     "dep-without-the-expert-parallel-size": (
         "dep",
-        lambda producer: producer["moe"].update(ep_size=1),
-        _dep_refusal("2", "1", "2"),
+        _native(moe={"ep_size": 1}),
+        _layout("ep_size must be 2, SGLang resolved 1", 2, 2, 1),
     ),
     # The sizes as vLLM writes them for the cell: one tensor-parallel rank in each data-parallel rank.
     "dep-with-the-tensor-parallel-size-of-one-rank": (
         "dep",
-        lambda producer: producer.update(tp_size=1),
-        _dep_refusal("1", "2", "2"),
+        _native(tp_size=1),
+        _layout("tp_size must be 2, SGLang resolved 1", 1, 2, 2),
     ),
     # The pure TP cell of two GPUs, for which SGLang resolves 2, 1 and 1. The command reached the pod with the
     # --ep-size of the TEP cell: one expert-parallel rank per tensor-parallel rank. The launcher accepts that
     # layout too, so this comparison alone tells the two cells apart.
     "pure-tp-run-with-the-expert-parallel-size-of-the-tep-cell": (
         "pure_tp",
-        lambda producer: producer["moe"].update(ep_size=2),
-        _not_the_layout(2, 1, "2", "2"),
+        _native(moe={"ep_size": 2}),
+        _layout("ep_size must be 1, SGLang resolved 2", 2, 1, 2),
     ),
 }
 
 
 @pytest.mark.parametrize("name", list(DIFFERS_FROM_THE_CELL))
 def test_a_moe_result_that_differs_from_its_cell_is_refused(tmp_path, name):
-    strategy, change, message = DIFFERS_FROM_THE_CELL[name]
+    strategy, change, problem = DIFFERS_FROM_THE_CELL[name]
     phase = "decode"
     # The DEP cell and the pure TP cell are cells of the plan with the default preset.
     plan, _overrides = _resolved(presets=()) if strategy in ("dep", "pure_tp") else _resolved()
     assert plan_is_moe(plan) is True
     cell = _cell(plan, phase, strategy)
+    pod = _collected(tmp_path, plan, cell)
+    assert len(_validate(plan, cell, tmp_path).points) == len(_points(phase))
+
     # One file per data-parallel rank, each with the same change.
-    payloads = _launcher_files(cell)
-    assert len(payloads) == cell.topology.dp
-    for payload in payloads:
-        change(payload["producer"])
-    # Written past the launcher's own writer, which is not asked whether it would take the block.
-    _written_past_the_writer(tmp_path, plan, cell, payloads)
-    refusal = "^" + re.escape(message)
+    _edit_results(pod, cell, change)
 
-    with pytest.raises(ValueError, match=refusal):
-        _validate(plan, cell, tmp_path)
-    # The row builder and the summary the runner keeps make the same comparison, from the plan.
-    with pytest.raises(ValueError, match=refusal):
-        aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
-    with pytest.raises(ValueError, match=refusal):
-        runner._runtime_collection_summary(cell, tmp_path / "raw", backend="sglang", is_moe=plan_is_moe(plan))
-
-    # A caller without a plan does not make the comparison: every other rule accepts the files. The plan of a
-    # model without expert layers makes a comparison of its own, which has its tests further down.
-    collection = _validate(plan, cell, tmp_path, expected_moe=None)
-    assert len(collection.points) == len(_points(phase))
-    summary = runner._runtime_collection_summary(cell, tmp_path / "raw", backend="sglang")
-    assert summary["measured_point_count"] == len(_points(phase))
+    # The validation, the row builder and the summary the runner keeps refuse the files with one text, and so
+    # does a caller without a plan: the rules of the backend are run over every result, whatever the caller
+    # says of the model.
+    assert _refusals_of_every_reader(plan, cell, tmp_path) == {_contract_refusal(cell, pod, problem(cell))}
 
 
 def test_the_text_source_the_validator_expects_is_the_one_the_content_plan_writes():
-    # The validator does not import the runtime modules, so the two values are held together here.
-    assert native_artifact._SGLANG_TEXT_CONTENT_SOURCE == content.CONTENT_TEXT_CHAINS == "dataset_text_chains"
+    # The host validator holds the result of a model with expert layers to the word of the contract for dataset
+    # text, through the rules of the backend (runtime/sglbench_rules.py ``protocol_refusal``). The content plan
+    # has a name of its own for a run of dataset text, and a result carries the word of the contract for it.
+    assert content.CONTENT_TEXT_CHAINS == "dataset_text_chains"
+    assert content.content_word(content.CONTENT_TEXT_CHAINS) == contract.CONTENT_DATASET_TEXT == "dataset_text"
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -502,218 +613,167 @@ def _dense_plan():
     return plan
 
 
-def _fake_dense_producer(cell) -> dict:
-    """The producer block of a run with seeded ids of ``cell``, under the names the launcher and the driver write.
+def _as_run_without_expert_layers(_plan, _cell) -> dict:
+    """The keywords of ``_collected`` for the files of a pod that finds no expert layers, as the plan of a dense
+    model finds none: the run of the request as it is, with seeded token ids."""
+    return {}
 
-    For a cell of a dense plan the host reads the release, the dtype of the KV pool and three keys of the
-    launcher (``native_artifact._validate_sglang_dense_producer``): SGLang's ``tp_size``, its ``attn_dp_size``
-    and the ``moe`` block, which is null when the launcher finds no expert key. The two keys of the KV cache
-    are those of the KV-cache label of the cell (``POD_KV_CACHE``). Every other value is FAKE and has no
-    reader.
+
+def _as_run_with_expert_layers_found(plan, cell) -> dict:
+    """The keywords of ``_collected`` for the files of a pod whose launcher finds expert layers where the plan
+    finds none.
+
+    The launcher looks up six config keys (sglbench_compat.py, ``EXPERT_KEYS``) and the plan reads three counts
+    (capabilities.py, ``_is_moe``). Such a pod sends dataset text and records a block of expert-parallel sizes
+    with the size SGLang resolved: 1 for the command of a dense cell, which has no ``--ep-size``. The rule on
+    expert layers gives such a run the verdict ``adjusted``, and the writer of the pod takes it.
     """
-    return {
-        "sglang_version": POD_SGLANG_VERSION,
-        **POD_KV_CACHE[cell.kv_cache_dtype],
-        **POD_POINTS_FILE,
-        "tp_size": cell.topology.tp,
-        "attn_dp_size": 1,
-        "scheduler_processes": cell.topology.tp,
-        "staging": "one_batch_call",
-        "expert_keys": {},
-        "moe": None,
-        "content": {"source": "seeded_token_ids", "seed": "0", "token_range": [1000, 2000], "issued": 7},
-    }
-
-
-def _dense_files(cell, change=None) -> list[dict]:
-    """The one rank artifact a launcher run with seeded ids leaves for ``cell``: its kvwarm block names no dataset.
-
-    ``change`` changes the producer block.
-    """
-    producer = _fake_dense_producer(cell)
-    if change is not None:
-        change(producer)
-    return _rank_artifacts(cell.workload_kind, _points(cell.workload_kind), producer=producer)
-
-
-def _expert_layer_files(cell, change=None) -> list[dict]:
-    """The one rank artifact of a pod of ``cell`` whose launcher finds expert layers where the plan finds none.
-
-    The two keys are among the six the launcher looks up (sglbench_compat.py, ``EXPERT_KEYS``) and not among the
-    three counts the plan reads (capabilities.py, ``_is_moe``). Such a pod sends dataset text and records a
-    ``moe`` block with the expert-parallel size SGLang resolved: 1 for the command of a dense cell, which has
-    no ``--ep-size``. ``change`` changes the producer block.
-    """
-    producer = _fake_producer(cell)
-    producer["expert_keys"] = {"moe_num_experts": 8, "num_experts_per_tok": 2}
-    assert (producer["tp_size"], producer["attn_dp_size"], producer["moe"]["ep_size"]) == (cell.topology.tp, 1, 1)
-    if change is not None:
-        change(producer)
-    return _launcher_files(cell, producer)
-
-
-def _tep_on(ranks: int):
-    """The change that records the TEP layout of ``ranks`` GPUs: whole experts on every tensor-parallel rank."""
-
-    def change(producer: dict) -> None:
-        producer["tp_size"] = ranks
-        producer["moe"]["ep_size"] = ranks
-
-    return change
-
-
-def _not_the_dense_sizes(tp: int, found_tp: str, found_dp: str = "1") -> str:
-    """The refusal of the two sizes. ``tp`` is the tensor-parallel size of the cell."""
-    return (
-        "native SGLang rank artifact of a dense plan did not run the layout of its cell: "
-        f"expected producer.tp_size {tp} and producer.attn_dp_size 1, found {found_tp} and {found_dp}: "
-    )
-
-
-def _not_without_expert_parallelism(found: str) -> str:
-    """The refusal of the ``moe`` block. ``found`` is what the refusal says of the block."""
-    return (
-        "native SGLang rank artifact of a dense plan did not run the layout of its cell: "
-        f"expected producer.moe null or producer.moe.ep_size 1, found {found}: "
-    )
+    request = _request(plan, cell)
+    engine = _engine(request)
+    engine["model"]["has_expert_layers"] = True
+    engine["native"]["moe"] = {"ep_size": 1}
+    protocol = _protocol(request, _points(cell.workload_kind))
+    protocol["content"].update(source="dataset_text", dataset=dict(FAKE_DATASET))
+    checks = rules.fact_checks(request, engine)
+    assert {row["rule"]: row["verdict"] for row in checks}["model.has_expert_layers"] == "adjusted"
+    return {"request": request, "engine": engine, "checks": checks, "protocol": protocol}
 
 
 @pytest.mark.parametrize(
     ("strategy", "phase", "files", "ep_size"),
     [
-        ("tp", "prefill", _dense_files, None),
-        ("single", "decode", _dense_files, None),
+        ("tp", "prefill", _as_run_without_expert_layers, None),
+        ("single", "decode", _as_run_without_expert_layers, None),
         # The launcher took the model for one with expert layers and ran it with SGLang's default: every
         # tensor-parallel rank holds a slice of every expert. That is tensor parallelism alone, so the files pass.
-        ("tp", "decode", _expert_layer_files, 1),
+        ("tp", "decode", _as_run_with_expert_layers_found, 1),
     ],
     ids=["tp-prefill", "single-decode", "a-moe-block-with-the-expert-parallel-size-1"],
 )
 def test_the_files_of_a_dense_cell_are_accepted_with_the_sizes_of_the_cell(tmp_path, strategy, phase, files, ep_size):
     plan = _dense_plan()
     cell = _cell(plan, phase, strategy)
-    payloads = files(cell)
-    recorded = payloads[0]["producer"]
+    pod = _collected(tmp_path, plan, cell, **files(plan, cell))
+    recorded = json.loads(_rank_file(pod, 0).read_text())["engine"]["native"]
     assert (recorded["tp_size"], recorded["attn_dp_size"]) == (cell.topology.tp, 1)
     # No block of expert layers, or one with the expert-parallel size 1.
     assert (recorded["moe"] and recorded["moe"]["ep_size"]) == ep_size
-    _collected(tmp_path, plan, cell, payloads)
 
     # ``_validate`` passes what the plan says of the model, which is False here.
     assert len(_validate(plan, cell, tmp_path).points) == len(_points(phase))
-    # The row builder and the summary the runner keeps make the same comparison, from the plan.
-    rows = aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
+    # The row builder and the summary the runner keeps read the same files, from the plan.
+    rows = aggregate_cell(plan, cell, tmp_path, expected_attempt_id=ATTEMPT)
     assert [(row["parallel_strategy"], row["tp"]) for row in rows] == [(strategy, cell.topology.tp)] * len(rows)
     summary = runner._runtime_collection_summary(cell, tmp_path / "raw", backend="sglang", is_moe=plan_is_moe(plan))
     assert summary["measured_point_count"] == len(rows) == len(_points(phase))
 
 
-# name: (the strategy of the cell, the files of the pod, the change to their producer block, the refusal)
+# name: (the strategy of the cell, the files of the pod, the change of the rank result on disk, the refusal of
+# the contract validator)
 DIFFERS_FROM_THE_DENSE_CELL = {
     # The command reached the pod with another --tp-size, or without one: the launcher runs the size SGLang
     # resolved to the end, and the times are those of another number of GPUs.
-    "tp-on-one-rank": ("tp", _dense_files, lambda producer: producer.update(tp_size=1), _not_the_dense_sizes(2, "1")),
+    "tp-on-one-rank": (
+        "tp",
+        _as_run_without_expert_layers,
+        _native(tp_size=1),
+        _layout("tp_size must be 2, SGLang resolved 1", 1, 1, None),
+    ),
     "single-on-two-ranks": (
         "single",
-        _dense_files,
-        lambda producer: producer.update(tp_size=2),
-        _not_the_dense_sizes(1, "2"),
+        _as_run_without_expert_layers,
+        _native(tp_size=2),
+        _layout("tp_size must be 1, SGLang resolved 2", 2, 1, None),
     ),
     # A block without the key is no record of the size: the launcher writes it into every result file.
     "no-tensor-parallel-size": (
         "tp",
-        _dense_files,
-        lambda producer: producer.pop("tp_size"),
-        _not_the_dense_sizes(2, "None"),
+        _as_run_without_expert_layers,
+        lambda result: result["engine"]["native"].pop("tp_size"),
+        _says("result.engine.native: tp_size is required"),
     ),
     # True equals 1 and is no size.
-    "a-bool": ("single", _dense_files, lambda producer: producer.update(tp_size=True), _not_the_dense_sizes(1, "True")),
+    "a-bool": (
+        "single",
+        _as_run_without_expert_layers,
+        _native(tp_size=True),
+        _says("result.engine.native: tp_size must be a whole number of at least 1, got True"),
+    ),
     # A cell of a dense plan has one data-parallel rank, so the attention-DP size must be 1.
     "an-attention-dp-size-of-2": (
         "tp",
-        _dense_files,
-        lambda producer: producer.update(attn_dp_size=2),
-        _not_the_dense_sizes(2, "2", "2"),
+        _as_run_without_expert_layers,
+        _native(attn_dp_size=2),
+        _layout("attn_dp_size must be 1, SGLang resolved 2", 2, 2, None),
     ),
     # The launcher found expert layers and the command reached the pod with an --ep-size of the tensor-parallel
     # size: the TEP layout, which the launcher accepts and no cell of a dense plan describes.
     "a-tep-run": (
         "tp",
-        _expert_layer_files,
-        _tep_on(2),
-        _not_without_expert_parallelism("producer.moe.ep_size 2"),
+        _as_run_with_expert_layers_found,
+        _native(tp_size=2, moe={"ep_size": 2}),
+        _layout("ep_size must be 1, SGLang resolved 2", 2, 1, 2),
     ),
     # A moe block that is no mapping says nothing of the layout.
     "a-moe-block-that-is-no-mapping": (
         "single",
-        _expert_layer_files,
-        lambda producer: producer.update(moe=[1]),
-        _not_without_expert_parallelism("producer.moe.ep_size None"),
+        _as_run_with_expert_layers_found,
+        _native(moe=[1]),
+        _says(_NO_EXPERT_PARALLEL_SIZE),
     ),
     # A block without the key is no record of a model without expert layers: the launcher writes the key into
     # every result file, with null for such a model.
     "no-moe-key": (
         "tp",
-        _dense_files,
-        lambda producer: producer.pop("moe"),
-        _not_without_expert_parallelism("no producer.moe"),
+        _as_run_without_expert_layers,
+        lambda result: result["engine"]["native"].pop("moe"),
+        _says("result.engine.native: moe is required"),
     ),
 }
 
 
 @pytest.mark.parametrize("name", list(DIFFERS_FROM_THE_DENSE_CELL))
 def test_a_dense_result_that_differs_from_its_cell_is_refused(tmp_path, name):
-    strategy, files, change, message = DIFFERS_FROM_THE_DENSE_CELL[name]
+    strategy, files, change, problem = DIFFERS_FROM_THE_DENSE_CELL[name]
     phase = "decode"
     plan = _dense_plan()
     cell = _cell(plan, phase, strategy)
-    # Written past the launcher's own writer, which is not asked whether it would take the block.
-    (path,) = _written_past_the_writer(tmp_path, plan, cell, files(cell, change))
+    pod = _collected(tmp_path, plan, cell, **files(plan, cell))
+    assert len(_validate(plan, cell, tmp_path).points) == len(_points(phase))
 
-    with pytest.raises(ValueError) as refused:
-        _validate(plan, cell, tmp_path)
-    assert str(refused.value) == message + str(path)
-    # The row builder and the summary the runner keeps make the same comparison, from the plan.
-    with pytest.raises(ValueError, match="^" + re.escape(message)):
-        aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
-    with pytest.raises(ValueError, match="^" + re.escape(message)):
-        runner._runtime_collection_summary(cell, tmp_path / "raw", backend="sglang", is_moe=plan_is_moe(plan))
+    _edit_results(pod, cell, change)
 
-    # A caller without a plan does not make the comparison: every other rule accepts the files.
-    assert len(_validate(plan, cell, tmp_path, expected_moe=None).points) == len(_points(phase))
-    summary = runner._runtime_collection_summary(cell, tmp_path / "raw", backend="sglang")
-    assert summary["measured_point_count"] == len(_points(phase))
+    # Every reader refuses the files with one text, a caller without a plan among them.
+    assert _refusals_of_every_reader(plan, cell, tmp_path) == {_contract_refusal(cell, pod, problem(cell))}
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # The dtype of the engine's KV pool, held against the KV-cache label of the cell
 # ---------------------------------------------------------------------------------------------------------------
 
-# The stored dtypes that each label with a rule stands for, as the refusal words them, and for ``nvfp4`` the
-# resolved argument it wants beside the dtype. Typed here on their own.
+# The stored dtypes that each label with a rule stands for, as the rule words them. Typed here on their own.
 _STANDS_FOR = {
     "bfloat16": "'torch.bfloat16'",
     "fp8": "'torch.float8_e4m3fn'",
-    "nvfp4": "'torch.float4_e2m1fn_x2' with producer.kv_cache_dtype 'nvfp4'",
+    "nvfp4": "'torch.float4_e2m1fn_x2'",
 }
 
 
-def _not_the_kv_cache(label: str, found: str, resolved: str) -> str:
-    """The refusal of a stored dtype. ``found`` and ``resolved`` are what the refusal says of the two keys."""
-    return (
-        "native SGLang rank artifact did not store the KV cache of its cell: the cell's kv_cache_dtype "
-        f"{label!r} stands for producer.kv_cache_stored_dtype {_STANDS_FOR[label]}, found {found} "
-        f"(producer.kv_cache_dtype {resolved}): "
-    )
+def _stored_dtype_row(label: str, stored: object) -> dict:
+    """The failing row of SGLang's rule on the dtype of the KV pool (runtime/sglbench_rules.py
+    ``kv_stored_dtype_check``) for a cell with the KV-cache label ``label`` whose engine stored ``stored``."""
+    return {
+        "rule": "kv_cache.stored_dtype",
+        "verdict": "fail",
+        "requested": label,
+        "resolved": stored,
+        "detail": f"the label {label!r} stands for the stored dtype {_STANDS_FOR[label]}",
+    }
 
 
-def _no_rule_for_the_label(label: str, found: str, resolved: str) -> str:
-    """The refusal of a cell whose KV-cache label no rule knows."""
-    return (
-        "native SGLang rank artifact cannot be held against the KV cache of its cell: no rule says which "
-        f"producer.kv_cache_stored_dtype the cell's kv_cache_dtype {label!r} stands for, found {found} "
-        f"(producer.kv_cache_dtype {resolved}): "
-    )
+def _stored(dtype: object):
+    """The change of a rank result whose engine stored its KV cache in ``dtype``."""
+    return lambda result: result["engine"]["kv_cache"].update(stored_dtype=dtype)
 
 
 def _plan_of(kind: str, *kv_cache_dtypes: str):
@@ -735,15 +795,6 @@ def _two_gpu_cell(plan, phase: str, label: str):
     return cell
 
 
-def _files_of(plan, cell, change=None) -> list[dict]:
-    """The files a pod of ``cell`` leaves under ``plan``, typed in; ``change`` changes each producer block."""
-    payloads = _launcher_files(cell) if plan_is_moe(plan) else _dense_files(cell)
-    if change is not None:
-        for payload in payloads:
-            change(payload["producer"])
-    return payloads
-
-
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 @pytest.mark.parametrize("kind", ["dense", "moe"])
 def test_a_plan_of_both_kv_cache_dtypes_takes_the_files_of_each_cell_for_that_cell_only(tmp_path, kind, phase):
@@ -753,28 +804,26 @@ def test_a_plan_of_both_kv_cache_dtypes_takes_the_files_of_each_cell_for_that_ce
 
     for label, cell in cells.items():
         other = cells["fp8" if label == "bfloat16" else "bfloat16"]
-        recorded = POD_KV_CACHE[label]
-        payloads = _files_of(plan, cell)
-        assert {key: payloads[0]["producer"][key] for key in recorded} == recorded
 
-        # The files of the cell, in the pod of the cell: accepted, and the rows carry the label.
+        # The files of the cell, in the folder of the cell: accepted, and the rows carry the label.
         own = tmp_path / f"{label}-own"
-        _collected(own, plan, cell, payloads)
+        pod = _collected(own, plan, cell)
+        recorded = json.loads(_rank_file(pod, 0).read_text())["engine"]["kv_cache"]
+        assert recorded == {"dtype": label, **KV_CACHE_OF_A_LABEL[label], "prefix_cache": True}
         assert len(_validate(plan, cell, own).points) == len(_points(phase))
-        rows = aggregate_cell(plan, cell, own, expected_attempt_id="attempt")
+        rows = aggregate_cell(plan, cell, own, expected_attempt_id=ATTEMPT)
         assert {row["kv_cache_dtype"] for row in rows} == {label} and len(rows) == len(_points(phase))
 
-        # The same files in the pod of the cell with the other label: refused, by the plan and without one.
-        swapped = tmp_path / f"{label}-in-the-pod-of-the-other"
-        written = _collected(swapped, plan, other, payloads)
-        found, resolved = repr(recorded["kv_cache_stored_dtype"]), repr(recorded["kv_cache_dtype"])
-        message = _not_the_kv_cache(other.kv_cache_dtype, found, resolved)
+        # A run under the same label in the folder of the cell with the other label: the request of that cell
+        # in all but the label, and the results of a run of it. Refused, by the plan and without one.
+        swapped = tmp_path / f"{label}-in-the-folder-of-the-other"
+        request = _request(plan, other)
+        request["engine"]["kv_cache_dtype"] = label
+        pod = _collected(swapped, plan, other, request=request)
+        message = _evidence_refusal(other, pod, "kv_label", found=label, expected=other.kv_cache_dtype)
         for keywords in ({}, {"expected_moe": None}):
-            with pytest.raises(ValueError) as refused:
-                _validate(plan, other, swapped, **keywords)
-            assert str(refused.value) == message + written["rank_files"][0]
-        with pytest.raises(ValueError, match="^" + re.escape(message)):
-            aggregate_cell(plan, other, swapped, expected_attempt_id="attempt")
+            assert _refused(lambda keywords=keywords: _validate(plan, other, swapped, **keywords)) == message
+        assert _refused(lambda: aggregate_cell(plan, other, swapped, expected_attempt_id=ATTEMPT)) == message
 
 
 @pytest.mark.parametrize("label", ["bfloat16", "fp8"])
@@ -784,54 +833,42 @@ def test_a_float16_pool_is_refused_for_a_bfloat16_cell_and_for_an_fp8_cell(tmp_p
     phase = "decode"
     plan = _plan_of("dense", "bfloat16", "fp8")
     cell = _two_gpu_cell(plan, phase, label)
+    pod = _collected(tmp_path, plan, cell)
 
-    def float16(producer: dict) -> None:
-        producer.update(kv_cache_dtype="auto", kv_cache_stored_dtype="torch.float16")
+    _edit_results(pod, cell, _stored("torch.float16"))
 
-    written = _collected(tmp_path, plan, cell, _files_of(plan, cell, float16))
-    message = _not_the_kv_cache(label, "'torch.float16'", "'auto'") + written["rank_files"][0]
-    with pytest.raises(ValueError) as refused:
-        _validate(plan, cell, tmp_path)
-    assert str(refused.value) == message
+    message = _contract_refusal(cell, pod, _no_such_row(_stored_dtype_row(label, "torch.float16")))
+    assert _refused(lambda: _validate(plan, cell, tmp_path)) == message
     # The writer of the rows refuses the files as well, so no row of the cell carries the label.
-    with pytest.raises(ValueError) as refused:
-        aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
-    assert str(refused.value) == message
+    assert _refused(lambda: aggregate_cell(plan, cell, tmp_path, expected_attempt_id=ATTEMPT)) == message
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # The points a pod measured, held against the points of its plan
 # ---------------------------------------------------------------------------------------------------------------
 
-# The braces take what the plan names, and the source and the points file the host found in the rank file.
-_NOT_THE_POINTS_OF_THE_PLAN = (
-    "native SGLang rank artifact did not measure the points of its plan: the plan names {}, "
-    "found config.points_source {!r} and producer.points_file {!r}: "
-)
-_THE_GENERATED_GRID = "the generated grid (config.points_source 'generated', producer.points_file None)"
-_THE_POINTS_FILE = "the points file of the plan (config.points_source 'manifest', producer.points_file.sha256 {!r})"
-# A points file of one point for each phase.
+# A points file of one point for each phase, and another one.
 ONE_POINT_FILE = {
     "schema_version": 3,
     "prefill": [{"batch_size": 1, "total_prefill_tokens": 16, "total_kv_read_tokens": 0}],
     "decode": [{"batch_size": 1, "total_kv_read_tokens": 16}],
 }
+ANOTHER_POINT_FILE = {
+    "schema_version": 3,
+    "prefill": [{"batch_size": 1, "total_prefill_tokens": 32, "total_kv_read_tokens": 0}],
+    "decode": [{"batch_size": 1, "total_kv_read_tokens": 32}],
+}
+_THE_GENERATED_GRID = "the generated grid"
+_THE_POINTS_FILE = "the points file with the digest {!r}"
 
 
-def _recorded_points(payloads: list[dict], source: object, points_file: object) -> list[dict]:
-    """Make ``payloads`` those of a pod whose launcher recorded this source of its points and this points file."""
-    for payload in payloads:
-        payload["config"]["points_source"] = source
-        payload["producer"]["points_file"] = points_file
-    return payloads
-
-
-def _manifest_files(plan, cell, coordinates=None) -> list[dict]:
-    """Synthetic rank files at the manifest coordinates, with fresh sequential benchmark IDs."""
+def _manifest_points(plan, cell, coordinates=None) -> list[dict]:
+    """The points of a FAKE run at ``coordinates``, with fresh sequential benchmark IDs. Without ``coordinates``
+    they are those of the points file of ``plan`` for the phase of ``cell``."""
     phase = cell.workload_kind
     if coordinates is None:
         coordinates = json.loads(plan.options.benchmark_points_json)[phase]
-    points = [
+    return [
         {
             "point_type": phase,
             "benchmark_id": index,
@@ -851,11 +888,15 @@ def _manifest_files(plan, cell, coordinates=None) -> list[dict]:
         }
         for index, point in enumerate(coordinates, start=1)
     ]
-    producer = _fake_producer(cell) if plan_is_moe(plan) else _fake_dense_producer(cell)
-    extra = {"kvwarm_dataset": FAKE_DATASET} if phase == "decode" and plan_is_moe(plan) else {}
-    payloads = _rank_artifacts(phase, points, dp=cell.topology.dp, producer=producer, **extra)
-    return _recorded_points(
-        payloads, "manifest", {"name": "benchmark-points.json", "sha256": plan.options.benchmark_points_sha256}
+
+
+def _counted(points: list[dict]) -> dict:
+    """How often each coordinate is among ``points``, in their order: batch size, new tokens, cached tokens."""
+    return dict(
+        collections.Counter(
+            (point["batch_size"], point.get("total_prefill_tokens", 0), point["total_kv_read_tokens"])
+            for point in points
+        )
     )
 
 
@@ -867,12 +908,12 @@ def test_a_plan_says_where_its_points_come_from_and_a_stand_in_without_options_s
     frozen, _overrides = _resolved("--model-path", DENSE_MODEL, "--fpm-benchmark-points-file", str(points), presets=())
 
     assert plan_points_source(without) == SglangPointsSource("generated")
-    # The digest is the one of the bytes the runner stages for a cell, which the launcher hashes in the pod.
+    # The digest is the one of the text the request of a cell carries, which the launcher plans its points from.
     digest = frozen.options.benchmark_points_sha256
-    assert digest == hashlib.sha256(frozen.options.benchmark_points_json.encode("utf-8")).hexdigest()
+    assert digest == _digest(frozen.options.benchmark_points_json)
     assert plan_points_source(frozen) == SglangPointsSource("manifest", digest, ONE_POINT_FILE)
     # A saved plan keeps the points and the frozen digest, and the text of its points is not the canonical
-    # one. The digest is still the one of the staged file. The same plan read back for vLLM says nothing:
+    # one. The digest is still the one of the frozen text. The same plan read back for vLLM says nothing:
     # the rank files of a vLLM cell are not held against the source of their points.
     saved = saved_plan_identity(json.loads(json.dumps(frozen.to_dict())))
     assert saved.backend == "sglang" and saved.options.benchmark_points_sha256 == digest
@@ -893,51 +934,53 @@ def test_a_plan_says_where_its_points_come_from_and_a_stand_in_without_options_s
 def test_the_files_of_a_pod_that_ran_a_points_file_are_refused_for_a_plan_without_one(tmp_path, kind, phase):
     plan = _plan_of(kind)
     cell = _two_gpu_cell(plan, phase, plan.cells[0].kv_cache_dtype)
-    points_file = {"name": "points.json", "sha256": "1" * 64}
 
-    # As a launcher writes them for the command of the cell, the files are those of the plan.
+    # As a launcher writes them for the request of the cell, the files are those of the plan.
     accepted = tmp_path / "accepted"
-    _collected(accepted, plan, cell, _files_of(plan, cell))
+    _collected(accepted, plan, cell)
     assert len(_validate(plan, cell, accepted).points) == len(_points(phase))
 
-    # A pod whose launcher read a points file from its environment records that file. Every other rule
-    # passes: the files account for every point they expected.
+    # A pod that was given a request with a points file ran the points of that file. Every other rule passes:
+    # the files account for every point they expected.
     refused_root = tmp_path / "refused"
-    written = _collected(refused_root, plan, cell, _recorded_points(_files_of(plan, cell), "manifest", points_file))
-    message = _NOT_THE_POINTS_OF_THE_PLAN.format(_THE_GENERATED_GRID, "manifest", points_file)
+    request = _with_points(_request(plan, cell), ONE_POINT_FILE)
+    pod = _collected(refused_root, plan, cell, request=request)
+    message = _evidence_refusal(
+        cell,
+        pod,
+        "points_source",
+        expected=_THE_GENERATED_GRID,
+        found_source="manifest",
+        found_digest=_digest(json.dumps(ONE_POINT_FILE)),
+    )
     assert len(_validate(plan, cell, refused_root, expected_points=None).points) == len(_points(phase))
-    with pytest.raises(ValueError) as refused:
-        _validate(plan, cell, refused_root)
-    assert str(refused.value) == message + written["rank_files"][0]
-    # The writer of the rows refuses them too, so no row of the inherited points is published as the cell.
-    with pytest.raises(ValueError) as refused:
-        aggregate_cell(plan, cell, refused_root, expected_attempt_id="attempt")
-    assert str(refused.value) == message + written["rank_files"][0]
+    assert _refused(lambda: _validate(plan, cell, refused_root)) == message
+    # The writer of the rows refuses them too, so no row of the other points is published as the cell.
+    assert _refused(lambda: aggregate_cell(plan, cell, refused_root, expected_attempt_id=ATTEMPT)) == message
+
     # So does the summary the runner makes of a collected cell.
-    with pytest.raises(ValueError) as refused:
-        runner._runtime_collection_summary(
+    def summary():
+        return runner._runtime_collection_summary(
             cell,
             refused_root / "raw",
             expected_plan_sha256=plan.sha256,
-            expected_attempt_id="attempt",
+            expected_attempt_id=ATTEMPT,
             backend="sglang",
             is_moe=plan_is_moe(plan),
             points_source=plan_points_source(plan),
         )
-    assert str(refused.value) == message + written["rank_files"][0]
+
+    assert _refused(summary) == message
 
 
-# name: (the source and the points file the pod recorded; None for the file stands for the file of the plan)
-_NOT_THE_POINTS_FILE_OF_THE_PLAN = {
-    "the-generated-grid": ("generated", None),
-    "another-file": ("manifest", {"name": "benchmark-points.json", "sha256": "2" * 64}),
-    "a-file-without-a-digest": ("manifest", {"name": "benchmark-points.json"}),
-    "a-source-and-no-file": ("manifest", None),
-    "no-source": (None, None),
+# name: the points file of the request the pod ran, or None for the generated grid
+_REQUEST_FOR_OTHER_POINTS = {
+    "the-generated-grid": None,
+    "another-file": ANOTHER_POINT_FILE,
 }
 
 
-@pytest.mark.parametrize("name", [None, *_NOT_THE_POINTS_FILE_OF_THE_PLAN])
+@pytest.mark.parametrize("name", [None, *_REQUEST_FOR_OTHER_POINTS])
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 def test_the_files_of_a_plan_with_a_points_file_must_record_that_very_file(tmp_path, name, phase):
     points = tmp_path / "points.json"
@@ -945,30 +988,37 @@ def test_the_files_of_a_plan_with_a_points_file_must_record_that_very_file(tmp_p
     plan, _overrides = _resolved("--model-path", DENSE_MODEL, "--fpm-benchmark-points-file", str(points), presets=())
     digest = plan.options.benchmark_points_sha256
     cell = _two_gpu_cell(plan, phase, plan.cells[0].kv_cache_dtype)
-    # The name is the one of the staged file in the pod; it is not compared.
-    own_file = {"name": "benchmark-points.json", "sha256": digest}
-    source, points_file = ("manifest", own_file) if name is None else _NOT_THE_POINTS_FILE_OF_THE_PLAN[name]
-    if name == "the-generated-grid":
-        points_file = None
+    # The request of the cell carries the text of the file with its digest.
+    request = _request(plan, cell)
+    named = request["workload"]["points"]
+    assert (named["source"], named["sha256"], json.loads(named["manifest"])) == ("manifest", digest, ONE_POINT_FILE)
+    root = tmp_path / "cell"
 
-    written = _collected(tmp_path, plan, cell, _recorded_points(_manifest_files(plan, cell), source, points_file))
-
-    if name is None:
-        (measurement,) = _validate(plan, cell, tmp_path).points
-        assert measurement.point["batch_size"] == 1
-        assert measurement.point["total_prefill_tokens"] == (16 if phase == "prefill" else 0)
-        assert measurement.point["total_kv_read_tokens"] == (16 if phase == "decode" else 0)
-        assert len(aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")) == 1
-        saved = saved_plan_identity(json.loads(json.dumps(plan.to_dict())))
-        assert len(_validate(saved, cell, tmp_path).points) == 1
+    if name in _REQUEST_FOR_OTHER_POINTS:
+        # The pod ran a request with other points, and its files and the cell folder are of that request.
+        other = _with_points(request, _REQUEST_FOR_OTHER_POINTS[name])
+        pod = _collected(root, plan, cell, points=_manifest_points(plan, cell), request=other)
+        message = _evidence_refusal(
+            cell,
+            pod,
+            "points_source",
+            expected=_THE_POINTS_FILE.format(digest),
+            found_source=other["workload"]["points"]["source"],
+            found_digest=other["workload"]["points"]["sha256"],
+        )
+        assert other["workload"]["points"]["sha256"] != digest
+        assert _refused(lambda: _validate(plan, cell, root)) == message
+        assert _refused(lambda: aggregate_cell(plan, cell, root, expected_attempt_id=ATTEMPT)) == message
         return
-    message = _NOT_THE_POINTS_OF_THE_PLAN.format(_THE_POINTS_FILE.format(digest), source, points_file)
-    with pytest.raises(ValueError) as refused:
-        _validate(plan, cell, tmp_path)
-    assert str(refused.value) == message + written["rank_files"][0]
-    with pytest.raises(ValueError) as refused:
-        aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
-    assert str(refused.value) == message + written["rank_files"][0]
+
+    _collected(root, plan, cell, points=_manifest_points(plan, cell))
+    (measurement,) = _validate(plan, cell, root).points
+    assert measurement.point["batch_size"] == 1
+    assert measurement.point["total_prefill_tokens"] == (16 if phase == "prefill" else 0)
+    assert measurement.point["total_kv_read_tokens"] == (16 if phase == "decode" else 0)
+    assert len(aggregate_cell(plan, cell, root, expected_attempt_id=ATTEMPT)) == 1
+    saved = saved_plan_identity(json.loads(json.dumps(plan.to_dict())))
+    assert len(_validate(saved, cell, root).points) == 1
 
 
 @pytest.mark.parametrize(
@@ -989,34 +1039,38 @@ def test_correct_manifest_digest_does_not_admit_other_measured_coordinates(tmp_p
     plan, _overrides = _resolved("--model-path", DENSE_MODEL, "--fpm-benchmark-points-file", str(points), presets=())
     cell = _two_gpu_cell(plan, phase, plan.cells[0].kv_cache_dtype)
     if changed_field is None:
-        payloads = _files_of(plan, cell)  # The original unrelated three-point decode fixture (four for prefill).
+        measured = _points(phase)  # The unrelated three-point decode fixture (four for prefill).
     else:
         value = 2 if changed_field == "batch_size" else 32
-        payloads = _manifest_files(plan, cell, [{**ONE_POINT_FILE[phase][0], changed_field: value}])
-    _recorded_points(
-        payloads, "manifest", {"name": "benchmark-points.json", "sha256": plan.options.benchmark_points_sha256}
-    )
-    _collected(tmp_path, plan, cell, payloads)
+        measured = _manifest_points(plan, cell, [{**ONE_POINT_FILE[phase][0], changed_field: value}])
+    # The request is that of the cell, with the digest of the file of the plan.
+    pod = _collected(tmp_path, plan, cell, points=measured)
 
     # Every other rule admits these complete, internally consistent rank files.
-    assert len(_validate(plan, cell, tmp_path, expected_points=None).points) == (
-        len(_points(phase)) if changed_field is None else 1
+    assert len(_validate(plan, cell, tmp_path, expected_points=None).points) == len(measured)
+    message = _evidence_refusal(
+        cell,
+        pod,
+        "points_coordinates",
+        phase=phase,
+        missing=_counted(ONE_POINT_FILE[phase]),
+        unexpected=_counted(measured),
     )
-    message = f"coordinates differ from the frozen manifest's {phase} phase"
-    with pytest.raises(_InvalidGlmMeasurement, match=message):
-        _validate(plan, cell, tmp_path)
-    with pytest.raises(_InvalidGlmMeasurement, match=message):
-        aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
-    with pytest.raises(_InvalidGlmMeasurement, match=message):
-        runner._runtime_collection_summary(
+    assert _refused(lambda: _validate(plan, cell, tmp_path)) == message
+    assert _refused(lambda: aggregate_cell(plan, cell, tmp_path, expected_attempt_id=ATTEMPT)) == message
+
+    def summary():
+        return runner._runtime_collection_summary(
             cell,
             tmp_path / "raw",
             expected_plan_sha256=plan.sha256,
-            expected_attempt_id="attempt",
+            expected_attempt_id=ATTEMPT,
             backend="sglang",
             is_moe=False,
             points_source=plan_points_source(plan),
         )
+
+    assert _refused(summary) == message
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
@@ -1032,35 +1086,33 @@ def test_manifest_coordinate_comparison_preserves_counts_and_ignores_order(tmp_p
         "reordered": list(reversed(manifest[phase])),
         "missing": manifest[phase][:1],
     }[case]
-    _collected(tmp_path, plan, cell, _manifest_files(plan, cell, coordinates))
+    pod = _collected(tmp_path, plan, cell, points=_manifest_points(plan, cell, coordinates))
     if case == "reordered":
         assert len(_validate(plan, cell, tmp_path).points) == 2
-        assert len(aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")) == 2
+        assert len(aggregate_cell(plan, cell, tmp_path, expected_attempt_id=ATTEMPT)) == 2
     else:
-        with pytest.raises(_InvalidGlmMeasurement, match="coordinates differ from the frozen manifest"):
-            _validate(plan, cell, tmp_path)
+        assert _refused(lambda: _validate(plan, cell, tmp_path)) == _evidence_refusal(
+            cell, pod, "points_coordinates", phase=phase, missing=_counted(manifest[phase][1:]), unexpected={}
+        )
 
 
-# name: (the change to the producer block of a bfloat16 cell, what the refusal says it found, what it says of
-# the resolved argument)
+# name: (the change of the rank result of a bfloat16 cell on disk, the refusal of the contract validator)
 NOT_THE_KV_CACHE_OF_A_BFLOAT16_CELL = {
     # SGLang stored FP8 for ``auto``: the quantization config of the loaded model asked for it.
     "fp8-stored-for-auto": (
-        lambda producer: producer.update(kv_cache_stored_dtype="torch.float8_e4m3fn"),
-        "'torch.float8_e4m3fn'",
-        "'auto'",
+        _stored("torch.float8_e4m3fn"),
+        _no_such_row(_stored_dtype_row("bfloat16", "torch.float8_e4m3fn")),
     ),
     # A dtype no label stands for.
-    "float32": (lambda producer: producer.update(kv_cache_stored_dtype="torch.float32"), "'torch.float32'", "'auto'"),
-    # A block without the key is no record of a dtype: the driver writes it into every complete result file.
+    "float32": (_stored("torch.float32"), _no_such_row(_stored_dtype_row("bfloat16", "torch.float32"))),
+    # A block without the key is no record of a dtype: the launcher writes it into every complete result file.
     "no-stored-dtype": (
-        lambda producer: producer.pop("kv_cache_stored_dtype"),
-        "no producer.kv_cache_stored_dtype",
-        "'auto'",
+        lambda result: result["engine"]["kv_cache"].pop("stored_dtype"),
+        "result.engine.kv_cache.stored_dtype: is required",
     ),
-    # A value that is not the text of a dtype: null, as the failed artifact of a run without accepted headers
-    # holds it.
-    "null": (lambda producer: producer.update(kv_cache_stored_dtype=None), "None", "'auto'"),
+    # A value that is not the text of a dtype: null, as the result of a run holds it that ended before its
+    # engine was built.
+    "null": (_stored(None), _no_such_row(_stored_dtype_row("bfloat16", None))),
 }
 
 
@@ -1070,39 +1122,26 @@ NOT_THE_KV_CACHE_OF_A_BFLOAT16_CELL = {
     [*(("dense", name) for name in NOT_THE_KV_CACHE_OF_A_BFLOAT16_CELL), ("moe", "fp8-stored-for-auto")],
 )
 def test_a_result_whose_engine_did_not_store_the_kv_cache_of_its_label_is_refused(tmp_path, kind, name):
-    change, found, resolved = NOT_THE_KV_CACHE_OF_A_BFLOAT16_CELL[name]
+    change, problem = NOT_THE_KV_CACHE_OF_A_BFLOAT16_CELL[name]
     # No KV-cache dtype is named: both models of this suite are planned with bfloat16 cells.
     plan = _plan_of(kind)
     cell = _two_gpu_cell(plan, "decode", "bfloat16")
-    # Written past the launcher's own writer, which is not asked whether it would take the block.
-    (path,) = _written_past_the_writer(tmp_path, plan, cell, _files_of(plan, cell, change))
-    message = _not_the_kv_cache("bfloat16", found, resolved)
+    pod = _collected(tmp_path, plan, cell)
 
-    with pytest.raises(ValueError) as refused:
-        _validate(plan, cell, tmp_path)
-    assert str(refused.value) == message + str(path)
-    # The row builder and the summary the runner keeps make the same comparison.
-    with pytest.raises(ValueError, match="^" + re.escape(message)):
-        aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
-    with pytest.raises(ValueError, match="^" + re.escape(message)):
-        runner._runtime_collection_summary(cell, tmp_path / "raw", backend="sglang", is_moe=plan_is_moe(plan))
-    # So does a caller without a plan: the rule is asked of every SGLang rank file.
-    with pytest.raises(ValueError) as refused:
-        _validate(plan, cell, tmp_path, expected_moe=None)
-    assert str(refused.value) == message + str(path)
-    with pytest.raises(ValueError, match="^" + re.escape(message)):
-        runner._runtime_collection_summary(cell, tmp_path / "raw", backend="sglang")
+    _edit_results(pod, cell, change)
+
+    # The row builder and the summary the runner keeps make the same comparison, and so does a caller without
+    # a plan: the rule is asked of every SGLang rank result.
+    assert _refusals_of_every_reader(plan, cell, tmp_path) == {_contract_refusal(cell, pod, problem)}
 
 
-# What the file of one rank of a DEP cell says differently from the file of the other rank: the change, the
-# refusal, and whether a caller without a plan is refused too. The layout is compared from the plan alone; the
-# KV cache is held against the label of the cell for every caller.
+# What the file of one rank of a DEP cell says differently from the file of the other rank: the change and the
+# refusal of the contract validator. Both the layout and the KV cache are held for every caller.
 ONE_RANK_DIFFERS = {
-    "attention-dp-size": (lambda producer: producer.update(attn_dp_size=1), _dep_refusal("2", "2", "1"), False),
+    "attention-dp-size": (_native(attn_dp_size=1), _layout("attn_dp_size must be 2, SGLang resolved 1", 2, 1, 2)),
     "kv-cache-stored-dtype": (
-        lambda producer: producer.update(kv_cache_stored_dtype="torch.float8_e4m3fn"),
-        _not_the_kv_cache("bfloat16", "'torch.float8_e4m3fn'", "'auto'"),
-        True,
+        _stored("torch.float8_e4m3fn"),
+        _says(_no_such_row(_stored_dtype_row("bfloat16", "torch.float8_e4m3fn"))),
     ),
 }
 
@@ -1110,114 +1149,67 @@ ONE_RANK_DIFFERS = {
 @pytest.mark.parametrize("faulty_rank", [0, 1])
 @pytest.mark.parametrize("name", list(ONE_RANK_DIFFERS))
 def test_every_rank_file_is_held_against_the_cell(tmp_path, name, faulty_rank):
-    change, message, without_a_plan_too = ONE_RANK_DIFFERS[name]
+    change, problem = ONE_RANK_DIFFERS[name]
     plan, _overrides = _resolved(presets=())
     cell = _cell(plan, "prefill", "dep")
     assert (cell.topology.dp, cell.kv_cache_dtype) == (2, "bfloat16")
-    payloads = _launcher_files(cell)
-    change(payloads[faulty_rank]["producer"])
-    written = _collected(tmp_path, plan, cell, payloads)
+    pod = _collected(tmp_path, plan, cell)
 
-    with pytest.raises(ValueError) as refused:
-        _validate(plan, cell, tmp_path)
+    _edit_results(pod, cell, change, ranks=[faulty_rank])
 
-    assert str(refused.value) == message + written["rank_files"][faulty_rank]
-    if without_a_plan_too:
-        with pytest.raises(ValueError) as refused:
-            _validate(plan, cell, tmp_path, expected_moe=None)
-        assert str(refused.value) == message + written["rank_files"][faulty_rank]
-    else:
-        assert len(_validate(plan, cell, tmp_path, expected_moe=None).points) == len(_points("prefill"))
+    message = _contract_refusal(cell, pod, problem(cell), rank=faulty_rank)
+    assert _refused(lambda: _validate(plan, cell, tmp_path)) == message
+    assert _refused(lambda: _validate(plan, cell, tmp_path, expected_moe=None)) == message
 
 
-def test_a_cell_with_the_kv_cache_label_int8_which_has_no_rule_is_refused(tmp_path):
-    # ``int8`` is the one label without a rule that an option can name. No cell of this suite carries it, so a
-    # cell is relabelled.
-    label, stored = "int8", "torch.bfloat16"
-    plan = _plan_of("dense")
-    planned = _two_gpu_cell(plan, "decode", "bfloat16")
-    cell = dataclasses.replace(planned, kv_cache_dtype=label)
-    payloads = _files_of(plan, planned, lambda producer: producer.update(kv_cache_stored_dtype=stored))
-    (path,) = _written_past_the_writer(tmp_path, plan, cell, payloads)
-    message = _no_rule_for_the_label(label, repr(stored), "'auto'")
-
-    for keywords in ({}, {"expected_moe": None}):
-        with pytest.raises(ValueError) as refused:
-            _validate(plan, cell, tmp_path, **keywords)
-        assert str(refused.value) == message + str(path)
-    with pytest.raises(ValueError, match="^" + re.escape(message)):
-        aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
+def _relabelled_request(result: dict, label: str, stored: str, argument: str) -> None:
+    """Make a rank result that of a run under the KV-cache label ``label``: the request it echoes names the label,
+    and its engine block records this stored dtype and this resolved argument for it."""
+    result["request"]["engine"]["kv_cache_dtype"] = label
+    result["engine"]["kv_cache"].update(dtype=label, stored_dtype=stored, argument=argument)
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# The label ``nvfp4``: the stored dtype and the resolved argument together
+# The label ``nvfp4``: refused for every cell
 # ---------------------------------------------------------------------------------------------------------------
+
+# The text with which SGLang's capability table refuses a request with the label (runtime/sglbench_rules.py
+# ``CAPABILITIES``). Typed here on its own.
+_NO_NVFP4_CELL = (
+    "engine.kv_cache_dtype = nvfp4 is not supported: no SGLang cell with an NVFP4 KV cache has run on an engine"
+)
+# What a pod records of an NVFP4 KV cache: SGLang's FP4 dtype, and the argument that names the recipe.
+_NVFP4_POOL = {"stored": "torch.float4_e2m1fn_x2", "argument": "nvfp4"}
 
 
 def _nvfp4_cell(plan, phase: str):
     """A cell of two GPUs of ``plan`` relabelled ``nvfp4``, and the cell it was planned as.
 
     No plan carries that label: AISim infers it for a checkpoint whose quantization config declares an NVFP4
-    KV cache, planning refuses such a checkpoint, and no option names the label (test_fpm_sglang_host.py). The
-    validator's rule is for a caller that hands it such a cell.
+    KV cache, planning refuses such a checkpoint, and no option names the label (test_fpm_sglang_host.py).
     """
     planned = _two_gpu_cell(plan, phase, "bfloat16")
     return dataclasses.replace(planned, kv_cache_dtype="nvfp4"), planned
 
 
-def test_the_files_of_an_nvfp4_cell_are_accepted_with_the_fp4_dtype_and_the_argument_nvfp4(tmp_path):
+def test_the_files_of_an_nvfp4_cell_are_refused_with_the_fp4_dtype_and_the_argument_nvfp4_too(tmp_path):
     phase = "decode"
     plan = _plan_of("dense")
     cell, planned = _nvfp4_cell(plan, phase)
-    payloads = _files_of(plan, planned, lambda producer: producer.update(POD_KV_CACHE["nvfp4"]))
-    _collected(tmp_path, plan, cell, payloads)
+    pod = _collected(tmp_path, plan, planned)
 
-    assert len(_validate(plan, cell, tmp_path).points) == len(_points(phase))
-    # The row builder takes the files too, and the rows carry the label of the cell.
-    rows = aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
-    assert {row["kv_cache_dtype"] for row in rows} == {"nvfp4"} and len(rows) == len(_points(phase))
+    # No request can name the label: the capability table of the backend refuses it at the render of a cell.
+    request = _request(plan, planned)
+    request["engine"]["kv_cache_dtype"] = "nvfp4"
+    with pytest.raises(ValueError) as refused:
+        _cell_documents(tmp_path / "another-cell", request)
+    assert str(refused.value) == _NO_NVFP4_CELL
 
-
-# name: (the change to the producer block of an nvfp4 cell, what the refusal says it found, what it says of the
-# resolved argument)
-NOT_THE_KV_CACHE_OF_AN_NVFP4_CELL = {
-    # SGLang's other FP4 recipe is stored in the same dtype: the argument alone tells the two apart.
-    "the-other-fp4-recipe": (
-        lambda producer: producer.update(kv_cache_dtype="fp4_mx_block16"),
-        "'torch.float4_e2m1fn_x2'",
-        "'fp4_mx_block16'",
-    ),
-    # A block without the argument is no record of the recipe: the launcher writes it into every result file of
-    # a run that got as far as building its engine.
-    "no-argument": (lambda producer: producer.pop("kv_cache_dtype"), "'torch.float4_e2m1fn_x2'", "None"),
-    # The right argument beside another stored dtype.
-    "an-fp8-pool": (
-        lambda producer: producer.update(kv_cache_stored_dtype="torch.float8_e4m3fn"),
-        "'torch.float8_e4m3fn'",
-        "'nvfp4'",
-    ),
-}
-
-
-@pytest.mark.parametrize("name", list(NOT_THE_KV_CACHE_OF_AN_NVFP4_CELL))
-def test_an_nvfp4_cell_is_refused_for_another_stored_dtype_and_for_another_resolved_argument(tmp_path, name):
-    change, found, resolved = NOT_THE_KV_CACHE_OF_AN_NVFP4_CELL[name]
-    plan = _plan_of("dense")
-    cell, planned = _nvfp4_cell(plan, "decode")
-
-    def edit(producer: dict) -> None:
-        producer.update(POD_KV_CACHE["nvfp4"])
-        change(producer)
-
-    paths = _written_past_the_writer(tmp_path, plan, cell, _files_of(plan, planned, edit))
-    message = _not_the_kv_cache("nvfp4", found, resolved)
-
-    for keywords in ({}, {"expected_moe": None}):
-        with pytest.raises(ValueError) as refused:
-            _validate(plan, cell, tmp_path, **keywords)
-        assert str(refused.value) == message + str(paths[0])
-    with pytest.raises(ValueError, match="^" + re.escape(message)):
-        aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
+    # Rank results that echo such a request and record the FP4 dtype with the argument nvfp4: the capability
+    # table refuses the request they echo.
+    _edit_results(pod, cell, lambda result: _relabelled_request(result, "nvfp4", **_NVFP4_POOL))
+    message = _contract_refusal(cell, pod, f"result.request: {_NO_NVFP4_CELL}")
+    assert _refused(lambda: _validate(plan, cell, tmp_path)) == message
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1226,9 +1218,11 @@ def test_an_nvfp4_cell_is_refused_for_another_stored_dtype_and_for_another_resol
 
 
 def _fake_cluster(plan, changed=None):
-    """A cluster double for ``plan``: one pod per cell, which leaves the files of a complete FAKE launcher run.
+    """A cluster double for ``plan``: one pod per cell, which leaves the files of a complete FAKE run of the
+    request file that was staged for it.
 
-    ``changed`` maps a cell id to a function that changes the producer block of that cell's result.
+    ``changed`` maps a cell id to a function that changes each rank result of that cell on disk, after the
+    writer of the pod wrote it.
     """
     cells = {cell.cell_id: cell for cell in plan.cells}
     changed = changed or {}
@@ -1249,6 +1243,8 @@ def _fake_cluster(plan, changed=None):
 
         def stage(self, _pods, files):
             self.points_file = next((path for path in files if path.name == runner.POINTS_FILENAME), None)
+            (request_file,) = [path for path in files if path.name == REQUEST_FILENAME]
+            self.request = json.loads(request_file.read_text())
 
         def _exec_checked(self, _pod, command, **_keywords):
             # The remote command checks the staged file and writes an attempt-bound receipt. Simulate that
@@ -1272,14 +1268,12 @@ def _fake_cluster(plan, changed=None):
             (self.pod / "collector-provenance.json").write_text(json.dumps(provenance))
 
         def execute(self, _pods, *, timeout_seconds):
-            payloads = (
-                _manifest_files(plan, self.cell)
-                if plan.options.benchmark_points_json is not None
-                else (_launcher_files if plan_is_moe(plan) else _dense_files)(self.cell)
-            )
-            for payload in payloads:
-                changed.get(self.cell.cell_id, lambda _producer: None)(payload["producer"])
-            artifact.write_artifacts(str(self.pod / "benchmark.json"), payloads)
+            points = None
+            if plan.options.benchmark_points_json is not None:
+                points = _manifest_points(plan, self.cell)
+            artifact.write_artifacts(str(self.pod / "benchmark.json"), _results(self.cell, self.request, points))
+            if self.cell.cell_id in changed:
+                _edit_results(self.pod, self.cell, changed[self.cell.cell_id])
 
         def collect(self, _pods, *, require_benchmark=True):
             pass
@@ -1287,20 +1281,36 @@ def _fake_cluster(plan, changed=None):
     return FakeCluster
 
 
+def _count_renders(monkeypatch) -> list[str]:
+    """Count the cells the cell loop renders from here on: the returned list gets the id of the cell of every
+    call of ``selfbench_host.render_cell``, which then renders as before.
+
+    The cell loop renders a cell just before it runs it, so a resume that ran no cell again leaves the list
+    empty, and one that ran a cell again names it.
+    """
+    rendered: list[str] = []
+    render = selfbench_host.render_cell
+
+    def counted(plan, cell, *arguments, **keywords):
+        rendered.append(cell.cell_id)
+        return render(plan, cell, *arguments, **keywords)
+
+    monkeypatch.setattr(selfbench_host, "render_cell", counted)
+    return rendered
+
+
 @pytest.mark.parametrize(
-    ("dense", "change", "message"),
+    ("dense", "change", "problem"),
     [
-        pytest.param(True, lambda p: p.update(tp_size=1), "did not run the layout", id="dense-tp"),
-        pytest.param(True, lambda p: p.update(moe={"ep_size": 2}), "did not run the layout", id="dense-ep"),
-        pytest.param(False, lambda p: p.update(sglang_version="0.0.0"), "differs from", id="release"),
-        pytest.param(False, lambda p: p.pop("sglang_version"), "no producer.sglang_version", id="missing-release"),
-        pytest.param(False, lambda p: p.update(kv_cache_stored_dtype="torch.float16"), "did not store", id="kv"),
-        pytest.param(False, lambda p: p.update(content={"source": "seeded_token_ids"}), "dataset text", id="content"),
-        pytest.param(False, lambda p: p["moe"].update(ep_size=1), "did not run the layout", id="moe-ep"),
-        pytest.param(False, lambda p: p.update(attn_dp_size=2), "did not run the layout", id="moe-dp"),
+        pytest.param(
+            True, _native(tp_size=1), _layout("tp_size must be 2, SGLang resolved 1", 1, 1, None), id="dense-tp"
+        ),
+        pytest.param(
+            False, _native(moe={"ep_size": 1}), _layout("ep_size must be 2, SGLang resolved 1", 2, 1, 1), id="moe-ep"
+        ),
     ],
 )
-def test_resume_retries_contradictory_sglang_producer_evidence(tmp_path, monkeypatch, dense, change, message):
+def test_resume_retries_contradictory_sglang_producer_evidence(tmp_path, monkeypatch, dense, change, problem):
     extra = ("--model-path", DENSE_MODEL) if dense else ()
     plan, overrides = _resolved(*extra, presets=() if dense else ("tep",))
     monkeypatch.setattr(runner, "KubernetesCellRunner", _fake_cluster(plan))
@@ -1315,14 +1325,10 @@ def test_resume_retries_contradictory_sglang_producer_evidence(tmp_path, monkeyp
     cell = _cell(plan, "prefill", "tp" if dense else "tep")
     old_attempt = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]["attempt_id"]
     cell_dir = tmp_path / "artifacts" / plan.sha256[:16] / "cells" / cell.cell_id
-    path = cell_dir / "raw" / "pod-0" / "benchmark.json"
-    payload = json.loads(path.read_text())
-    change(payload["producer"])
-    path.write_text(json.dumps(payload))
+    pod = cell_dir / "raw" / "pod-0"
+    _edit_results(pod, cell, change)
 
-    render = runner._render_cell
-    rendered = []
-    monkeypatch.setattr(runner, "_render_cell", lambda *a, **_k: rendered.append(a))
+    rendered = _count_renders(monkeypatch)
     errors = runner.run_collection(plan, resume=True, retry_failed=False, **campaign)
     assert [error["error_type"] for error in errors] == ["IncompleteCampaign"]
     assert rendered == []
@@ -1332,10 +1338,11 @@ def test_resume_retries_contradictory_sglang_producer_evidence(tmp_path, monkeyp
         old_attempt,
         "_InvalidGlmMeasurement",
     )
-    assert message in failed["error"]
+    assert failed["error"] == _contract_refusal(cell, pod, problem(cell))
 
-    monkeypatch.setattr(runner, "_render_cell", render)
+    # The retry runs the failed cell again, and no other: it is rendered through the function counted above.
     assert runner.run_collection(plan, resume=True, retry_failed=True, **campaign) == []
+    assert rendered == [cell.cell_id]
     repaired = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]
     assert repaired["status"] == "passed" and repaired["attempt_id"] != old_attempt
     assert aggregate_cell(plan, cell, cell_dir, expected_attempt_id=repaired["attempt_id"])
@@ -1361,15 +1368,37 @@ def test_resume_fails_and_retries_an_unpublished_passed_cell_with_points_from_an
     cell = _cell(plan, "decode", "tep")
     old_attempt = checkpoint["cells"][cell.cell_id]["attempt_id"]
     cell_dir = tmp_path / "artifacts" / plan.sha256[:16] / "cells" / cell.cell_id
-    payloads = _manifest_files(plan, cell, [{"batch_size": 1, "total_kv_read_tokens": 32}])
+    pod = cell_dir / "raw" / "pod-0"
+    # The files of the attempt are replaced by those of a run of one point at another coordinate. For the
+    # mismatch of the source the run is that of a request for the generated grid, and the cell folder holds
+    # that request.
+    request = json.loads((cell_dir / REQUEST_FILENAME).read_text())
+    measured = _manifest_points(plan, cell, [{"batch_size": 1, "total_kv_read_tokens": 32}])
     if mismatch == "source":
-        _recorded_points(payloads, "generated", None)
-    artifact.write_artifacts(str(cell_dir / "raw" / "pod-0" / "benchmark.json"), payloads)
+        request = _with_points(request, None)
+        _cell_documents(cell_dir, request)
+        message = _evidence_refusal(
+            cell,
+            pod,
+            "points_source",
+            expected=_THE_POINTS_FILE.format(plan.options.benchmark_points_sha256),
+            found_source="generated",
+            found_digest=None,
+        )
+    else:
+        message = _evidence_refusal(
+            cell,
+            pod,
+            "points_coordinates",
+            phase="decode",
+            missing=_counted(ONE_POINT_FILE["decode"]),
+            unexpected=_counted(measured),
+        )
+    artifact.write_artifacts(str(pod / "benchmark.json"), _results(cell, request, measured))
 
     # A plain resume must demote the old passed record, even when publication is disabled. It must not
     # silently relaunch a failed cell without the retry option.
-    render = runner._render_cell
-    monkeypatch.setattr(runner, "_render_cell", lambda *_a, **_k: pytest.fail("resume without retry launched work"))
+    rendered = _count_renders(monkeypatch)
     assert runner.run_collection(plan, resume=True, retry_failed=False, **campaign) == [
         {
             "module": "fpm_forward",
@@ -1378,14 +1407,14 @@ def test_resume_fails_and_retries_an_unpublished_passed_cell_with_points_from_an
             "classification": "campaign_incomplete",
         }
     ]
+    assert rendered == []
     failed = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]
     assert failed["status"] == "failed" and failed["attempt_id"] == old_attempt
-    assert failed["error_type"] == "_InvalidGlmMeasurement"
-    assert ("did not measure the points" if mismatch == "source" else "coordinates differ") in failed["error"]
+    assert (failed["error_type"], failed["error"]) == ("_InvalidGlmMeasurement", message)
 
     # The existing retry path replaces the invalid files with one measurement at the requested coordinate.
-    monkeypatch.setattr(runner, "_render_cell", render)
     assert runner.run_collection(plan, resume=True, retry_failed=True, **campaign) == []
+    assert rendered == [cell.cell_id]
     repaired = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]
     assert repaired["status"] == "passed" and repaired["attempt_id"] != old_attempt
     assert repaired["measured_point_count"] == 1
@@ -1409,20 +1438,32 @@ def test_resume_keeps_a_validated_terminal_publication_when_retained_evidence_no
     checkpoint = json.loads(checkpoint_path.read_text())
     cell = _cell(plan, "decode", "tep")
     cell_dir = tmp_path / "artifacts" / plan.sha256[:16] / "cells" / cell.cell_id
-    payloads = _launcher_files(cell)
+    pod = cell_dir / "raw" / "pod-0"
     if mismatch == "points":
-        _recorded_points(payloads, "manifest", {"name": "other.json", "sha256": "1" * 64})
+        # The cell folder and its files become those of a run of a points file, which the plan has none of.
+        request = _with_points(json.loads((cell_dir / REQUEST_FILENAME).read_text()), ONE_POINT_FILE)
+        _cell_documents(cell_dir, request)
+        artifact.write_artifacts(str(pod / "benchmark.json"), _results(cell, request))
+        message = _evidence_refusal(
+            cell,
+            pod,
+            "points_source",
+            expected=_THE_GENERATED_GRID,
+            found_source="manifest",
+            found_digest=_digest(json.dumps(ONE_POINT_FILE)),
+        )
     else:
-        payloads[0]["producer"]["tp_size"] = 1
-    artifact.write_artifacts(str(cell_dir / "raw" / "pod-0" / "benchmark.json"), payloads)
-    monkeypatch.setattr(runner, "_render_cell", lambda *_a, **_k: pytest.fail("terminal resume launched work"))
+        change = _native(tp_size=1)
+        _edit_results(pod, cell, change)
+        message = _contract_refusal(cell, pod, _layout("tp_size must be 2, SGLang resolved 1", 1, 1, 2)(cell))
+    monkeypatch.setattr(selfbench_host, "render_cell", lambda *_a, **_k: pytest.fail("terminal resume launched work"))
 
     assert runner.run_collection(plan, resume=True, retry_failed=True, **campaign) == []
 
     resumed = json.loads(checkpoint_path.read_text())
     assert resumed["cells"][cell.cell_id] == checkpoint["cells"][cell.cell_id]
     assert resumed["database"] == checkpoint["database"]
-    assert any("Skipping metadata refresh" in message and cell.cell_id in message for message in caplog.messages)
+    assert f"Skipping metadata refresh for passed FPM cell {cell.cell_id}: {message}" in caplog.messages
 
 
 def test_a_campaign_of_the_default_preset_renders_the_sizes_of_each_layout_and_publishes_dep_and_pure_tp_rows(
@@ -1445,7 +1486,8 @@ def test_a_campaign_of_the_default_preset_renders_the_sizes_of_each_layout_and_p
     )
 
     assert errors == []
-    # Each cell was rendered by the Generator and the cell builder. A DEP cell carries the three sizes SGLang
+    # Each cell was rendered by the host with the Generator: the command of the gate starts the launcher with
+    # the request file of the cell, and SGLang's arguments follow. A DEP cell carries the three sizes SGLang
     # takes for it, and its pod left one rank file per data-parallel rank and the merged file. A pure TP cell
     # carries the tensor-parallel size alone, where the TEP cell of the same GPUs has the expert-parallel size
     # after it: without --ep-size SGLang runs one expert-parallel rank, which is the pure TP layout.
@@ -1463,7 +1505,13 @@ def test_a_campaign_of_the_default_preset_renders_the_sizes_of_each_layout_and_p
             line for line in (cell_dir / "run.sh").read_text().splitlines() if line.startswith("engine_command=(")
         ]
         command = shlex.split(line[len("engine_command=(") : -1])
-        assert command[:2] == ["python3", "/tmp/fpm-bench/sglbench_launcher.py"]
+        assert command[:5] == [
+            "python3",
+            "/tmp/fpm-bench/sglbench_launcher.py",
+            "--request",
+            "/tmp/fpm-bench/request.json",
+            "--",
+        ]
         assert (
             command[command.index("--tp-size") : command.index("--kv-cache-dtype")]
             == (expected_sizes[cell.parallel_strategy])
@@ -1472,6 +1520,10 @@ def test_a_campaign_of_the_default_preset_renders_the_sizes_of_each_layout_and_p
             # Nowhere in the command of either phase, not only between the two flags above.
             assert "--ep-size" not in command and "--attn-dp-size" not in command
             rendered.add(cell.workload_kind)
+        # The request file of the cell names the layout of the cell, and that the model has expert layers.
+        target = json.loads((cell_dir / REQUEST_FILENAME).read_text())["target"]
+        assert target["layout"] == {**dataclasses.asdict(cell.topology), "nodes": 1}
+        assert target["model"]["has_expert_layers"] is True
         results = sorted(path.name for path in (cell_dir / "raw" / "pod-0").glob("benchmark*.json"))
         if cell.parallel_strategy == "dep":
             assert results == ["benchmark.json", "benchmark_dp1.json", "benchmark_merged.json"]
@@ -1486,11 +1538,17 @@ def test_a_campaign_of_the_default_preset_renders_the_sizes_of_each_layout_and_p
     assert {cell.cell_id: checkpoint["cells"][cell.cell_id]["runtime_rank_count"] for cell in plan.cells} == {
         cell.cell_id: ranks_of_strategy[cell.parallel_strategy] for cell in plan.cells
     }
-    # The record of a decode cell keeps the kvwarm block with the dataset.
+    # The record of a decode cell keeps the warm-up record with the dataset.
     for cell in plan.cells:
         record = checkpoint["cells"][cell.cell_id]
         if cell.workload_kind == "decode":
-            assert record["native_kvwarm"] == {**EXPECTED_KVWARM, "dataset": FAKE_DATASET}
+            assert record["native_kvwarm"] == {
+                "enabled": True,
+                "warm_eligible": True,
+                "skip_reason": None,
+                "method": "radix_cache_seed",
+                "dataset": FAKE_DATASET,
+            }
         else:
             assert "native_kvwarm" not in record
     assert checkpoint["database"]["status"] == "passed"
@@ -1547,7 +1605,7 @@ def test_a_campaign_of_the_default_preset_renders_the_sizes_of_each_layout_and_p
     checkpoint["cells"][dep.cell_id] = {"status": "interrupted", "attempt_id": attempt_id}
     del checkpoint["database"]
     (tmp_path / "checkpoints" / "fpm_forward.json").write_text(json.dumps(checkpoint))
-    monkeypatch.setattr(runner, "_render_cell", lambda *_a, **_k: pytest.fail("a resume ran a cell again"))
+    monkeypatch.setattr(selfbench_host, "render_cell", lambda *_a, **_k: pytest.fail("a resume ran a cell again"))
 
     assert (
         runner.run_collection(
@@ -1572,8 +1630,9 @@ def test_a_campaign_whose_pod_sent_seeded_ids_for_a_moe_cell_fails_that_cell_and
     tmp_path, monkeypatch
 ):
     plan, generator_overrides = _resolved()
-    # The pod of the one-GPU decode cell found no expert layers in the model config and sent seeded token ids.
-    # Its run is complete, and the launcher's writer and every other rule of the validator accept its files.
+    # The pod of the one-GPU decode cell left a complete result that says its prompts were seeded token ids.
+    # The writer of the pod takes no such result of a model with expert layers, so the double changes the
+    # written file; every other rule of the validation accepts it.
     seeded = _cell(plan, "decode", "single")
     monkeypatch.setattr(runner, "KubernetesCellRunner", _fake_cluster(plan, {seeded.cell_id: _seeded_ids}))
 
@@ -1587,14 +1646,14 @@ def test_a_campaign_whose_pod_sent_seeded_ids_for_a_moe_cell_fails_that_cell_and
         database_root=str(tmp_path / "systems"),
     )
 
-    result = tmp_path / "artifacts" / plan.sha256[:16] / "cells" / seeded.cell_id / "raw" / "pod-0" / "benchmark.json"
-    refusal = _not_text("'seeded_token_ids'") + str(result)
+    pod = tmp_path / "artifacts" / plan.sha256[:16] / "cells" / seeded.cell_id / "raw" / "pod-0"
+    message = _contract_refusal(seeded, pod, _NOT_TEXT.format("'seeded_token_ids'"))
     assert errors == [
         {
             "module": "fpm_forward",
             "cell_id": seeded.cell_id,
             "error_type": "_InvalidGlmMeasurement",
-            "error_message": refusal,
+            "error_message": message,
             "classification": "campaign_cell_failed",
         }
     ]
@@ -1602,7 +1661,7 @@ def test_a_campaign_whose_pod_sent_seeded_ids_for_a_moe_cell_fails_that_cell_and
     assert {cell_id: record["status"] for cell_id, record in checkpoint["cells"].items()} == {
         cell.cell_id: "failed" if cell is seeded else "passed" for cell in plan.cells
     }
-    assert checkpoint["cells"][seeded.cell_id]["error"] == refusal
+    assert checkpoint["cells"][seeded.cell_id]["error"] == message
     # No table is written for a campaign with a failed cell, so no row carries the label of that cell.
     assert "database" not in checkpoint
     assert not (tmp_path / "systems").exists()
@@ -1616,7 +1675,7 @@ def test_a_campaign_whose_pod_sent_seeded_ids_for_a_moe_cell_fails_that_cell_and
         rendered_again.append(arguments)
         raise AssertionError("a failed cell is not run again without --resume-retry-failed")
 
-    monkeypatch.setattr(runner, "_render_cell", reject_rerun)
+    monkeypatch.setattr(selfbench_host, "render_cell", reject_rerun)
     runner.run_collection(
         plan,
         generator_overrides=generator_overrides,
@@ -1632,7 +1691,7 @@ def test_a_campaign_whose_pod_sent_seeded_ids_for_a_moe_cell_fails_that_cell_and
     assert {cell_id: record["status"] for cell_id, record in resumed["cells"].items()} == {
         cell.cell_id: "failed" if cell is seeded else "passed" for cell in plan.cells
     }
-    assert resumed["cells"][seeded.cell_id]["error"] == refusal
+    assert resumed["cells"][seeded.cell_id]["error"] == message
     assert "artifact_recovery" not in resumed["cells"][seeded.cell_id]
     assert "database" not in resumed
     assert not (tmp_path / "systems").exists()

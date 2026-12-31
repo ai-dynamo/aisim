@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# The text recipe (conversation_texts) and the text chains follow _kvwarm_load_texts and _kvwarm_chain_token_ids of
-# ai-dynamo/dynamo (Apache-2.0, https://github.com/ai-dynamo/dynamo), components/src/dynamo/vllm/
-# instrumented_scheduler.py at b20fe6fe94021b854597965c7305931175e8f482. The docstring also names its content-seed
-# variable; the caller passes its value as the seed. See THIRD_PARTY_NOTICES.md.
+# The text recipe (conversation_texts), the text chains and the dataset of a text run (resolve_dataset, with the
+# default address and its pinned digest) follow _kvwarm_load_texts, _kvwarm_chain_token_ids and
+# _kvwarm_resolve_dataset of ai-dynamo/dynamo (Apache-2.0, https://github.com/ai-dynamo/dynamo),
+# components/src/dynamo/vllm/instrumented_scheduler.py at b20fe6fe94021b854597965c7305931175e8f482. The docstring
+# also names its content-seed variable, whose meaning the seed argument has. See THIRD_PARTY_NOTICES.md.
 
 """Token content and request ids for the SGLang self-benchmark producer.
 
@@ -12,8 +13,11 @@ request must find an exact, planned number of its prompt tokens in SGLang's pref
 prompts (lists of token ids) that make that number exact by construction, and request ids that name the
 run, point, stage, attempt, rank and slot of a request, for joining responses to scheduler batches. It
 submits nothing and times nothing; that is the caller's part. It runs inside the SGLang pod: standard
-library only, no import of another ``sglbench_*`` module, no environment variable (the seed is an argument),
-no file access and no tokenizer (dataset records and token ids are arguments).
+library only, no import of another module of the folder, no environment variable (the seed, the folder of the
+model cache and the folder for temporary files are arguments) and no tokenizer (token ids are arguments). The
+content plan and the pool read no file. The functions under "The dataset of a text run" find, fetch and read
+the one file their arguments name, and open no connection themselves: the download is a function the caller
+hands in.
 
 Content sources
 ---------------
@@ -29,6 +33,46 @@ The caller builds the pool. ``conversation_texts`` turns the parsed records of a
 texts, the caller tokenizes them with the served tokenizer, without special tokens, and ``TextPool`` keeps the
 ids that lie inside the range its caller gives it, which holds the token range and can be wider. Both sources
 share everything else: the slots, the allocated first tokens, the counters and the guards described below.
+
+A request and a result of the self-benchmark (runtime/selfbench_contract.py) name the two sources
+``seeded_token_ids`` and ``dataset_text``. ``content_word`` gives the word of a source and ``content_source``
+the source of a word. The second word names where the tokens come from; the name of this module also says how
+a prompt is cut from them.
+
+The dataset of a text run
+-------------------------
+``load_dataset`` takes the three values of ``content.dataset`` of a request (``uri``, ``sha256`` and
+``cache_dir``, each of which may be null) and returns the record of the dataset and its texts:
+
+* ``uri``: an address that starts with ``http://`` or ``https://``, or the path of a local file. Null is
+  ``DEFAULT_DATASET_URI``.
+* ``sha256``: the digest the file must have. Null is ``DEFAULT_DATASET_SHA256`` for the default address and
+  no expectation for any other dataset. A local file is compared with a given digest too.
+* ``cache_dir``: the folder a fetched file is kept in, under the last part of the path of its address. For
+  null ``dataset_cache_folder`` chooses: ``fpm_datasets`` beside the folder ``HF_HOME`` names when that
+  folder can be made and written, else a fresh private folder under the folder for temporary files; without
+  ``HF_HOME`` the fixed folder ``DEFAULT_DATASET_CACHE_DIR``. A fixed folder that several users share can
+  hold a file another user put there, which is why the fallback is a folder of this run alone.
+
+A file that is in the cache folder is used as it is; otherwise the caller's ``fetch`` writes it into a part
+file beside its place, which is hashed and then moved into place. The steps are those of Dynamo's
+``_kvwarm_resolve_dataset``, with these differences: a local file is hashed, and compared when a digest is
+given; the name of the part file has a random part beside the process id, because launchers in two pods that
+share a volume can have the same process id; a part with another digest, or of a download that broke off, is
+deleted; the cache folder falls back as said above, where Dynamo uses the folder beside ``HF_HOME`` or fails;
+and the bytes that are parsed are hashed once more.
+
+Whatever goes wrong is a ``DatasetError`` with the reason of the run's failure:
+
+* ``dataset_digest_mismatch``: the file, the cached file or the fetched file has another digest than the
+  expected one. A cached file with another digest is neither deleted nor fetched again, as in Dynamo.
+* ``dataset_unavailable``: no file, a folder that cannot be made or written, a download that fails, a file
+  that cannot be read or parsed, and a file whose bytes changed between the hash of the file and the read
+  of its texts.
+* ``dataset_empty``: the file gives no text that the recipe keeps.
+
+The record holds the digest of the bytes the texts were parsed from, the path they were read from and the
+cache folder that was used.
 
 Checked against
 ---------------
@@ -80,10 +124,10 @@ counts. They do not record which tree core was active. They also do not show wha
 after its prompt, because every prompt that was sent again had already been stored by its own seed request.
 So that rule, and the guard under "Known limit" with it, rests on the source alone.
 
-The seed is an argument: the caller must pass, as a string, the value of ``DYN_BENCH_CONTENT_SEED``. That is
-the content-seed variable of Dynamo's vLLM self-benchmark (``ENV_BENCH_CONTENT_SEED``, which
-``InstrumentedScheduler._bench_init`` reads with the default ``"0"``; the header of this file gives the file
-and the revision).
+The seed is an argument, a string. A request of the self-benchmark gives it as ``content.seed``, with the
+default ``"0"``. It has the meaning of the content-seed variable of Dynamo's vLLM self-benchmark,
+``DYN_BENCH_CONTENT_SEED`` (``ENV_BENCH_CONTENT_SEED``, which ``InstrumentedScheduler._bench_init`` reads with
+the default ``"0"``; the header of this file gives the file and the revision).
 
 No upstream function or block of source is copied. What follows SGLang and Dynamo is named in the header of this
 file and recorded in THIRD_PARTY_NOTICES.md. For this module that is, from Dynamo at the revision in the header:
@@ -94,7 +138,13 @@ file and recorded in THIRD_PARTY_NOTICES.md. For this module that is, from Dynam
 * the construction of ``InstrumentedScheduler._kvwarm_chain_token_ids``, restated in the text chains under
   "Content layout": whole conversations in a seeded order, each at most once per chain, nothing between two
   conversations, and an error when the conversations are used up;
-* the name of its content-seed variable, given above for the caller.
+* the meaning and the default of its content-seed variable, named above;
+* the resolution of the dataset of ``InstrumentedScheduler._kvwarm_resolve_dataset``, restated in
+  ``resolve_dataset`` with the differences listed under "The dataset of a text run": the default address
+  and its pinned SHA-256 (``_KVWARM_DEFAULT_DATASET_URL`` and ``_KVWARM_DEFAULT_DATASET_SHA256``), the cache
+  folder beside ``HF_HOME`` and the folder without it, the name of the cached file, and the part file that
+  is hashed before it is moved into place; and the four keys ``path``, ``sha256``, ``collection_pool`` and
+  ``conversations`` of the dataset record of ``_kvwarm_load_texts``.
 
 SGLang is named in comments and docstrings only.
 
@@ -285,10 +335,14 @@ then the guard never fires.
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
+import secrets
 import struct
+import tempfile
 from array import array
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 
 # Versioned domain string of the token streams. It is part of the content identity: together with the seed
 # and the token range (and, for text chains, the pool) it determines every prompt, so a change here needs a
@@ -1131,3 +1185,366 @@ def parse_request_id(rid: object) -> dict | None:
         # A digit string beyond the interpreter's int conversion limit; request_id cannot format such a
         # number either, so the id is foreign.
         return None
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The words of a request and of a result
+# ---------------------------------------------------------------------------------------------------------------
+
+# The word of each content source in a request and in a result of the self-benchmark
+# (runtime/selfbench_contract.py ``CONTENT_SEEDED_TOKEN_IDS`` and ``CONTENT_DATASET_TEXT``). They are repeated
+# here because this module imports no other module of the folder;
+# tests/unit/collector/test_fpm_sglbench_content.py holds them to that file.
+_CONTENT_WORDS = {CONTENT_SEEDED_IDS: "seeded_token_ids", CONTENT_TEXT_CHAINS: "dataset_text"}
+_CONTENT_SOURCES = {word: source for source, word in _CONTENT_WORDS.items()}
+
+
+def content_word(source: str) -> str:
+    """The word of a request and of a result for a content source of this module.
+
+    ``source`` is ``CONTENT_SEEDED_IDS`` or ``CONTENT_TEXT_CHAINS``, as ``ContentPlan.source`` gives it.
+    ``ValueError`` for anything else.
+    """
+    word = _CONTENT_WORDS.get(source) if type(source) is str else None
+    if word is None:
+        raise ValueError(f"{source!r} is not a content source of this module ({', '.join(_CONTENT_WORDS)})")
+    return word
+
+
+def content_source(word: str) -> str:
+    """The content source of this module for a word of a request or of a result; the reverse of ``content_word``.
+
+    ``ValueError`` for anything else. The word ``auto`` of a request is no source: the caller decides what it
+    stands for before it asks here.
+    """
+    source = _CONTENT_SOURCES.get(word) if type(word) is str else None
+    if source is None:
+        raise ValueError(f"{word!r} is not the word of a content source ({', '.join(_CONTENT_SOURCES)})")
+    return source
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The dataset of a text run
+# ---------------------------------------------------------------------------------------------------------------
+
+# The reasons with which a dataset ends a run, the words of runtime/selfbench_contract.py
+# (``REASON_DATASET_UNAVAILABLE``, ``REASON_DATASET_DIGEST_MISMATCH`` and ``REASON_DATASET_EMPTY``), repeated
+# here for the same reason as the content words and held to that file by the same test file.
+DATASET_UNAVAILABLE = "dataset_unavailable"
+DATASET_DIGEST_MISMATCH = "dataset_digest_mismatch"
+DATASET_EMPTY = "dataset_empty"
+
+# The default dataset and its pinned digest, with the values of Dynamo's ``_KVWARM_DEFAULT_DATASET_URL`` and
+# ``_KVWARM_DEFAULT_DATASET_SHA256`` (in the file and at the revision the header of this file names).
+DEFAULT_DATASET_URI = (
+    "https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/main/"
+    "ShareGPT_V3_unfiltered_cleaned_split.json"
+)
+DEFAULT_DATASET_SHA256 = "35f0e213ce091ed9b9af2a1f0755e9d39f9ccec34ab281cd4ca60d70f6479ba4"
+# The cache folder of a fetched dataset when the caller names none: a folder of this name beside the folder
+# ``HF_HOME`` names, and without ``HF_HOME`` the fixed folder. Both are Dynamo's (``_kvwarm_resolve_dataset``).
+# The name is also the prefix of the fresh private folder ``dataset_cache_folder`` falls back to.
+DATASET_CACHE_FOLDER_NAME = "fpm_datasets"
+DEFAULT_DATASET_CACHE_DIR = "/tmp/fpm_datasets"
+# Where the fresh private folder is made when the caller names no folder for temporary files.
+DEFAULT_TEMP_ROOT = "/tmp"
+# The name of the cached file of an address whose path names no file. Dynamo's.
+DEFAULT_DATASET_FILE_NAME = "kvwarm_dataset.json"
+# A file is hashed in pieces of this size.
+_FILE_PIECE_BYTES = 1 << 20
+
+
+class DatasetError(Exception):
+    """The dataset of a text run cannot be used.
+
+    ``reason`` is the failure reason of the run: ``DATASET_UNAVAILABLE``, ``DATASET_DIGEST_MISMATCH`` or
+    ``DATASET_EMPTY``. ``detail`` says on one line what happened, and is the text of the exception.
+    """
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+
+
+def _described(error: BaseException) -> str:
+    """The class and the text of an exception on one line."""
+    return f"{type(error).__name__}: {' '.join(str(error).split())}"
+
+
+def _optional_text(name: str, value: object) -> str | None:
+    """``value`` when it is None or a ``str`` that is not empty, the two forms a request gives a dataset value."""
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise TypeError(f"{name} must be a str or None, got {type(value).__name__}: {value!r}")
+    if not value:
+        raise ValueError(f"{name} must not be empty; None stands for the default")
+    return value
+
+
+def dataset_uri(uri: str | None) -> str:
+    """The dataset a request names: ``uri``, or ``DEFAULT_DATASET_URI`` for None."""
+    return _optional_text("uri", uri) or DEFAULT_DATASET_URI
+
+
+def dataset_is_remote(uri: str | None) -> bool:
+    """Whether the dataset is fetched: its address starts with ``http://`` or ``https://``. Anything else is a path."""
+    return dataset_uri(uri).startswith(("http://", "https://"))
+
+
+def shown_dataset_uri(uri: str | None) -> str:
+    """The address of the dataset as it is recorded and printed: without its query string.
+
+    A signed address carries its token there, and the record of the dataset goes into every result file. The
+    name of the cached file leaves the query string out in the same way. The download uses the whole address.
+    """
+    return dataset_uri(uri).split("?")[0]
+
+
+def expected_dataset_sha256(uri: str | None, sha256: str | None) -> str | None:
+    """The digest the dataset file must have, or None when nothing is expected of it.
+
+    A given digest is the one. Without it the default dataset has its pinned digest
+    (``DEFAULT_DATASET_SHA256``), whether ``uri`` is None or spells the default address out, and any other
+    dataset has none.
+    """
+    given = _optional_text("sha256", sha256)
+    if given is not None:
+        return given
+    return DEFAULT_DATASET_SHA256 if dataset_uri(uri) == DEFAULT_DATASET_URI else None
+
+
+def dataset_cache_candidate(cache_dir: str | None, hf_home: str | None) -> str:
+    """The cache folder the rule of ``dataset_cache_folder`` names first, as an absolute path. Nothing is made.
+
+    The given folder; without it ``fpm_datasets`` beside the folder ``hf_home`` names; without both
+    ``DEFAULT_DATASET_CACHE_DIR``. ``dataset_cache_folder`` returns another folder in one case only: the
+    folder beside ``hf_home`` cannot be made or written.
+    """
+    given = _optional_text("cache_dir", cache_dir)
+    if given is not None:
+        return os.path.abspath(given)
+    if hf_home:
+        # The lexical parent, as Dynamo joins it: a symbolic link named by HF_HOME is not followed.
+        return os.path.abspath(os.path.join(hf_home, os.pardir, DATASET_CACHE_FOLDER_NAME))
+    return os.path.abspath(DEFAULT_DATASET_CACHE_DIR)
+
+
+def _is_writable_folder(folder: str) -> bool:
+    """Make ``folder`` with its parents when it is not there; True when it then is a folder that can be written.
+
+    The test of AISim's run script for the same folder (src/aisim/generator/builders/fpm_builder.py,
+    ``_fpm_writable_dir``): the folder exists and may be written and entered.
+    """
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except (OSError, ValueError):
+        return False
+    return os.path.isdir(folder) and os.access(folder, os.W_OK | os.X_OK)
+
+
+def dataset_cache_folder(cache_dir: str | None, hf_home: str | None, temp_root: str | None) -> str:
+    """Choose the folder a fetched dataset is cached in, and return it as an absolute path.
+
+    ``cache_dir`` is ``content.dataset.cache_dir`` of the request, ``hf_home`` the value of ``HF_HOME`` in the
+    pod (the model cache of the launch) and ``temp_root`` the value of ``TMPDIR``; None or an empty value of
+    the last two means that the variable is not set. The module reads no variable itself.
+
+    1. A given ``cache_dir`` is the folder, whatever else is set. It is not made here.
+    2. Without it and with ``hf_home``: ``fpm_datasets`` beside the folder ``hf_home`` names, when it can be
+       made and written. It is made here: whether it can be written shows only once it is there.
+    3. When that folder cannot be made or written: a fresh private folder ``fpm_datasets.<random>`` under
+       ``temp_root``, or under ``DEFAULT_TEMP_ROOT`` without one (``tempfile.mkdtemp``, which makes it for
+       this user alone). Every call makes a folder of its own, so a caller asks once for a run. A fixed name
+       under a shared folder is not used: another user could have made it, and it could hold the file of
+       another run.
+    4. Without ``cache_dir`` and without ``hf_home``: ``DEFAULT_DATASET_CACHE_DIR``, as in Dynamo. It is not
+       made here.
+
+    AISim's run script makes the same choice for a launch whose engine takes the folder from a variable
+    (``_fpm_writable_dir`` and ``_fpm_scratch_dir`` in src/aisim/generator/builders/fpm_builder.py). This
+    function reads no variable: a pod chooses by its request and these two values alone.
+
+    ``DatasetError`` with ``DATASET_UNAVAILABLE`` when the fresh folder cannot be made.
+    """
+    candidate = dataset_cache_candidate(cache_dir, hf_home)
+    if cache_dir is not None or not hf_home or _is_writable_folder(candidate):
+        return candidate
+    root = temp_root or DEFAULT_TEMP_ROOT
+    try:
+        return os.path.abspath(tempfile.mkdtemp(prefix=f"{DATASET_CACHE_FOLDER_NAME}.", dir=root))
+    except (OSError, ValueError) as error:
+        raise DatasetError(
+            DATASET_UNAVAILABLE,
+            f"the cache folder {candidate} cannot be made or written, and no folder can be made under {root}: "
+            f"{_described(error)}",
+        ) from error
+
+
+def _cache_file_name(uri: str) -> str:
+    """The name of the cached file of an address: the last part of its path, without the query string."""
+    return os.path.basename(uri.split("?")[0]) or DEFAULT_DATASET_FILE_NAME
+
+
+def dataset_file(uri: str | None, cache_dir: str | None, hf_home: str | None) -> str:
+    """The file the dataset is read from: the local file, or the place of its address in the cache folder.
+
+    The place is the one in ``dataset_cache_candidate``; a local path is returned as it was given. Nothing
+    is made, looked for or fetched, so a caller can hold the path against the files of its own before
+    anything is written. When ``dataset_cache_folder`` falls back to a fresh folder the file lies there, and
+    the record of ``resolve_dataset`` says where.
+    """
+    spec = dataset_uri(uri)
+    if not dataset_is_remote(spec):
+        return spec
+    return os.path.join(dataset_cache_candidate(cache_dir, hf_home), _cache_file_name(spec))
+
+
+def _sha256_of_file(path: str) -> str:
+    """The SHA-256 of a file as hex digits, read piece by piece."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            piece = handle.read(_FILE_PIECE_BYTES)
+            if not piece:
+                return digest.hexdigest()
+            digest.update(piece)
+
+
+def _checked_sha256(path: str, expected: str | None, what: str) -> str:
+    """Hash ``path`` and return the digest; ``DATASET_DIGEST_MISMATCH`` when another one is expected."""
+    digest = _sha256_of_file(path)
+    if expected is not None and digest != expected:
+        raise DatasetError(DATASET_DIGEST_MISMATCH, f"{what} {path} has the SHA-256 {digest}, expected {expected}")
+    return digest
+
+
+def resolve_dataset(
+    uri: str | None,
+    sha256: str | None,
+    cache_dir: str | None,
+    *,
+    hf_home: str | None,
+    temp_root: str | None,
+    fetch: Callable[[str, str], object],
+) -> dict:
+    """Find the dataset file of a text run, fetch it when it is not there, and hash it.
+
+    ``uri``, ``sha256`` and ``cache_dir`` are the three values of ``content.dataset`` of the request, each None
+    or text. ``hf_home`` and ``temp_root`` are what ``dataset_cache_folder`` takes. ``fetch(address, target)``
+    writes what the address serves into the file ``target``, which does not exist before the call, and raises
+    when it cannot; it is called at most once, with the whole address, and only for an address whose file is
+    not in the cache folder. What it returns is not read.
+
+    Returns ``{"path", "sha256", "url", "downloaded", "cache_dir"}``: the file, its digest, the address
+    without its query string (None for a local file), whether this call fetched it, and the cache folder
+    that was used (None for a local file).
+
+    - A local file must exist. It is hashed, and compared with the expected digest when there is one.
+    - An address is looked for in the cache folder under the last part of its path. A file that is there is
+      hashed and compared; one with another digest is neither deleted nor fetched again.
+    - Otherwise ``fetch`` writes into ``<file>.<pid>.<random>.part`` beside the place, the part is hashed and
+      compared, and then moved into place, which is atomic: several launchers may fetch the same file into
+      one folder at once. A part with another digest is deleted, and so is the part of a download that
+      raised, also when what it raised is a stop of the process, which passes through.
+
+    ``DatasetError``: ``DATASET_DIGEST_MISMATCH`` for a digest other than the expected one, and
+    ``DATASET_UNAVAILABLE`` for a missing file, a folder that cannot be made or written, an ``OSError`` or a
+    ``ValueError`` of a file operation, and any ``Exception`` ``fetch`` raises.
+    """
+    spec = dataset_uri(uri)
+    expected = expected_dataset_sha256(uri, sha256)
+    if not dataset_is_remote(spec):
+        try:
+            if not os.path.isfile(spec):
+                raise DatasetError(DATASET_UNAVAILABLE, f"the dataset path {spec} is not an existing file")
+            digest = _checked_sha256(spec, expected, "the dataset file")
+        except (OSError, ValueError) as error:
+            raise DatasetError(DATASET_UNAVAILABLE, _described(error)) from error
+        return {"path": spec, "sha256": digest, "url": None, "downloaded": False, "cache_dir": None}
+    folder = dataset_cache_folder(cache_dir, hf_home, temp_root)
+    cached = os.path.join(folder, _cache_file_name(spec))
+    record = {"path": cached, "sha256": None, "url": shown_dataset_uri(spec), "downloaded": False, "cache_dir": folder}
+    try:
+        os.makedirs(folder, exist_ok=True)
+        if os.path.exists(cached):
+            record["sha256"] = _checked_sha256(cached, expected, "the cached dataset file")
+            return record
+        part = f"{cached}.{os.getpid()}.{secrets.token_hex(8)}.part"
+        try:
+            try:
+                fetch(spec, part)
+            except Exception as error:
+                raise DatasetError(DATASET_UNAVAILABLE, _described(error)) from error
+            record["sha256"] = _checked_sha256(part, expected, "the downloaded dataset file")
+            os.replace(part, cached)
+        except BaseException:
+            try:
+                os.unlink(part)
+            except FileNotFoundError:
+                pass
+            raise
+        record["downloaded"] = True
+        return record
+    except (OSError, ValueError) as error:
+        raise DatasetError(DATASET_UNAVAILABLE, _described(error)) from error
+
+
+def load_dataset(
+    uri: str | None,
+    sha256: str | None,
+    cache_dir: str | None,
+    *,
+    hf_home: str | None,
+    temp_root: str | None,
+    fetch: Callable[[str, str], object],
+) -> tuple[dict, list[str]]:
+    """The record of the dataset of a text run and its texts. The arguments are those of ``resolve_dataset``.
+
+    The file is found and hashed (``resolve_dataset``), read whole and parsed as JSON, and its texts are taken
+    by ``conversation_texts``. The bytes that are parsed are hashed once more. When they are not the ones
+    that were hashed first, the call fails with ``DATASET_UNAVAILABLE``: another launcher may have put a file
+    of its own in the place since. So the digest of the record is the digest of the bytes the texts were
+    read from, also where no digest was expected.
+
+    The record has the four keys Dynamo writes into its ``kvwarm`` block (``path``, ``sha256``,
+    ``collection_pool`` and ``conversations``, the number of kept texts) and three more: ``url``,
+    ``downloaded`` and ``cache_dir`` of ``resolve_dataset``.
+
+    ``DatasetError``: what ``resolve_dataset`` raises; ``DATASET_UNAVAILABLE`` for a file that changed, that
+    cannot be read, that is not UTF-8 or not JSON, or whose records the recipe refuses; ``DATASET_EMPTY``
+    for a file that gives no text.
+    """
+    resolved = resolve_dataset(uri, sha256, cache_dir, hf_home=hf_home, temp_root=temp_root, fetch=fetch)
+    path = resolved["path"]
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest != resolved["sha256"]:
+            raise DatasetError(
+                DATASET_UNAVAILABLE,
+                f"{path} changed while it was read: its SHA-256 was {resolved['sha256']} and is now {digest}",
+            )
+        text = raw.decode("utf-8")
+        del raw
+        records = json.loads(text)
+        del text
+        texts = conversation_texts(records)
+    except (OSError, ValueError) as error:
+        raise DatasetError(DATASET_UNAVAILABLE, f"{path}: {_described(error)}") from error
+    if not texts:
+        raise DatasetError(
+            DATASET_EMPTY, f"the dataset {path} gives no text: no record has a text that the recipe keeps"
+        )
+    record = {
+        "path": path,
+        "sha256": resolved["sha256"],
+        "collection_pool": COLLECTION_POOL,
+        "conversations": len(texts),
+        "url": resolved["url"],
+        "downloaded": resolved["downloaded"],
+        "cache_dir": resolved["cache_dir"],
+    }
+    return record, texts

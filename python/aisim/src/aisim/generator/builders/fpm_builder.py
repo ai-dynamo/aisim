@@ -186,7 +186,10 @@ def _build_declared_artifacts(
     path. Everything the argv path reads from vLLM flags comes from ``launch``
     instead, and no engine flag is parsed, added or changed: the declared
     command is the whole command, so the backend that declares it owns every
-    engine-specific fix.
+    engine-specific fix. Of the variables that the argv path sets for its
+    engine, ``run.sh`` keeps the FlashInfer cubin folder alone: the output
+    path, the dataset cache folder and the worker id are the backend's to
+    give a declared command.
     """
     if not isinstance(launch, FpmLaunchSpec):
         raise TypeError("launch must be an aisim.fpm_contract.FpmLaunchSpec")
@@ -233,13 +236,13 @@ def _build_declared_artifacts(
         )
 
     env, barrier_timeout_override = _collect_concrete_env(worker, main_container, declared=True)
-    # The engine-side name of the output path stays in step with the declared
-    # one: an engine that honours it would otherwise write where the
-    # collection runtime does not wait.
+    # The engine-side name of the output path is not added to the environment
+    # of a declared launch: the backend that declares the command gives its
+    # engine the path itself. A worker environment that holds the name must
+    # hold the declared path, because an engine that honours the name would
+    # otherwise write where the collection runtime does not wait.
     engine_output_path = _last_env_value(env, FPM_ENGINE_BENCHMARK_OUTPUT_ENV)
-    if engine_output_path is None:
-        env.append((FPM_ENGINE_BENCHMARK_OUTPUT_ENV, launch.output_path))
-    elif engine_output_path != launch.output_path:
+    if engine_output_path is not None and engine_output_path != launch.output_path:
         raise ValueError(
             f"{FPM_ENGINE_BENCHMARK_OUTPUT_ENV} and the launch description's output_path must be the same path"
         )
@@ -804,33 +807,38 @@ def _render_run_script(
             "  fi",
             "fi",
             "",
-            "# The engine caches the decode KV warm-up dataset in",
-            "# DYN_BENCH_KV_WARMUP_CACHE_DIR, defaulting to",
-            "# os.path.abspath(HF_HOME/../fpm_datasets); dirname is the same lexical",
-            "# parent, so a symlinked HF_HOME is probed at the engine's path. On a",
-            "# read-only shared model cache that default cannot be created, warm-up is",
-            "# skipped as dataset_unavailable, and readiness rejects warm-required",
-            "# strategies. Apply the same scratch fallback; an explicit",
-            "# DYN_BENCH_KV_WARMUP_CACHE_DIR always wins.",
-            'if [[ -z "${DYN_BENCH_KV_WARMUP_CACHE_DIR:-}" && -n "${HF_HOME:-}" ]]; then',
-            '  if ! _fpm_writable_dir "$(dirname -- "${HF_HOME%/}")/fpm_datasets"; then',
-            '    DYN_BENCH_KV_WARMUP_CACHE_DIR="$(_fpm_scratch_dir fpm_datasets)" ||',
-            '      { echo "run.sh: no writable directory for the KV warm-up dataset" >&2; exit 2; }',
-            "    export DYN_BENCH_KV_WARMUP_CACHE_DIR",
-            '    echo "run.sh: fpm_datasets next to HF_HOME is not writable; caching the KV warm-up'
-            ' dataset in $DYN_BENCH_KV_WARMUP_CACHE_DIR (not reused across runs)." >&2',
-            "  fi",
-            "fi",
         ]
     )
-
-    lines.extend(
-        [
-            "",
-            'export DYN_FPM_WORKER_ID="${DYN_FPM_WORKER_ID:-${FPM_RUN_ID:-fpm}-node${FPM_NODE_RANK}}"',
-            f"engine_command=({' '.join(shlex.quote(token) for token in command)})",
-        ]
-    )
+    if not declared:
+        # The cache folder of the KV warm-up dataset and the worker id are
+        # variables that the engine of the argv path reads. A declared command
+        # is started with the worker's environment alone: the backend that
+        # declares it gives its engine the dataset folder and the label
+        # itself, so neither is written for it.
+        lines.extend(
+            [
+                "# The engine caches the decode KV warm-up dataset in",
+                "# DYN_BENCH_KV_WARMUP_CACHE_DIR, defaulting to",
+                "# os.path.abspath(HF_HOME/../fpm_datasets); dirname is the same lexical",
+                "# parent, so a symlinked HF_HOME is probed at the engine's path. On a",
+                "# read-only shared model cache that default cannot be created, warm-up is",
+                "# skipped as dataset_unavailable, and readiness rejects warm-required",
+                "# strategies. Apply the same scratch fallback; an explicit",
+                "# DYN_BENCH_KV_WARMUP_CACHE_DIR always wins.",
+                'if [[ -z "${DYN_BENCH_KV_WARMUP_CACHE_DIR:-}" && -n "${HF_HOME:-}" ]]; then',
+                '  if ! _fpm_writable_dir "$(dirname -- "${HF_HOME%/}")/fpm_datasets"; then',
+                '    DYN_BENCH_KV_WARMUP_CACHE_DIR="$(_fpm_scratch_dir fpm_datasets)" ||',
+                '      { echo "run.sh: no writable directory for the KV warm-up dataset" >&2; exit 2; }',
+                "    export DYN_BENCH_KV_WARMUP_CACHE_DIR",
+                '    echo "run.sh: fpm_datasets next to HF_HOME is not writable; caching the KV warm-up'
+                ' dataset in $DYN_BENCH_KV_WARMUP_CACHE_DIR (not reused across runs)." >&2',
+                "  fi",
+                "fi",
+                "",
+                'export DYN_FPM_WORKER_ID="${DYN_FPM_WORKER_ID:-${FPM_RUN_ID:-fpm}-node${FPM_NODE_RANK}}"',
+            ]
+        )
+    lines.append(f"engine_command=({' '.join(shlex.quote(token) for token in command)})")
     if not declared:
         # Engine flag fixes of the argv path: the node rank placeholder of
         # --dump-config-to and vLLM's multi-node flags. A declared command is
