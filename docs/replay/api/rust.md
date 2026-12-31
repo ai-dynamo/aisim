@@ -315,10 +315,11 @@ running on a worker, or between a prefill and a decode worker.
   records the request with that terminal status and the output it had
   received.
 - The source receives no further `on_output_token` for it. A pass that had
-  already committed the request still runs to its completion boundary, as no
+  already started with the request still runs to its completion boundary, as no
   pass is preempted, and its output for that request is not client-visible.
 - `on_quiescent` follows once no engine accounts for the request: at the same
-  instant, or at the completion boundary of the pass that had committed it.
+  instant, or at the completion boundary of the pass in flight that runs it,
+  also when that pass only recomputes the request's earlier outputs.
   On disaggregated topologies it also waits for the cancelled handoff's
   cleanup: a prefill or decode worker that is inside a pass, whether or not
   the pass runs the request, releases it when that pass ends. That pass
@@ -345,9 +346,9 @@ running on a worker, or between a prefill and a decode worker.
 Like the step's submissions, a step's cancellations take effect after the
 engine work due at that instant has settled. An output or a completion that
 the engine delivers at the instant of the cancellation therefore comes first.
-With vLLM's `launch`, the outputs of a pass leave when the next pass is
-launched, so a request cancelled at the instant its pass ends does not
-receive that pass's output.
+With vLLM's `launch` or SGLang's `overlap_output_release`, the outputs of a
+pass leave after the pass ends, so a request cancelled before they leave does
+not receive them. Outputs held this way do not delay its quiescence.
 A request may be submitted and cancelled in one step. A run with an encoder
 pool supports no cancellation: the pool cannot release a request it is
 encoding, so the run fails with `WorkloadSource` at the first one, also when

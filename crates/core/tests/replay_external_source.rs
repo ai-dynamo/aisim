@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use aisim_core::engine::{
-    Backend, EncoderShape, EngineConfig, PassLaunchConfig, TimingModel, TimingModelConfig,
-    VisionShape,
+    Backend, EncoderShape, EngineConfig, PassLaunchConfig, SglangOverlapOutputReleaseConfig,
+    TimingModel, TimingModelConfig, VisionShape,
 };
 use aisim_core::replay::loadgen::{
     AgenticSnapshotOptions, ReplayRequestPayload, WorkloadDriver, load_agentic_mooncake,
@@ -4062,4 +4062,49 @@ fn a_request_cancelled_while_it_recomputes_waits_for_the_pass_that_runs_it(
         "{:?}",
         log.quiescent
     );
+}
+
+/// With SGLang's `overlap_output_release` a pass's outputs leave 5 ms after
+/// the next batch is launched. The passes end at 2, 3 and 4, and their three
+/// outputs leave at 7, 8 and 9, the last one 5 ms after its own pass because
+/// nothing runs next. A cancellation drops the outputs still held, and only a
+/// pass in flight delays quiescence.
+#[rstest::rstest]
+#[case::inside_the_last_pass(3.5, 4.0, 0)]
+#[case::every_output_held(5.0, 5.0, 0)]
+#[case::one_output_delivered(7.5, 7.5, 1)]
+fn a_cancellation_drops_the_outputs_the_sglang_overlap_loop_holds(
+    #[case] cancel_at_ms: f64,
+    #[case] quiescent_ms: f64,
+    #[case] delivered: usize,
+) {
+    let run = |cancel_at_ms: Option<f64>| {
+        let replay = spec_with(Backend::Sglang, false, 1, 2.0, |rank| {
+            // MTP that accepts no draft: one token per decode pass.
+            rank.aic_nextn = Some(1);
+            rank.aic_nextn_accept_rates = Some("0.0".to_string());
+            rank.sglang.overlap_output_release = Some(SglangOverlapOutputReleaseConfig {
+                result_processing_ms: 5.0,
+                decode_result_processing_ms: None,
+                disable_consecutive_prefill_overlap: false,
+            });
+        });
+        let mut source = Canceller::default().submit(0.0, direct_request(1, 3, None));
+        if let Some(at_ms) = cancel_at_ms {
+            source = source.cancel(at_ms, [1]);
+        }
+        let log = source.log();
+        run_external(replay, source).unwrap();
+        log.take()
+    };
+    let outputs = [(1, 7.0), (1, 8.0), (1, 9.0)];
+    assert_eq!(run(None).tokens, outputs);
+
+    let log = run(Some(cancel_at_ms));
+    assert_eq!(log.tokens, outputs[..delivered]);
+    assert_eq!(
+        log.terminals,
+        [(1, cancel_at_ms, ReplayTerminalStatus::Canceled)]
+    );
+    assert_eq!(log.quiescent, [(1, quiescent_ms)]);
 }

@@ -147,25 +147,24 @@ pub trait ReplayWorkloadSource {
     /// client-visible terminal is ignored, as a client's abort can race a
     /// completion. Any other ends at `now_ms` with
     /// `on_causal_terminal(.., ReplayTerminalStatus::Canceled)` and reports no
-    /// further `on_output_token`, including the output of a pass that had
-    /// committed it; `on_quiescent` follows at once, or at that pass's
-    /// completion boundary. Under SGLang's `host_loop` it can come later
-    /// still: at the completion boundary of the pass that observes the last
-    /// forward which ran the request or, for a request cancelled while it
-    /// runs, the forward in flight at the cancellation, which keeps the
-    /// request's KV. On a disaggregated topology it also waits for the
-    /// cancelled handoff's cleanup, which a prefill or decode worker inside
-    /// a pass delays until that pass ends; that pass reports nothing for the
-    /// request. A prefill forward that still crosses later pipeline stages
-    /// does not delay it.
+    /// further `on_output_token`, including the output of a pass in flight;
+    /// `on_quiescent` follows at once, or at the completion boundary of the pass
+    /// in flight that runs it. Under SGLang's `host_loop` it can come later still:
+    /// at the completion boundary of the pass that observes the last forward which
+    /// ran the request or, for a request cancelled while it runs, the forward in
+    /// flight at the cancellation, which keeps the request's KV. On a
+    /// disaggregated topology it also waits for the cancelled handoff's cleanup,
+    /// which a prefill or decode worker inside a pass delays until that pass ends;
+    /// that pass reports nothing for the request. A prefill forward that still
+    /// crosses later pipeline stages does not delay it.
     ///
-    /// Like the step's requests, its cancellations take effect after the
-    /// engine events due at this instant, so an output or a terminal the
-    /// engine delivers at `now_ms` comes first. With vLLM's `launch` the
-    /// outputs of a pass that ends at `now_ms` have not left yet and are
-    /// dropped. A request may be submitted and cancelled in one step. A run
-    /// with an encoder pool supports no cancellation and fails at the first
-    /// one, whatever the request's state.
+    /// Like the step's requests, its cancellations take effect after the engine
+    /// events due at this instant, so an output or a terminal the engine delivers
+    /// at `now_ms` comes first. With vLLM's `launch` or SGLang's
+    /// `overlap_output_release` a pass's outputs leave after it ends; those that
+    /// have not left yet are dropped. A request may be submitted and cancelled in
+    /// one step. A run with an encoder pool supports no cancellation and fails at
+    /// the first one, whatever the request's state.
     fn pop_cancellations(&mut self, _now_ms: f64) -> Result<Vec<Uuid>> {
         Ok(Vec::new())
     }
