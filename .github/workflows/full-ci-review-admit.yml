@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Full CI review admission
+
+on:
+  schedule:
+    # GitHub has no trigger for a resolved review conversation, and a review
+    # event would run pull request code. A short sweep covers both.
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+# This workflow runs from the default branch and never checks out pull request
+# code. It only reruns Full CI attempts that the review gate held.
+permissions: {}
+
+concurrency:
+  group: full-ci-review-admit
+  cancel-in-progress: false
+
+jobs:
+  rerun-held:
+    name: Rerun Full CI held for review
+    # A scheduled run always uses the default branch. Refuse a manual run from any other ref.
+    if: github.event_name == 'schedule' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: Rerun held attempts whose pull request has settled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/review_gate.py admit

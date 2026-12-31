@@ -2781,6 +2781,7 @@ def test_full_ci_aggregate_accepts_only_explicit_na_results() -> None:
     results = {
         "verify-target": "success",
         "select-full-ci": "success",
+        "review-gate": "success",
         "fast-ci": "success",
         "python-compliance": "success",
         "license-crate-inventory": "success",
@@ -2813,6 +2814,7 @@ def test_full_ci_aggregate_requires_the_data_job_exactly_when_a_reader_is_select
     results = {
         "verify-target": "success",
         "select-full-ci": "success",
+        "review-gate": "success",
         "fast-ci": "success",
         "python-compliance": "success",
         "license-crate-inventory": "success",
@@ -2918,6 +2920,7 @@ def test_full_ci_aggregate_rejects_missing_selection_output() -> None:
     results = {
         "verify-target": "success",
         "select-full-ci": "success",
+        "review-gate": "success",
         "fast-ci": "success",
         "python-compliance": "success",
         "license-crate-inventory": "success",
@@ -2936,6 +2939,7 @@ def test_full_ci_aggregate_rejects_missing_dependency() -> None:
     results = {
         "verify-target": "success",
         "select-full-ci": "success",
+        "review-gate": "success",
         "fast-ci": "success",
         "python-compliance": "success",
         "license-crate-inventory": "success",
@@ -3779,6 +3783,7 @@ def test_full_ci_aggregate_accepts_the_superseded_main_scope(tmp_path: Path) -> 
     results = {
         "verify-target": "success",
         "select-full-ci": "success",
+        "review-gate": "success",
         "fast-ci": "success",
         "python-compliance": "success",
         "license-crate-inventory": "success",
