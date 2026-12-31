@@ -1649,7 +1649,7 @@ initialized KV capacity. Estimate the formal point count from the formal samplin
 formal run. Allow about 2 seconds per formal point when measuring power.
 
 `validate-fpm` reads local timing tables with schema 6, 7, or 8. The native replay loader supports all three.
-Published FPM library staging supports schema 6 or 7. For the replayed cell, `context_extent` reports the longest
+Published FPM library staging supports schema 6, 7, or 8. For the replayed cell, `context_extent` reports the longest
 context measured for one request. The report matches the deployment system, backend, version, and native cell
 identity, including its execution suffix. Guided onboarding has no DCP field, so the report excludes rows with a
 non-null `dcp` value.
