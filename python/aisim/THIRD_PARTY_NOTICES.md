@@ -3835,6 +3835,49 @@ https://github.com/ai-dynamo/aiconfigurator/blob/bff1492d4f668232b9dd411f9b28d84
 Modified for AISim's current layout and contracts; source links are
 preserved beside the adapted content.
 
+## Dynamo vLLM self-benchmark in the AISim vLLM self-benchmark producer
+
+The following files are modified copies of parts of NVIDIA Dynamo's vLLM self-benchmark at the
+revision below. Runtime files, under `collector/fpm_forward/runtime/`:
+
+- `vllmbench_grid.py` and `vllmbench_record.py` from
+  `components/src/dynamo/vllm/instrumented_scheduler.py`
+
+Tests, under `tests/unit/collector/`:
+
+- `test_fpm_vllmbench_grid.py` from
+  `components/src/dynamo/vllm/tests/test_vllm_instrumented_scheduler.py`
+
+Changes: parts of the scheduler class `InstrumentedScheduler` are turned into modules of functions.
+The planning of the points (`vllmbench_grid.py`) works on recorded inputs, counts the requests of one
+length and records the answers of the engine's split rule, and it moves no coordinate later. The step
+record (`vllmbench_record.py`) has the form of AISim's self-benchmark result, holds the GPU times beside
+the host-clock times and is checked row by row. An uneven split of a point is no longer measured. The
+tests of the removed parts are dropped, and tests of these changes are added. Source lines are
+re-wrapped to AISim's line length.
+
+One further runtime file re-uses parts of the same source at the revision below, as its file header
+records: `vllmbench_rules.py` (the test for expert layers with its four keys, the words of the skip
+reasons, the choice between a real and a synthetic prefill prefix and the capture size of a point).
+
+Source: https://github.com/ai-dynamo/dynamo/tree/77723136624bbcb3270725443f9026dcd6f45d27
+
+Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. Licensed under
+Apache-2.0; the license text is included in the repository and Python distribution. Upstream license:
+https://github.com/ai-dynamo/dynamo/blob/77723136624bbcb3270725443f9026dcd6f45d27/LICENSE. No upstream
+root NOTICE file exists.
+
+vLLM is not vendored and is not a dependency of AISim: the runtime files run inside a vLLM container,
+where vLLM is already installed.
+`collector/fpm_forward/runtime/vllmbench_timing.py` and
+`tests/unit/collector/test_fpm_vllmbench_timing.py` follow, as their file headers record, the record
+fields, the delivery rules of the iteration records and the conditions of the timing gate of vLLM
+v0.35.0 at https://github.com/vllm-project/vllm/tree/4cc0dd4cb95e7cbe783e2532778520cfda95b914.
+`collector/fpm_forward/runtime/vllmbench_rules.py` follows the same revision in the names and values of
+its engine options and engine variables and in how a list of capture sizes is cut.
+Copyright contributors to the vLLM project. Licensed under the Apache License, Version 2.0:
+https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/LICENSE
+
 ## vLLM `nemotron_shortcut` model description
 
 `python/aisim/src/aisim_core/sdk/nemotron_shortcut.py` and
