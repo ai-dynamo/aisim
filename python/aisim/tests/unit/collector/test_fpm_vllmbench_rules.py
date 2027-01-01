@@ -11,6 +11,7 @@ every time in them was typed in to exercise the checks and was never measured. T
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import os
@@ -826,6 +827,15 @@ def test_an_unknown_option_and_the_options_of_another_backend_are_refused_by_nam
 def test_the_rules_that_join_two_fields(refused, accepted, text):
     assert text in rules.option_problem(vllm_request("decode", **refused))
     assert rules.option_problem(vllm_request("decode", **accepted)) is None
+
+
+def test_the_classes_of_the_observers_are_defined_in_the_files_the_collector_stages():
+    assert set(rules.OBSERVERS) == {"execution", "memory"}
+    for worker, scheduler in rules.OBSERVERS.values():
+        for path in (worker, scheduler):
+            module, name = path.split(".")
+            tree = ast.parse((RUNTIME / f"{module}.py").read_text(encoding="utf-8"))
+            assert name in {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
 
 
 # ---------------------------------------------------------------------------------------------------------------

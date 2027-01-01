@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import vllmbench_record as record
+from collector.fpm_forward.runtime import vllmbench_reports as reports
 
 from .test_fpm_selfbench_contract import rank_result, request_document
 
@@ -241,6 +242,17 @@ def test_the_rows_hold_what_a_row_must_hold(phase, gpu):
     ]
     contract.validate_result(payload)
     assert record.measurements_of([payload]) == rows
+
+
+@pytest.mark.parametrize("phase", PHASES)
+def test_the_rows_reach_the_launcher_unchanged(phase, tmp_path):
+    rows = _measurements(phase)
+    writer = reports.ReportWriter(str(tmp_path), "run-0001", 0)
+    for row in rows:
+        writer.write("measured", row)
+    writer.close()
+    found = reports.ReportReader(str(tmp_path), "run-0001", 1).poll()
+    assert [{key: report[key] for key in reports.REPORT_KEYS["measured"]} for report in found] == rows
 
 
 def test_the_admission_pass_of_a_recorded_decode_point_is_no_measurement():

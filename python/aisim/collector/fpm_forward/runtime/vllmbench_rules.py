@@ -743,7 +743,7 @@ def fact_checks(request: Any, engine: Any) -> list[dict[str, Any]]:
         requested, resolved = target["model"]["has_expert_layers"], model["has_expert_layers"]
         rows.append(_equal("model.has_expert_layers", requested, resolved, detail))
     if "argument" in kv_cache and asked["kv_cache_dtype"] != "auto":
-        detail = "vLLM keeps its KV cache in another dtype than the label of the cell says"
+        detail = "vLLM was given another KV cache dtype than the label of the cell"
         rows.append(_equal("kv_cache.argument", asked["kv_cache_dtype"], kv_cache["argument"], detail))
     if "prefix_cache" in kv_cache:
         detail = "the state of vLLM's prefix cache differs from the request"
