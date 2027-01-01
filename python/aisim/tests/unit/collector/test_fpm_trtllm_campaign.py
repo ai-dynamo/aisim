@@ -25,7 +25,7 @@ pytestmark = pytest.mark.unit
 
 def _plan():
     options = replace(
-        FPMCollectionOptions.from_args(_parser().parse_args(["--fpm-max-gpus", "2"])),
+        FPMCollectionOptions.from_args(_parser().parse_args(["--backend", "trtllm", "--fpm-max-gpus", "2"])),
         measure_power=True,
         benchmark_points_json=canonical_json({"schema_version": 1, **{key: [point] for key, point in POINTS.items()}}),
         benchmark_points_sha256="grid",

@@ -2589,6 +2589,7 @@ def test_model_config_content_changes_the_frozen_plan_hash(monkeypatch, tmp_path
     assert first_plan.sha256 == same_content_plan.sha256
 
 
+@pytest.mark.usefixtures("dynamo_vllm_producer")
 @pytest.mark.parametrize(
     ("backend", "is_moe", "declaration", "expected"),
     [
@@ -4708,6 +4709,7 @@ def test_explicit_eager_collection_admission():
     assert str(error.value) == "explicit eager FPM collection is currently qualified only for DeepSeek V4.1"
 
 
+@pytest.mark.usefixtures("dynamo_vllm_producer")
 def test_glm_plan_accepts_graph_timing_and_refuses_eager(tmp_path):
     from collector.fpm_forward.config import _freeze_benchmark_points
 

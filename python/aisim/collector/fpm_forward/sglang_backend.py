@@ -713,12 +713,12 @@ class SglangBackend:
             if given:
                 raise ValueError(f"{flag} is a vLLM engine setting and is not supported with --backend sglang")
         # Deviation note (power is measured for two points of one layout, and only when asked for).
-        # What differs: a vLLM plan measures the GPU power of each point by default (--fpm-measure-power, Dynamo's
-        # --benchmark-power-window-s). An SGLang plan measures none unless the option is given (``power_by_default``
-        # above), and with the option it must be a plan without graphs and with a points file, of a dense model
-        # on two GPUs at one release (``check_plan`` holds the model, the layout and the release). The launcher
-        # measures the power window of two points of that file and reports the window of every other point
-        # as unavailable, so those rows carry a latency and no power.
+        # What differs: a plan of Dynamo's vLLM worker measures the GPU power of each point by default
+        # (--fpm-measure-power, Dynamo's --benchmark-power-window-s). An SGLang plan measures none unless the option is
+        # given (``power_by_default`` above), and with the option it must be a plan without graphs and with a points
+        # file, of a dense model on two GPUs at one release (``check_plan`` holds the model, the layout and the
+        # release). The launcher measures the power window of two points of that file and reports the window of every
+        # other point as unavailable, so those rows carry a latency and no power.
         # Direction of the error: none in a table. A row carries the power the launcher measured or none.
         # Why refused and not ignored outside that scope: a plan that held measure_power would say its rows
         # carry power when they carry none.

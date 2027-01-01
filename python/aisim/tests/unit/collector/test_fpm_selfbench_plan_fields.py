@@ -375,7 +375,7 @@ def test_engine_options_are_one_mapping_whatever_the_order_they_are_given_in():
     assert made == _made("--fpm-engine-option", "a=two", "--fpm-engine-option", "b=1")
     assert made != _made("--fpm-engine-option", "a=two")
     # A caller may give one entry as text, or a list of them.
-    one = FPMCollectionOptions.from_args(argparse.Namespace(fpm_max_gpus=2, fpm_engine_option="a=two"))
+    one = FPMCollectionOptions.from_args(argparse.Namespace(backend="vllm", fpm_max_gpus=2, fpm_engine_option="a=two"))
     assert one == _made("--fpm-engine-option", "a=two")
 
 

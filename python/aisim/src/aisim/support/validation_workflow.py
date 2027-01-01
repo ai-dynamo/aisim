@@ -22,6 +22,7 @@ from pydantic import Field, model_validator
 
 from aisim.config.common import StrictModel, load_yaml
 
+from .collection_readiness import measured_as_requested
 from .plan import check_plan, request_id
 from .schema import SupportRequest
 
@@ -225,6 +226,9 @@ def _collection_source(request: SupportRequest, root: Path) -> tuple[Any, Path, 
         or plan.options.warmup_iterations != (FPM_WARMUP_ITERATIONS if warmup is None else warmup)
     ):
         raise ValueError("source collection runtime limits differ from the reviewed onboarding settings")
+    if not measured_as_requested(request, plan):
+        # The repeats and the hold-out run on the plan of the campaign, and the report qualifies the request.
+        raise ValueError("source collection was measured by another vLLM producer or clock than the request asks for")
     deployment = request.profile_deployment()
     if {cell.workload_kind for cell in plan.cells} != set(request.collection_phases):
         raise ValueError(

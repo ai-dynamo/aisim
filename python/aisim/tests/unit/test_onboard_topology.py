@@ -25,6 +25,8 @@ pytestmark = [
     pytest.mark.unit,
     # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
     pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
+    # These tests exercise the cells of Dynamo's vLLM worker.
+    pytest.mark.usefixtures("dynamo_vllm_producer"),
 ]
 
 # Original synthetic decoder geometries, not downloaded checkpoints or measurements.
@@ -69,6 +71,9 @@ _OPTIONS = {
     "ttft_ms": 1000,
     "tpot_ms": 100,
     "seed": 123,
+    # These profiles are collected by Dynamo's vLLM worker. The request names it, so that the collector command the
+    # plan records runs that worker in a child process too.
+    "vllm_producer": "dynamo",
 }
 
 

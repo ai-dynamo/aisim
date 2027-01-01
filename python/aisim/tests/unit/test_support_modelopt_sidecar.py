@@ -30,6 +30,7 @@ def _snapshot(tmp_path):
     return tmp_path / "config.json"
 
 
+@pytest.mark.usefixtures("dynamo_vllm_producer")
 @pytest.mark.parametrize(
     "algorithm,kv,gemm,moe", [("FP8", "FP8", "fp8_static", "fp8"), ("NVFP4", "none", "nvfp4", "nvfp4")]
 )

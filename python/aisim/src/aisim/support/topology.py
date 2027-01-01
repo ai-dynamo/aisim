@@ -17,6 +17,8 @@ from typing import Any, Literal
 
 import yaml
 
+from aisim.fpm_contract import FPM_DYNAMO_PRODUCER_IMAGE
+
 from .config_profile import (
     ModelConfig,
     ProfileDraft,
@@ -25,6 +27,7 @@ from .config_profile import (
     packaged_hardware_path,
     validate_overrides,
 )
+from .producer import LAUNCHER_ONE_NODE
 from .schema import SupportRequest
 
 _NON_KV_BYTES = ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes")
@@ -148,7 +151,12 @@ def _bandwidth(value: Any, field: str) -> int | float:
 
 
 def _hardware_envelope(
-    system: str, interconnect: str, memory_fraction: float, *, system_spec: str | None = None
+    system: str,
+    interconnect: str,
+    memory_fraction: float,
+    *,
+    system_spec: str | None = None,
+    one_node: bool = False,
 ) -> HardwareEnvelope:
     if system_spec is None:
         path = packaged_hardware_path(system)
@@ -190,7 +198,8 @@ def _hardware_envelope(
         _integer(value, f"misc.nccl_mem[{tp}]", minimum=0)
     fabric = interconnect.lower().replace(" ", "").replace("-", "")
     nvlink = fabric in {"nvlink", "nvswitch", "nvlink/nvswitch", "nvlink+nvswitch", "nvlinknvswitch"}
-    use_rack = rack_width is not None and inter_bw >= intra_bw and nvlink
+    rack_fabric = rack_width is not None and inter_bw >= intra_bw and nvlink
+    use_rack = rack_fabric and not one_node
     domain, domain_width = "node", node_width
     assumption = (
         "Use the packaged node width as the fast domain; this is hardware architecture, not available GPU capacity."
@@ -209,6 +218,11 @@ def _hardware_envelope(
         assumption += (
             f" Declared fabric {interconnect!r} does not establish the packaged NVLink/NVSwitch rack; "
             "fabric compatibility is unverified. Explicit wider topology choices remain available."
+        )
+    elif rack_fabric:
+        assumption += (
+            f" {LAUNCHER_ONE_NODE}; a topology of several nodes needs --vllm-producer dynamo and "
+            f"{FPM_DYNAMO_PRODUCER_IMAGE}."
         )
     return HardwareEnvelope(
         system=system,
@@ -369,6 +383,8 @@ def suggest_topologies(
         request.identity.interconnect,
         request.collection.memory_fraction,
         system_spec=request.system_spec,
+        # AISim's launcher collects on one node. A caller-supplied system has a launcher of its own.
+        one_node=request.collection.producer == "aisim" and request.system_spec is None,
     )
     candidates = []
     rejected = []

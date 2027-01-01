@@ -41,13 +41,13 @@ FPM_SLURM_CPU_BIND = "cores"
 # The producer of a vLLM cell. "aisim" starts runtime/vllmbench_launcher.py in a stock vLLM image, without a Dynamo
 # worker and without etcd, and its cells run through the self-benchmark contract. "dynamo" starts Dynamo's vLLM
 # worker (python3 -m dynamo.vllm --benchmark-mode) in a Dynamo image; it is the only producer of plans that were
-# written before the option existed.
+# written before the option existed. The names are those of aisim.fpm_contract, which onboarding reads as well (a
+# test compares them); they stand here again because this module loads without the package. Which of the two a new
+# campaign takes is decided there alone (``default_vllm_producer``).
 VLLM_PRODUCER_AISIM = "aisim"
 VLLM_PRODUCER_DYNAMO = "dynamo"
 VLLM_PRODUCERS = (VLLM_PRODUCER_AISIM, VLLM_PRODUCER_DYNAMO)
 VLLM_PRODUCER_OPTION = "--fpm-vllm-producer"
-# The producer of a new vLLM campaign whose command names none (``resolve_vllm_producer``).
-DEFAULT_VLLM_PRODUCER = VLLM_PRODUCER_DYNAMO
 # How a text names each producer to the operator who has to choose it.
 USE_AISIM_PRODUCER = f"{VLLM_PRODUCER_OPTION} {VLLM_PRODUCER_AISIM}"
 USE_DYNAMO_PRODUCER = f"{VLLM_PRODUCER_OPTION} {VLLM_PRODUCER_DYNAMO}"
@@ -71,6 +71,13 @@ TIMING_SOURCE_CUDA_EVENT = "cuda-event"
 TIMING_SOURCE_HOST = "host"
 TIMING_SOURCES = (TIMING_SOURCE_AUTO, TIMING_SOURCE_CUDA_EVENT, TIMING_SOURCE_HOST)
 TIMING_SOURCE_OPTION = "--fpm-timing-source"
+
+
+def default_vllm_producer() -> str:
+    """The producer of a new vLLM campaign whose command names none, read when it is asked for."""
+    from aisim import fpm_contract
+
+    return fpm_contract.FPM_DEFAULT_VLLM_PRODUCER
 
 
 def derived_timing_source(vllm_version: str | None) -> str:
@@ -145,10 +152,10 @@ def resolve_vllm_producer(
                 "producer %r; give %s to name the producer of the campaign.",
                 _checkpoint_path(checkpoint_dir, smoke),
                 artifact_root,
-                DEFAULT_VLLM_PRODUCER,
+                default_vllm_producer(),
                 VLLM_PRODUCER_OPTION,
             )
-    return DEFAULT_VLLM_PRODUCER
+    return default_vllm_producer()
 
 
 def resolve_slurm_cpu_policy(
@@ -1575,6 +1582,8 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
             f"vLLM: DeepSeek-V4.1 only, with {USE_DYNAMO_PRODUCER}."
         ),
     )
+    # collect.py builds this parser for an operator collection as well, in images without the aisim package. So the
+    # text holds the word of the default and does not ask ``default_vllm_producer`` (a test compares the two).
     group.add_argument(
         VLLM_PRODUCER_OPTION,
         choices=VLLM_PRODUCERS,
@@ -1585,7 +1594,7 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
             f"power and runs no instrumentation bundle. dynamo starts Dynamo's vLLM worker, needs "
             f"{DYNAMO_PRODUCER_IMAGE}, and is the producer for power, runtime instrumentation, the GLM-5.3-Flash and "
             "DeepSeek-V4.1 adapters, Kimi K3.1 and a cell of several nodes. "
-            f"A new campaign takes {DEFAULT_VLLM_PRODUCER}; --resume keeps the producer of the campaign it resumes. "
+            f"A new campaign takes {VLLM_PRODUCER_AISIM}; --resume keeps the producer of the campaign it resumes. "
             "Only for --backend vllm."
         ),
     )
@@ -1989,7 +1998,10 @@ def add_fpm_generator_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument(
         "--fpm-runtime-backend-version",
         default=None,
-        help="Observed backend package version, separate from the profile's custom data label.",
+        help=(
+            "Observed backend package version, separate from the profile's custom data label; required for SGLang "
+            "and for AISim's vLLM launcher (the default vLLM producer)."
+        ),
     )
     group.add_argument("--namespace", default=None)
     group.add_argument("--model-cache", default=None, metavar="NAME[:MOUNT[:SUBPATH]]")

@@ -36,7 +36,6 @@ from collector.fpm_forward import (
 from collector.fpm_forward.config import (
     POINT_SOURCE_AISIM_VLLM,
     POINT_SOURCE_DYNAMO,
-    FPMCollectionOptions,
     with_kv_warmup_defaults,
 )
 from collector.fpm_forward.selfbench_api import READER_READINESS
@@ -253,14 +252,9 @@ class _World:
         (pod / runner.POINTS_RECEIPT_FILENAME).write_text(json.dumps(receipt))
 
 
-class _OfAisimsLauncher:
-    """The options of a command line with ``--fpm-vllm-producer aisim``. The onboarding request of ``quality_case``
-    asks for power, which the command says by leaving out ``--no-fpm-measure-power``; for this producer that is off."""
-
-    @staticmethod
-    def from_args(args) -> FPMCollectionOptions:
-        args.fpm_vllm_producer, args.fpm_measure_power = "aisim", True
-        return FPMCollectionOptions.from_args(args)
+# A release whose cells are timed on the clock of the world: the collector derives the clock from it. The observers of
+# the workers are audited for both.
+_RELEASES = {"gpu": "0.35.0", "host": "0.33.0"}
 
 
 @pytest.fixture
@@ -272,11 +266,8 @@ def world(monkeypatch, request) -> _World:
     found = _World()
     getattr(request, "param", lambda _world: None)(found)
     monkeypatch.setitem(BACKENDS, "vllm", _Observed())
-    # The guided route names no producer yet, so the option is given to the collector command that it writes.
-    monkeypatch.setattr(of_dynamo, "FPMCollectionOptions", _OfAisimsLauncher)
-    # The release of ``quality_case`` has no GPU iteration timing. The plan freezes the clock of the world for it.
-    clocks = {"gpu": "cuda-event", "host": "host"}
-    monkeypatch.setattr(config, "derived_timing_source", lambda _version: clocks[found.clock])
+    monkeypatch.setattr(of_dynamo, "_COLLECTION", {"vllm_producer": "aisim"})
+    monkeypatch.setattr(of_dynamo, "_RUNTIME_VERSION", _RELEASES[found.clock])
     monkeypatch.setattr(of_dynamo, "_synthetic_campaign", found.write)
     monkeypatch.setattr(repeatability, "_cell_runner", lambda *_args: SimpleNamespace(cleanup=lambda: None))
     return found
@@ -318,7 +309,8 @@ def test_the_guided_check_reads_a_cell_from_its_results_and_from_its_workers(cas
     report = _read(case)
 
     assert report["ready_for_full_collection"], report["blockers"]
-    assert told and set(told) == {("manifest", True)}
+    # AISim's launcher measures no power, so the plan of its request measures none.
+    assert told and set(told) == {("manifest", False)}
     ranks = case["plan"].cells[0].topology.dp
     for phase, native, diagnostic in (
         ("prefill", {"not_applicable": 10, "real_prefix": 40}, {"not_applicable": 10, "real_prefix": 40}),
@@ -382,7 +374,11 @@ def test_the_diagnostics_take_a_file_of_any_shape(case, edit, kvwarm, counts):
     assert diagnostic["regime_counts"] == ({"invalid": 1, "not_applicable": 1} if counts is None else counts)
 
 
-EXPLICIT = {"cudagraph_capture_sizes": CAPTURES, "max_cudagraph_capture_size": 16}
+def _explicit(sizes: list[int]) -> dict:
+    return {"cudagraph_capture_sizes": sizes, "max_cudagraph_capture_size": sizes[-1]}
+
+
+EXPLICIT = _explicit(CAPTURES)
 
 
 def _asked(world: _World) -> None:
@@ -404,8 +400,37 @@ def _observed_other_captures(world: _World) -> None:
     world.edit_worker = lambda _launch, worker: _capture(worker, [1, 2, 4, 16])
 
 
+LISTED = [1, 2, 4, 128]
+
+
+def _added(size: int):
+    def prepare(world: _World) -> None:
+        world.flags = ("--compilation-config", json.dumps(_explicit(LISTED)))
+        world.graph |= {"capture_sizes": sorted([*LISTED, size]), "max_capture_size": 128}
+        # A worker takes both records from one configuration, in which vLLM has added the size.
+        world.edit_worker = lambda _launch, worker: worker["resolved_config"].update(
+            compilation_config=dict(worker["graph_config"])
+        )
+
+    return prepare
+
+
 def _capture(worker: dict, sizes: list[int]) -> None:
     worker["graph_config"]["cudagraph_capture_sizes"] = sizes
+
+
+def _graph_blockers(case, sizes: list[int]) -> str:
+    options = dataclasses.replace(
+        case["plan"].options,
+        worker_type="prefill",
+        cudagraph_capture_sizes=tuple(sizes),
+        max_cudagraph_capture_size=sizes[-1],
+    )
+    plan = dataclasses.replace(case["plan"], options=options)
+    assert plan.options.compilation_config == _explicit(sizes)
+    cell = next(cell for cell in plan.cells if cell.workload_kind == "prefill")
+    entry = json.loads(case["checkpoint"].read_text())["cells"][cell.cell_id]
+    return " | ".join(_cell_report(plan, cell, case["campaign"], entry)["blockers"])
 
 
 @pytest.mark.parametrize(
@@ -420,23 +445,24 @@ def _capture(worker: dict, sizes: list[int]) -> None:
     ids=["as reviewed", "arguments", "native graph", "worker"],
 )
 def test_the_explicit_graph_configuration_is_held_to_the_arguments_and_the_graphs_of_the_engine(case, changed):
-    options = dataclasses.replace(
-        case["plan"].options,
-        worker_type="prefill",
-        cudagraph_capture_sizes=tuple(CAPTURES),
-        max_cudagraph_capture_size=16,
-    )
-    plan = dataclasses.replace(case["plan"], options=options)
-    assert plan.options.compilation_config == EXPLICIT
-    cell = next(cell for cell in plan.cells if cell.workload_kind == "prefill")
-    entry = json.loads(case["checkpoint"].read_text())["cells"][cell.cell_id]
-
-    blockers = " | ".join(_cell_report(plan, cell, case["campaign"], entry)["blockers"])
+    blockers = _graph_blockers(case, CAPTURES)
 
     assert ("saved serving launch does not preserve" in blockers) is (changed == "arguments")
     assert ("native prefill graph configuration differs" in blockers) is (changed == "native graph")
     assert ("observed prefill graph configuration differs" in blockers) is (changed == "worker")
     assert bool(blockers) is (changed is not None)
+
+
+@pytest.mark.parametrize(
+    ("world", "accepted"), [(_added(64), True), (_added(32), False)], indirect=["world"], ids=["limit", "other size"]
+)
+def test_the_size_that_vllm_adds_for_its_sequence_limit_is_no_other_graph_configuration(case, accepted):
+    # The limit of the engine is 64 sequences, and the reviewed list goes from 4 to 128.
+    blockers = _graph_blockers(case, LISTED)
+
+    assert ("native prefill graph configuration differs" in blockers) is not accepted
+    assert ("observed prefill graph configuration differs" in blockers) is not accepted
+    assert bool(blockers) is not accepted
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -474,6 +500,17 @@ def test_the_guided_validation_passes_from_end_to_end_and_names_the_time_it_comp
         assert all(f"rank_{time}s" in item and f"{other}_seconds" not in item for item in point["observations"])
 
 
+def test_a_campaign_on_another_clock_than_the_request_plans_is_not_its_evidence(case, monkeypatch, capsys):
+    # The request names no clock. Its campaign was planned on the clock that the collector derives, and then another
+    # one is derived for the same release.
+    assert case["request"].collection.timing_source is None and _read(case)["ready_for_full_collection"]
+    monkeypatch.setattr(config, "derived_timing_source", lambda _version: "host")
+
+    assert "saved collection differs from the reviewed onboarding request" in " ".join(_read(case)["blockers"])
+    with pytest.raises(ValueError, match="measured by another vLLM producer or clock than the request asks for"):
+        workflow._collection_source(case["request"], case["root"])
+
+
 def test_the_hold_out_and_the_bounded_repeat_take_the_expected_graph_from_the_evidence(case, tmp_path):
     policy = tmp_path / "policy.json"
     policy.write_text(json.dumps({"repeatability": {"comparison_mode": "bounded"}}))
@@ -482,7 +519,7 @@ def test_the_hold_out_and_the_bounded_repeat_take_the_expected_graph_from_the_ev
     told.clear()
     assert cli.main([*case["args"], "--policy", str(policy)]) == 0
 
-    assert told and set(told) == {("manifest", True)}
+    assert told and set(told) == {("manifest", False)}
     holdout = json.loads((case["output"] / "holdout" / "interpolation-validation.json").read_text())
     boundaries = holdout["capture_boundaries"]
     assert (boundaries["status"], boundaries["issues"]) == ("assessed", [])

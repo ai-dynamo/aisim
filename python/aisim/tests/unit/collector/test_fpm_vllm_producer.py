@@ -39,6 +39,10 @@ from collector.fpm_forward.runtime_memory import saved_plan_identity, validate_s
 from collector.fpm_forward.selfbench_api import Launch
 from collector.fpm_forward.selfbench_registry import BACKENDS, plan_backend
 
+from aisim import fpm_contract
+from aisim.support.fpm import execution_command
+from aisim.support.schema import CollectionSpec
+
 from .test_fpm_profile_collection import _plan as _profile_plan
 from .test_fpm_profile_collection import hardware_profile  # noqa: F401
 from .test_fpm_selfbench_routing import _Stub
@@ -130,7 +134,7 @@ def _argv(tmp_path: Path, *extra: str, system: str = SYSTEM, gpus: tuple[str, ..
     ("arguments", "producer"),
     [
         ({}, "dynamo"),
-        ({"backend": "vllm"}, config.DEFAULT_VLLM_PRODUCER),
+        ({"backend": "vllm"}, "aisim"),
         ({"backend": "vllm", **AISIM}, "aisim"),
         ({"backend": "vllm", **DYNAMO}, "dynamo"),
         # A producer that is asked for is taken, also by options that are built without a backend.
@@ -151,7 +155,7 @@ def test_the_producer_of_the_options(arguments, producer):
 
 @pytest.mark.parametrize("default", ["aisim", "dynamo"])
 def test_only_a_vllm_command_line_takes_the_default_producer(monkeypatch, default):
-    monkeypatch.setattr(config, "DEFAULT_VLLM_PRODUCER", default)
+    monkeypatch.setattr(fpm_contract, "FPM_DEFAULT_VLLM_PRODUCER", default)
 
     assert _options().vllm_producer == default
     # The TRT-LLM pilot compares its options with options that are built without a backend (trtllm_plan.build_plan).
@@ -188,6 +192,34 @@ def test_the_words_of_the_two_options():
     assert (actions["fpm_vllm_producer"].default, actions["fpm_timing_source"].default) == (None, None)
 
 
+def test_the_collector_and_onboarding_name_the_producers_with_the_same_words():
+    # config.py loads without the package, so it holds the words a second time.
+    assert config.VLLM_PRODUCER_OPTION == fpm_contract.FPM_VLLM_PRODUCER_OPTION == "--fpm-vllm-producer"
+    assert config.VLLM_PRODUCERS == fpm_contract.FPM_VLLM_PRODUCERS == ("aisim", "dynamo")
+    assert (config.VLLM_PRODUCER_AISIM, config.VLLM_PRODUCER_DYNAMO) == (
+        fpm_contract.FPM_VLLM_PRODUCER_AISIM,
+        fpm_contract.FPM_VLLM_PRODUCER_DYNAMO,
+    )
+    assert config.DYNAMO_PRODUCER_IMAGE == fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE
+    assert fpm_contract.FPM_DEFAULT_VLLM_PRODUCER == "aisim"
+
+
+@pytest.mark.parametrize("default", ["aisim", "dynamo"])
+def test_the_collector_and_onboarding_read_the_default_when_they_need_it(tmp_path, monkeypatch, default):
+    monkeypatch.setattr(fpm_contract, "FPM_DEFAULT_VLLM_PRODUCER", default)
+
+    def producer(command: list[str]) -> str:
+        return FPMCollectionOptions.from_args(cli._parser().parse_args(command)).vllm_producer
+
+    command = _argv(tmp_path)
+    assert producer(command) == config.default_vllm_producer() == default
+    # A request that was saved without a producer is Dynamo's. Its command says so whenever the default is another one.
+    saved = SimpleNamespace(collection=CollectionSpec())
+    onboarding = execution_command(saved, command)
+    assert producer(onboarding) == "dynamo"
+    assert (onboarding == command) is (default == "dynamo")
+
+
 def test_the_help_of_the_producer_option_says_what_dynamos_producer_needs_and_which_one_is_the_default():
     # Without white space: the help formatter may break a line inside an option name.
     text = "".join(cli._parser().format_help().split())
@@ -197,7 +229,7 @@ def test_the_help_of_the_producer_option_says_what_dynamos_producer_needs_and_wh
 
     for needle in (
         "dynamo starts Dynamo's vLLM worker, needs a Dynamo vLLM runtime image whose worker has --benchmark-mode",
-        f"A new campaign takes {config.DEFAULT_VLLM_PRODUCER}; --resume keeps the producer",
+        f"A new campaign takes {fpm_contract.FPM_DEFAULT_VLLM_PRODUCER}; --resume keeps the producer",
     ):
         assert "".join(needle.split()) in paragraph
 
@@ -219,7 +251,7 @@ def test_the_command_line_carries_the_producer_and_the_clock_into_the_printed_pl
     assert "vllm_producer" not in dynamo["options"] and "timing_source" not in dynamo["options"]
     assert len({aisim["sha256"], host["sha256"], dynamo["sha256"]}) == 3
     assert "measure_power" not in aisim["options"] and dynamo["options"]["measure_power"] is True
-    assert printed() == (dynamo if config.DEFAULT_VLLM_PRODUCER == "dynamo" else aisim)
+    assert printed() == aisim
 
 
 @pytest.mark.parametrize("backend", ["sglang", "trtllm"])
@@ -296,7 +328,7 @@ def test_an_aisim_plan_names_no_dynamo_worker(tmp_path):
 
 def test_a_dynamo_plan_is_saved_without_any_of_the_new_keys(tmp_path, monkeypatch):
     explicit = _dynamo_plan(tmp_path)
-    monkeypatch.setattr(config, "DEFAULT_VLLM_PRODUCER", "dynamo")
+    monkeypatch.setattr(fpm_contract, "FPM_DEFAULT_VLLM_PRODUCER", "dynamo")
     by_default = _plan(tmp_path, options=_options())
     saved = explicit.to_dict()
 
@@ -753,7 +785,7 @@ def _archive(root: Path, plan, *, smoke: bool = False) -> dict[str, str]:
 @pytest.mark.parametrize("default", ["aisim", "dynamo"])
 @pytest.mark.parametrize("smoke", [False, True])
 def test_a_resumed_campaign_keeps_its_producer(tmp_path, monkeypatch, smoke, default):
-    monkeypatch.setattr(config, "DEFAULT_VLLM_PRODUCER", default)
+    monkeypatch.setattr(fpm_contract, "FPM_DEFAULT_VLLM_PRODUCER", default)
     dynamo = _archive(tmp_path / "dynamo", _dynamo_plan(tmp_path), smoke=smoke)
     aisim = _archive(tmp_path / "aisim", _plan(tmp_path), smoke=smoke)
 
@@ -771,7 +803,7 @@ def test_a_resumed_campaign_keeps_its_producer(tmp_path, monkeypatch, smoke, def
 
 @pytest.mark.parametrize("default", ["aisim", "dynamo"])
 def test_resume_without_a_readable_archived_plan_plans_the_default(tmp_path, monkeypatch, caplog, default):
-    monkeypatch.setattr(config, "DEFAULT_VLLM_PRODUCER", default)
+    monkeypatch.setattr(fpm_contract, "FPM_DEFAULT_VLLM_PRODUCER", default)
     other = "dynamo" if default == "aisim" else "aisim"
     locations = _archive(tmp_path, _plan(tmp_path, options=_options(fpm_vllm_producer=other)))
     checkpoint = Path(locations["checkpoint_dir"]) / "fpm_forward.json"
@@ -833,7 +865,7 @@ def test_a_command_that_names_no_producer_resumes_the_campaign_of_either(tmp_pat
     assert runner._load_checkpoint(checkpoint, resumed, True)["plan_sha256"] == existing.sha256
 
     # Without --resume the same command plans a new campaign, here one of the other producer.
-    monkeypatch.setattr(config, "DEFAULT_VLLM_PRODUCER", "dynamo" if producer == "aisim" else "aisim")
+    monkeypatch.setattr(fpm_contract, "FPM_DEFAULT_VLLM_PRODUCER", "dynamo" if producer == "aisim" else "aisim")
     fresh = _plan(tmp_path, options=_options(resume=False, **arguments))
     with pytest.raises(ValueError) as refusal:
         runner._load_checkpoint(checkpoint, fresh, True)

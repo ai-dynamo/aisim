@@ -86,3 +86,12 @@ retains the synthetic 1,200-byte non-KV bound and 128-byte token size above:
 that collection of a packaged-priced historical plan does not require an
 unavailable alternative SDK hardware source. Both fixtures preserve the
 original writer's complete documents; tests relocate paths and their hashes.
+
+`plans-before-vllm-producer.json` was emitted by the original plan and command
+writers at `6f83932d44a3555378006b0441d04d28650d4f90`, before a request could name
+its vLLM producer. Its cases are a request without a profile, one with pending
+memory, a power setting and an image that runs another version than its label, a
+decode role, and one without a resolved runtime version. The profiles are
+synthetic declarations. The tests relocate paths and their hashes only, and hold
+the current writer to the saved bytes: such a request is planned and collected as
+before, by Dynamo's vLLM worker.

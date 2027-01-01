@@ -278,6 +278,8 @@ def test_archive_writer_uses_the_saved_deployments_hash_block(tmp_path, monkeypa
     from tests.unit.collector import test_runtime_observations as observations
     from tests.unit.collector.test_fpm_runtime_memory import _glm_plan, _glm_user_points
 
+    # This model is collected with Dynamo's vLLM worker, and the plan names no producer.
+    monkeypatch.setattr("aisim.fpm_contract.FPM_DEFAULT_VLLM_PRODUCER", "dynamo")
     groups = observations.glm_tp4_cache_groups()
     for group in groups:
         if group["prefix_cacheable"]:

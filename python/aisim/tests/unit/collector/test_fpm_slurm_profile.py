@@ -24,7 +24,7 @@ from .test_fpm_runner import _native_payload
 from .test_fpm_runtime_memory import _initialized
 from .test_fpm_runtime_probe import shared_private_delivery_root  # noqa: F401
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 _GENERATOR_INPUTS = {
     "K8sConfig": {

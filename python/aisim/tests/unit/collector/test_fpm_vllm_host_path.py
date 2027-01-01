@@ -13,14 +13,16 @@ No vLLM, no GPU, no cluster and no network are involved.
   ``_fake_vllm_engine.py``, so every limit and every time is FAKE.
 - After the launcher a pod runs the result check of the gate on the rank files that the request names, and the FAKE
   observations of the model workers are written beside them.
-- One campaign goes through the real transport and the real gate script instead (``_Kubectl``): ``kubectl`` is the only
-  stand-in there, and the launcher runs as a process of its own from the staged files alone.
+- Two campaigns go through the real transports and the real gate script instead (``_Kubectl``, ``_Srun``): the commands
+  of the cluster and the image are the only stand-ins there, and the launcher runs as a process of its own from the
+  staged files alone.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import json
 import os
 import shutil
@@ -39,8 +41,10 @@ from collector.fpm_forward.config import FPMCollectionOptions
 from collector.fpm_forward.entry import resolve_inputs
 from collector.fpm_forward.native_artifact import COLLECTOR_PROVENANCE_FILENAME, plan_points_source
 from collector.fpm_forward.planner import build_collection_plan
+from collector.fpm_forward.runtime import fpm_memory_observer as observer
 from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import vllmbench_rules
+from collector.fpm_forward.runtime_memory import resolve_runtime_resources
 from collector.fpm_forward.selfbench_api import REQUEST_FILENAME
 from collector.fpm_forward.selfbench_registry import plan_backend
 from collector.model_cases import build_collection_case_plan
@@ -50,6 +54,8 @@ from aisim.support.collection_readiness import _cell_report
 
 from . import _fake_vllm_engine as fake
 from ._results_dir import redirect_results_dir
+from .test_fpm_cpu_affinity import _snapshot
+from .test_fpm_runtime_memory import _initialized_035
 from .test_fpm_vllm_backend import (
     DENSE_CONFIG,
     MOE_CONFIG,
@@ -646,6 +652,13 @@ def test_a_plan_says_beforehand_when_direct_timing_will_leave_out_its_decode_row
     assert said is None or said in warnings[0]
     assert run.run() == []
     assert {row["kv_seed_regime"] for row in run.table()[0] if row["workload_kind"] == "decode"} == regimes
+    # The readiness check of the guided route names the same cause. It reads the plan that the campaign saved.
+    saved = repeatability.load_repeatability_source(run.root)
+    cell = next(cell for cell in saved.cells if cell.workload_kind == "decode")
+    report = _cell_report(saved, cell, run.root, run.checkpoint["cells"][cell.cell_id])
+    blockers = [blocker for blocker in report["blockers"] if "no direct-eligible timing points" in blocker]
+    assert len(blockers) == len(warnings)
+    assert said is None or said in blockers[0]
 
 
 def test_a_wider_plan_takes_the_published_cells_of_its_points_file(tmp_path, campaign):
@@ -873,6 +886,77 @@ def test_a_collection_is_repeated_and_its_evidence_compared(
     assert {point["comparability"]["status"] for point in report["points"]} == {compared}
 
 
+@pytest.mark.parametrize("state", ["missing", "qualified", "failed"])
+def test_a_slurm_cell_is_ready_when_its_processes_ran_on_the_cpus_of_the_plan(monkeypatch, campaign, state):
+    run = campaign(**KINDS["Slurm"][0])
+    assert run.run() == []
+
+    for pod in run.pods:
+        raw = pod.cell_dir / "raw" / POD
+        policy = {"requested_cpus_per_task": 8, "cpu_bind": "cores", "local_gpu_count": 2}
+        processes = [("launcher", policy), ("scheduler", {"dp_rank": 0})]
+        processes += [("worker", {"dp_rank": 0, "tp_rank": rank, "pp_rank": 0}) for rank in range(2)]
+        for index, (kind, settings) in enumerate(processes if state != "missing" else ()):
+            # FAKE masks. The worker that failed ran on a CPU outside the pool of its launcher.
+            cpus = [99] if state == "failed" and index == 3 else list(range(8))
+            monkeypatch.setattr(
+                observer, "cpu_affinity_snapshot", lambda pid=100 + index, cpus=cpus: _snapshot("node-a", pid, cpus)
+            )
+            observer.observe_cpu(kind, directory=raw, **settings)
+        report = _cell_report(run.plan, pod.cell, run.root, run.checkpoint["cells"][pod.cell.cell_id])
+        cpu = report["execution"]["cpu_affinity"]
+        assert (cpu["status"], cpu["policy_required"]) == ({"missing": "incomplete"}.get(state, state), True)
+        assert report["status"] == ("ready" if state == "qualified" else "blocked")
+        assert all("CPU affinity: " in blocker for blocker in report["blockers"]), report["blockers"]
+
+
+def test_the_memory_that_a_cell_observed_gives_the_resources_of_its_deployment(tmp_path, monkeypatch, campaign):
+    monkeypatch.setattr(runner, "_observe_runtime_memory", lambda *_asked: True)
+    limits = {"fpm_max_model_len": 4096, "fpm_max_num_batched_tokens": 1024, "fpm_max_num_seqs": 64}
+    run = campaign(**limits, fpm_gpu_memory_utilization=0.9, fpm_benchmark_points_file=_points_file(tmp_path))
+    assert run.run() == []
+
+    asked = {"cudagraph_capture_sizes": [1, 2, 8, 128], "max_cudagraph_capture_size": 128}
+    for pod in run.pods:
+        raw = pod.cell_dir / "raw" / POD
+        # What the observers of the worker and of the scheduler write in the pod, of a FAKE cache of 100 blocks.
+        with monkeypatch.context() as image:
+            image.setattr(observer, "RESULTS_DIR", raw)
+            image.setattr(observer, "_offloader_type", lambda: "vllm.model_executor.offloader.base.NoopOffloader")
+            image.setattr(observer.importlib.metadata, "version", lambda _name: VERSION)
+            for rank in range(2):
+                worker, scheduler, cache = _initialized_035()
+                config = worker.vllm_config
+                config.parallel_config.data_parallel_size = 1
+                config.parallel_config.enable_expert_parallel = False
+                config.model_config.quantization = config.quant_config = None
+                # vLLM adds the limit of 64 sequences to a list with a larger size.
+                config.compilation_config.cudagraph_capture_sizes = [1, 2, 8, 64, 128]
+                config.compilation_config.max_cudagraph_capture_size = 128
+                observer.observe("worker", worker, dp_rank=0, tp_rank=rank, pp_rank=0)
+            observer.observe("scheduler", scheduler, dp_rank=0, cache_config=cache)
+        resolve = functools.partial(
+            resolve_runtime_resources,
+            pod.cell,
+            raw.parent,
+            expected_plan_sha256=run.plan.sha256,
+            expected_attempt_id=run.checkpoint["cells"][pod.cell.cell_id]["attempt_id"],
+            expected_backend_version=VERSION,
+            expected_context_length=4096,
+            expected_max_num_tokens=1024,
+            expected_max_batch_size=64,
+            expected_gpu_memory_utilization=0.9,
+        )
+        for other in ([1, 2, 128], [1, 2, 4, 8, 128]):
+            with pytest.raises(ValueError, match="initialized cudagraph_capture_sizes differs from the reviewed"):
+                resolve(expected_compilation_config={**asked, "cudagraph_capture_sizes": other})
+        found = resolve(expected_compilation_config=asked)
+        # 98 of the 100 blocks are free, and a block holds 64 bytes of either layer.
+        assert found["runtime_memory"]["kv_cache_bytes"] == 98 * 128
+        source = json.loads(found["runtime_memory"]["provenance"])
+        assert source["runtime_run_id"] == pod.ranks()[0]["run"]["run_id"]
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # The transport and the gate
 # ---------------------------------------------------------------------------------------------------------------
@@ -916,16 +1000,16 @@ sys.exit(vllmbench_launcher.main(arguments))
 """
 
 
-class _Kubectl:
-    """A FAKE ``kubectl`` for the real Kubernetes runner: one ready pod, whose commands run on this machine.
+class _Image:
+    """The FAKE image of a cell for the real transports and the real gate: what a pod runs, run on this machine.
 
-    ``python3`` of the pod is a script. It hands the launcher to ``_LAUNCH_IN_THE_IMAGE``, notes the arguments of the
-    preflight, which needs a real vLLM, and runs everything else with the interpreter of the test.
+    ``python3`` of the image is a script. It hands the launcher to ``_LAUNCH_IN_THE_IMAGE``, notes the arguments of
+    the preflight, which needs a real vLLM, and runs everything else with the interpreter of the test. ``installed``
+    is the release of vLLM in the image, by default the one of the plan.
     """
 
-    def __init__(self, folder: Path, plan) -> None:
+    def __init__(self, folder: Path, plan, *, installed: str | None = None) -> None:
         self.folder, self.plan = folder, plan
-        self.objects: dict[tuple[str, str], dict] = {}
         # What the gate printed, by cell.
         self.cell_output: list[str] = []
         self.preflights, bin_dir = folder / "preflights", folder / "image" / "bin"
@@ -944,8 +1028,37 @@ class _Kubectl:
         self.environment = {
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "HOME": str(folder),
-            "PYTHONPATH": _packages(folder, plan.runtime_backend_version),
+            "PYTHONPATH": _packages(folder, installed or plan.runtime_backend_version),
         }
+
+    def run(self, command: list[str], *, stdin_text=None, timeout=None) -> subprocess.CompletedProcess:
+        """Run ``command`` in the image. The one that names the gate runs the cell."""
+        gate = self.folder / "fpm-bench" / "fpm_exec.sh"
+        runs_the_cell = str(gate) in command[-1] and "hashlib" not in command[-1]
+        if runs_the_cell:
+            # The script names the two folders of a pod itself. This is its only change.
+            text = gate.read_text()
+            assert text.count("workdir=/tmp/fpm-bench\n") == 1
+            text = text.replace("workdir=/tmp/fpm-bench\n", f"workdir={gate.parent}\n")
+            for name in ("/results/engine.", 'Path("/results")'):
+                text = text.replace(name, name.replace("/results", f"{self.folder}/results"))
+            moved = self.folder / "image" / gate.name
+            moved.write_text(text)
+            command = [*command[:-1], command[-1].replace(str(gate), str(moved))]
+        done = subprocess.run(
+            command, env=self.environment, input=stdin_text, capture_output=True, text=True, timeout=timeout
+        )
+        if runs_the_cell:
+            self.cell_output.append(done.stdout + done.stderr)
+        return done
+
+
+class _Kubectl(_Image):
+    """A FAKE ``kubectl`` for the real Kubernetes runner: one ready pod, whose commands run in the FAKE image."""
+
+    def __init__(self, folder: Path, plan) -> None:
+        super().__init__(folder, plan)
+        self.objects: dict[tuple[str, str], dict] = {}
 
     def __call__(self, runner_of_cell, *args, check=True, timeout=None, stdin_text=None):
         self.stdin_text = stdin_text
@@ -983,28 +1096,7 @@ class _Kubectl:
         return self._answer()
 
     def _exec(self, args, timeout):
-        shell = args[args.index("--") + 1 :]
-        gate = self.folder / "fpm-bench" / "fpm_exec.sh"
-        runs_the_cell = str(gate) in shell[-1] and "hashlib" not in shell[-1]
-        if runs_the_cell:
-            # The script names the two folders of a pod itself. This is its only change.
-            text = gate.read_text()
-            assert text.count("workdir=/tmp/fpm-bench\n") == 1
-            text = text.replace("workdir=/tmp/fpm-bench\n", f"workdir={gate.parent}\n")
-            moved = self.folder / "image" / gate.name
-            moved.write_text(text.replace("/results/engine.", f"{self.folder}/results/engine."))
-            shell[-1] = shell[-1].replace(str(gate), str(moved))
-        done = subprocess.run(
-            ["bash", "-c", shell[-1]],
-            env=self.environment,
-            input=self.stdin_text,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        if runs_the_cell:
-            self.cell_output.append(done.stdout + done.stderr)
-        return done
+        return self.run(["bash", "-c", args[-1]], stdin_text=self.stdin_text, timeout=timeout)
 
 
 def test_a_collection_runs_through_the_transport_and_the_gate_from_the_staged_files_alone(
@@ -1055,5 +1147,73 @@ def test_a_collection_runs_through_the_transport_and_the_gate_from_the_staged_fi
         "engine.stderr.log",
     }
     assert "complete: wrote " in (raw / "engine.stderr.log").read_text()
+    for path in tmp_path.joinpath("artifacts").rglob("*"):
+        assert not path.is_file() or SECRET.encode() not in path.read_bytes(), path
+
+
+class _Srun(_Image):
+    """FAKE Slurm commands for the real Slurm runner: an allocation of one node, whose steps run in the FAKE image.
+
+    A step finds the two folders that are mounted into its container under the names of the folders of a pod.
+    """
+
+    def __call__(self, args, *, check=True, timeout=None, stdin_text=None):
+        if args[0] != "srun":
+            answer = {"scontrol": "node-a", "squeue": ""}[args[0]]
+            if "job" in args:
+                answer = "JobId=1234 JobState=RUNNING NodeList=node-a"
+            return subprocess.CompletedProcess(args, 0, stdout=answer, stderr="")
+        (mounts,) = [word.partition("=")[2] for word in args if word.startswith("--container-mounts=")]
+        mounted = dict(reversed(mount.rsplit(":", 1)) for mount in mounts.split(","))
+        for name, folder in (("/tmp/fpm-bench", "fpm-bench"), ("/results", "results")):
+            (self.folder / folder).unlink(missing_ok=True)
+            (self.folder / folder).symlink_to(mounted[name])
+        command = [
+            word.replace("/tmp/fpm-bench", f"{self.folder}/fpm-bench") for word in args[args.index("/usr/bin/env") :]
+        ]
+        done = self.run(command, stdin_text=stdin_text, timeout=timeout)
+        if check:
+            done.check_returncode()
+        return done
+
+
+@pytest.mark.parametrize("installed", [VERSION, "0.36.0"])
+def test_a_slurm_collection_launches_in_an_image_with_the_release_of_its_plan_alone(
+    tmp_path, monkeypatch, campaign, installed
+):
+    transport = slurm.SlurmCellRunner
+    # One CPU, so that the gate finds the pool of the plan on every machine.
+    run = campaign(
+        **{**KINDS["Slurm"][0], "fpm_slurm_cpus_per_task": 1},
+        fpm_worker_type="decode",
+        fpm_benchmark_points_file=_points_file(tmp_path),
+    )
+    image = _Srun(tmp_path, run.plan, installed=installed)
+    monkeypatch.setattr(slurm, "SlurmCellRunner", transport)
+    monkeypatch.setattr(slurm.shutil, "which", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(runner, "_run_command", image)
+    monkeypatch.setenv("SLURM_JOB_ID", "1234")
+    monkeypatch.setenv("SLURM_JOB_CPUS_PER_NODE", "1")
+
+    errors = run.run()
+
+    (cell,) = run.plan.cells
+    (folder,) = tmp_path.glob(f"artifacts/*/cells/{cell.cell_id}")
+    raw = folder / "raw" / "node0000"
+    provenance = json.loads((raw / COLLECTOR_PROVENANCE_FILENAME).read_text())
+    assert (provenance["plan_sha256"], provenance["runtime"]["backend_version"]) == (run.plan.sha256, installed)
+    if installed == VERSION:
+        assert errors == [], image.cell_output
+        rows, sidecar = run.table()
+        assert (sidecar["measurement_policy"], len(rows)) == (GPU_POLICY[0], 2)
+        # The gate of a Slurm cell looks at its CPUs before it starts the launcher.
+        observed = json.loads((raw / "fpm-cpu-launcher.json").read_text())
+        policy = {"requested_cpus_per_task": 1, "cpu_bind": "cores", "local_gpu_count": 2}
+        assert {name: observed[name] for name in policy} == policy
+    else:
+        assert [error["classification"] for error in errors] == ["campaign_cell_failed"]
+        assert image.cell_output == [] and not (tmp_path / "systems").exists()
+        (said,) = folder.glob("logs/transport-failures/*/stderr.log")
+        assert "FPM observed runtime changed: actual='0.36.0', expected='0.35.0'" in said.read_text()
     for path in tmp_path.joinpath("artifacts").rglob("*"):
         assert not path.is_file() or SECRET.encode() not in path.read_bytes(), path

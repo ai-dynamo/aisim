@@ -72,8 +72,9 @@ pytestmark = pytest.mark.unit
 AISIM_ROOT = Path(__file__).resolve().parents[3]
 VLLM_VERSION = "0.35.0"
 DEPLOYMENT = {"K8sConfig": {"k8s_image": "example.invalid/vllm:test"}}
-# --fpm-vllm-producer aisim: AISim's own launcher produces the points. A command without it names Dynamo's worker.
+# --fpm-vllm-producer: AISim's own launcher produces the points, or Dynamo's worker. Every plan here names one.
 AISIM_PRODUCER = {"fpm_vllm_producer": "aisim"}
+DYNAMO_PRODUCER = {"fpm_vllm_producer": "dynamo"}
 WORDS = PointGeneration("stub.owner", "stub_admission", "stub_precondition")
 DYNAMO_OWNER = "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
 
@@ -172,7 +173,7 @@ def _build(tmp_path: Path, options: FPMCollectionOptions, **overrides):
 @pytest.fixture
 def plans(tmp_path, stub) -> _Plans:
     """The two plans of one configuration: a dense model on one GPU."""
-    dynamo = _build(tmp_path, _options())
+    dynamo = _build(tmp_path, _options(**DYNAMO_PRODUCER))
     assert stub.planned == []
     of_the_contract = _build(tmp_path, _options(**AISIM_PRODUCER))
     assert stub.planned == ["check_plan_inputs", "check_plan", "check_plan_entries"]
@@ -279,7 +280,7 @@ def test_the_two_producers_of_one_configuration_share_no_cell_and_no_plan(plans)
 
 def test_the_dynamo_plan_is_the_one_that_is_made_without_a_second_producer(plans, tmp_path, monkeypatch):
     monkeypatch.delitem(BACKENDS, "vllm")
-    assert _build(tmp_path, _options()).to_dict() == plans.dynamo.to_dict()
+    assert _build(tmp_path, _options(**DYNAMO_PRODUCER)).to_dict() == plans.dynamo.to_dict()
 
 
 def test_a_saved_cell_keeps_its_point_source_and_must_name_one_that_is_known(plans):
@@ -307,7 +308,7 @@ def test_the_command_line_takes_each_backend_once_and_keeps_the_power_default_of
     (action,) = [action for action in cli._parser()._actions if action.dest == "backend"]
     assert action.choices == ("vllm", "sglang", "trtllm")
     # The producer is chosen before the backend is asked for its power default.
-    dynamo, aisim = _options(fpm_measure_power=None), _options(fpm_measure_power=None, **AISIM_PRODUCER)
+    dynamo, aisim = (_options(fpm_measure_power=None, **producer) for producer in (DYNAMO_PRODUCER, AISIM_PRODUCER))
     assert (dynamo.point_source, dynamo.measure_power) == (POINT_SOURCE_DYNAMO, True)
     assert (aisim.point_source, aisim.measure_power) == (POINT_SOURCE_AISIM_VLLM, False)
     # The option that asks for power is carried to the backend, which decides about it.
@@ -332,7 +333,7 @@ def test_what_an_option_asks_of_the_request_is_taken_for_the_producer_that_is_gi
     plan = _build(tmp_path, _options(**AISIM_PRODUCER, **asked))
     assert plan.to_dict()["options"]["time_budget_seconds"] == 600
     with pytest.raises(ValueError, match="^--fpm-time-budget is not supported with --backend vllm and "):
-        _build(tmp_path, _options(**asked))
+        _build(tmp_path, _options(**DYNAMO_PRODUCER, **asked))
 
 
 def test_a_plan_document_carries_the_words_of_its_producer(plans):
@@ -359,7 +360,7 @@ def test_what_is_asked_by_the_name_alone_is_the_same_for_both_producers(tmp_path
             database_version=VLLM_VERSION,
             checkpoint_native_dtypes=True,
         )
-        eager = dataclasses.replace(_options(), enforce_eager=True)
+        eager = dataclasses.replace(_options(**DYNAMO_PRODUCER), enforce_eager=True)
         (policy,) = planner._backend_policies(eager, {}, backend="vllm", architecture=None)
         identity = {"cell_id": "cell", "plan_sha256": "plan", "attempt_id": "attempt"}
         return (

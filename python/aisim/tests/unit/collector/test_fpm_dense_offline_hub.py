@@ -15,7 +15,7 @@ from collector.fpm_forward.planner import _canonical_hash
 
 from .test_fpm_dense_synthetic_kv import _dense_cell, _regimes
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 _COMMIT = "c1899de289a04d12100db370d81485cdf75e47ca"
 _OTHER_COMMIT = "0" * 40

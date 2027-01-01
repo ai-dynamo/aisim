@@ -39,11 +39,13 @@ pytestmark = [
     pytest.mark.unit,
     # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
     pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
+    # These tests exercise the cells of Dynamo's vLLM worker.
+    pytest.mark.usefixtures("dynamo_vllm_producer"),
 ]
 
 
-def _pre_rename_plan(root: Path, case: str) -> SupportRequest:
-    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding/plans-v2.json"
+def _pre_rename_plan(root: Path, case: str, *, name: str = "plans-v2.json") -> SupportRequest:
+    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding" / name
     frozen = json.loads(fixture.read_text())
     documents = frozen["cases"][case]
     root.mkdir(parents=True)

@@ -242,6 +242,7 @@ def test_partial_approval_and_affected_changes(tmp_path, capsys, monkeypatch, re
     assert not (tmp_path / "request.yaml").exists()
 
 
+@pytest.mark.usefixtures("dynamo_vllm_producer")
 @pytest.mark.parametrize(
     "edit",
     [

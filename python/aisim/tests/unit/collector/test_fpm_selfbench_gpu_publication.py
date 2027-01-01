@@ -53,7 +53,7 @@ from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS
 
 from .test_fpm_dense_synthetic_kv import _FULL_035
 from .test_fpm_selfbench_contract import merged_result, rank_result, request_document
-from .test_fpm_selfbench_routing import AISIM_PRODUCER, VLLM_VERSION, _build, _options, _Stub
+from .test_fpm_selfbench_routing import AISIM_PRODUCER, DYNAMO_PRODUCER, VLLM_VERSION, _build, _options, _Stub
 
 pytestmark = pytest.mark.unit
 
@@ -159,15 +159,14 @@ TIMING_SOURCES = {"gpu": "cuda-event", "host": "host"}
 def _plan(tmp_path: Path, clock: str | None = "gpu", **arguments):
     """A plan of a dense model on one GPU, by default one whose cells the stub collects on the GPU clock. Without a
     clock it is the plan of Dynamo's vLLM worker."""
-    if clock is not None:
-        arguments = {**AISIM_PRODUCER, "fpm_timing_source": TIMING_SOURCES[clock], **arguments}
+    own = {**AISIM_PRODUCER, "fpm_timing_source": TIMING_SOURCES[clock]} if clock is not None else DYNAMO_PRODUCER
     folder = tmp_path / "plan"
     folder.mkdir(parents=True, exist_ok=True)
     config = folder / "config.json"
     config.write_text(json.dumps(DENSE_MODEL))
     return _build(
         folder,
-        _options(**arguments),
+        _options(**{**own, **arguments}),
         model_path="org/dense-model",
         model_architecture=DENSE_MODEL["architectures"][0],
         model_config_path=str(config),

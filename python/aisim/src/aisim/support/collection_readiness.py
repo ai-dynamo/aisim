@@ -71,6 +71,27 @@ def _rank_diagnostic(path: Path, payload: dict[str, Any], *, contract: bool) -> 
     }
 
 
+def _as_reviewed(plan, reviewed: dict[str, Any], found: dict[str, Any], names: dict[str, str], max_num_seqs) -> bool:
+    """Whether a reported graph configuration keeps the reviewed settings, for the settings that it reports.
+
+    ``names`` gives the name of each setting in ``found``. From 0.34.0 on vLLM adds ``max_num_seqs`` to the sizes that
+    it captures when a size of the list lies above it. AISim's launcher accepts that one size, and so does this check
+    for its cells; it tells every other difference.
+    """
+    from collector.fpm_forward.runtime_memory import captures_as_asked
+
+    for name, value in reviewed.items():
+        if names[name] not in found or found[names[name]] == value:
+            continue
+        if (
+            name != "cudagraph_capture_sizes"
+            or plan.options.vllm_producer != "aisim"
+            or not captures_as_asked(value, found[names[name]], max_num_seqs)
+        ):
+            return False
+    return True
+
+
 def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
     from collector.fpm_forward.database import aggregate_cell
     from collector.fpm_forward.execution_evidence import _effective_launch, file_evidence, inspect_execution_evidence
@@ -174,9 +195,14 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
         if cell.workload_kind == "decode" and collection.kvwarm_meta is None:
             result["blockers"].append("decode KV warm-up metadata is unreported; inspect the runtime protocol")
         if not eligible:
+            cause = None
+            if selfbench is not None and plan.backend == "vllm" and cell.workload_kind == "decode":
+                from collector.fpm_forward.vllm_backend import fabricated_decode_cells
+
+                cause = fabricated_decode_cells(plan)
             result["blockers"].append(
                 "no direct-eligible timing points; inspect KV warm-up eligibility/skip reason and fallback logs; "
-                "an unchanged full collection is not justified"
+                "an unchanged full collection is not justified" + ("" if cause is None else f". The cause: {cause}")
             )
         captures = plan.options.prefill_sampling.cudagraph_capture_sizes
         expected = dict(plan.options.compilation_config)
@@ -187,7 +213,9 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
             )
         if expected and not plan.options.enforce_eager:
             # The validation has held the arguments that each rank records to the record of the launch.
-            argv = None if selfbench is None else artifacts[0][1]["engine"]["argv"]
+            engine = None if selfbench is None else artifacts[0][1]["engine"]
+            argv = None if engine is None else engine["argv"]
+            max_num_seqs = None if engine is None else engine["limits"]["max_num_seqs"]
             flags = _effective_launch(plan, directory, argv=argv)
             configured = json.loads(flags.get("--compilation-config", "{}"))
             if not isinstance(configured, dict) or any(configured.get(key) != value for key, value in expected.items()):
@@ -200,26 +228,23 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
             expected.pop("cudagraph_mode", None)
             for worker in execution["observed_workers"]:
                 graph = worker.get("graph_config")
-                if isinstance(graph, dict) and any(
-                    key in graph and graph[key] != value for key, value in expected.items()
+                if isinstance(graph, dict) and not _as_reviewed(
+                    plan, expected, graph, {name: name for name in expected}, max_num_seqs
                 ):
                     result["blockers"].append(
                         "observed prefill graph configuration differs from the reviewed explicit settings"
                     )
             # Dynamo b83b1d9304ebfc624709ac46db32b1b6f1ff1615 instrumented_scheduler.py:2302-2350,6223-6236:
             # Full native captures reflect compilation_config; phase lists may be filtered.
-            native_expected = {
-                native: expected[configured]
-                for configured, native in (
-                    ("cudagraph_capture_sizes", "capture_sizes"),
-                    ("max_cudagraph_capture_size", "max_capture_size"),
-                )
-                if configured in expected
+            native_names = {
+                "cudagraph_capture_sizes": "capture_sizes",
+                "max_cudagraph_capture_size": "max_capture_size",
             }
+            native_expected = {name: value for name, value in expected.items() if name in native_names}
             for native in execution["native_graph_config"]:
                 graph = native["config"]
-                if isinstance(graph, dict) and any(
-                    key in graph and graph[key] != value for key, value in native_expected.items()
+                if isinstance(graph, dict) and not _as_reviewed(
+                    plan, native_expected, graph, native_names, max_num_seqs
                 ):
                     result["blockers"].append(
                         "native prefill graph configuration differs from the reviewed explicit settings"
@@ -260,6 +285,21 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
     return result
 
 
+def measured_as_requested(request: SupportRequest, plan) -> bool:
+    """Whether the cells of a saved plan were measured by the producer and on the clock of the request.
+
+    The times of two producers, or of two clocks, are two measurements. A request that names no clock leaves it to the
+    collector, which derives it from the observed vLLM version and freezes it in the plan. A request that names no
+    producer is one of Dynamo's worker, and so is a plan that names none.
+    """
+    from collector.fpm_forward.config import TIMING_SOURCE_AUTO, derived_timing_source
+
+    clock = request.collection.timing_source
+    if request.collection.producer == "aisim" and clock in (None, TIMING_SOURCE_AUTO):
+        clock = derived_timing_source(getattr(plan, "runtime_backend_version", None))
+    return (plan.options.vllm_producer, plan.options.timing_source) == (request.collection.producer, clock)
+
+
 def _matches_request(request: SupportRequest, plan) -> bool:
     from collector.fpm_forward.config import FPM_WARMUP_ITERATIONS
 
@@ -295,6 +335,7 @@ def _matches_request(request: SupportRequest, plan) -> bool:
         and plan.options.max_cudagraph_capture_size == request.collection.max_cudagraph_capture_size
         and (plan.options.gpu_memory_utilization or 0.9) == request.collection.memory_fraction
         and plan.options.measure_power == request.collection.measure_power
+        and measured_as_requested(request, plan)
         and plan.options.warmup_iterations == (FPM_WARMUP_ITERATIONS if warmup is None else warmup)
         and all(
             cell.topology.tp == parallel["tensor"]
@@ -508,6 +549,9 @@ def _bound_readiness(request: SupportRequest, bindings: list[dict[str, Any]]) ->
             plan = load_repeatability_source(campaign)
             if plan.options.measure_power != request.collection.measure_power:
                 blockers.append(f"{binding['phase']}: measure_power differs from the request")
+                continue
+            if plan.options.vllm_producer != request.collection.producer:
+                blockers.append(f"{binding['phase']}: vllm_producer differs from the request")
                 continue
             cell = next(cell for cell in plan.cells if cell.workload_kind == binding["phase"])
             checkpoint = json.loads(Path(binding["checkpoint"]["path"]).read_text())
