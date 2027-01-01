@@ -20,7 +20,7 @@ from aisim.support.config_profile import derive_profile, load_model_config
 from aisim.support.fpm import fpm_cli_args
 from aisim.support.schema import SupportRequest
 
-pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
+pytestmark = pytest.mark.unit
 
 
 def _snapshot(tmp_path):
@@ -30,6 +30,7 @@ def _snapshot(tmp_path):
     return tmp_path / "config.json"
 
 
+@pytest.mark.usefixtures("dynamo_vllm_producer")
 @pytest.mark.parametrize(
     "algorithm,kv,gemm,moe", [("FP8", "FP8", "fp8_static", "fp8"), ("NVFP4", "none", "nvfp4", "nvfp4")]
 )

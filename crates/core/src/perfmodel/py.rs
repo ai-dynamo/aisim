@@ -2507,12 +2507,15 @@ impl PyForwardPassPerfModel {
             .map_err(aic_to_py)?;
         // The compilation adapter needs resolved values, not the compact public
         // serialization that omits defaults. Python never supplies these defaults.
-        Ok(serde_json::json!({
+        let mut resolved = serde_json::json!({
             "text_only": options.text_only,
             "fpm_parquet_path": options.fpm_parquet_path,
             "unrecorded_quant_modes": options.unrecorded_quant_modes,
-        })
-        .to_string())
+        });
+        if let Some(cap) = options.tgp_cap_w {
+            resolved["tgp_cap_w"] = serde_json::json!(cap);
+        }
+        Ok(resolved.to_string())
     }
 
     /// Migration adapter for previously saved flat tuning options.

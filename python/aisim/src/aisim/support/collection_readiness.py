@@ -33,11 +33,77 @@ def _missing_cpu_records_are_optional(plan) -> bool:
     )
 
 
+def _rank_diagnostic(path: Path, payload: dict[str, Any], *, contract: bool) -> dict[str, Any]:
+    """What a rank file says of the cached state of its points, before anything of the file is validated.
+
+    ``contract`` says that the cell runs through the self-benchmark contract. Its results hold the cached state in
+    the protocol and in each row, and a backend can add what each rank did to make it. The rank artifacts of
+    Dynamo's vLLM worker hold both under names of their own. A file of a rejected attempt can have any shape.
+    """
+    from collector.fpm_forward.execution_evidence import file_evidence
+
+    def block(holder: Any, *names: str) -> dict[str, Any]:
+        for name in names:
+            holder = holder.get(name) if isinstance(holder, dict) else None
+        return holder if isinstance(holder, dict) else {}
+
+    rows = payload.get("results", [])
+    if contract:
+        rows = rows if isinstance(rows, list) else []
+        kvwarm = block(payload, "protocol", "state", "decode_context") or None
+        ranks = block(payload, "engine", "native").get("ranks")
+        rank = block(payload, "engine", "layout").get("dp_rank")
+        for own in ranks if isinstance(ranks, list) else ():
+            if kvwarm is not None and rank is not None and block(own).get("dp_rank") == rank:
+                kvwarm = {**kvwarm, **block(own, "end", "kvwarm")}
+        # A point without a cached state names no way in which one was made.
+        absent, regimes = "not_applicable", [row.get("state_method") for row in rows if isinstance(row, dict)]
+    else:
+        kvwarm = payload.get("kvwarm")
+        absent, regimes = "unreported", [row.get("kv_seed_regime") for row in rows if isinstance(row, dict)]
+    return {
+        "source": file_evidence(path),
+        "verified": False,
+        "kvwarm": kvwarm,
+        "regime_counts": dict(
+            Counter(value if isinstance(value, str) else absent if value is None else "invalid" for value in regimes)
+        ),
+    }
+
+
+def _as_reviewed(plan, reviewed: dict[str, Any], found: dict[str, Any], names: dict[str, str], max_num_seqs) -> bool:
+    """Whether a reported graph configuration keeps the reviewed settings, for the settings that it reports.
+
+    ``names`` gives the name of each setting in ``found``. From 0.34.0 on vLLM adds ``max_num_seqs`` to the sizes that
+    it captures when a size of the list lies above it. AISim's launcher accepts that one size, and so does this check
+    for its cells; it tells every other difference.
+    """
+    from collector.fpm_forward.runtime_memory import captures_as_asked
+
+    for name, value in reviewed.items():
+        if names[name] not in found or found[names[name]] == value:
+            continue
+        if (
+            name != "cudagraph_capture_sizes"
+            or plan.options.vllm_producer != "aisim"
+            or not captures_as_asked(value, found[names[name]], max_num_seqs)
+        ):
+            return False
+    return True
+
+
 def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
     from collector.fpm_forward.database import aggregate_cell
     from collector.fpm_forward.execution_evidence import _effective_launch, file_evidence, inspect_execution_evidence
-    from collector.fpm_forward.native_artifact import _rank_artifacts, plan_is_moe, validate_native_collection
+    from collector.fpm_forward.native_artifact import (
+        _rank_artifacts,
+        plan_is_moe,
+        plan_points_source,
+        validate_native_collection,
+    )
+    from collector.fpm_forward.selfbench_registry import plan_backend
 
+    selfbench = plan_backend(plan)
     directory = campaign / "cells" / cell.cell_id
     raw = directory / "raw"
     entry = entry if isinstance(entry, dict) else {}
@@ -62,10 +128,19 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
         "launch_evidence": [],
         "cache_observation_evidence": [],
     }
+    if selfbench is not None:
+        # What the evidence states whatever the files hold, so a cell whose files cannot be read states it too.
+        result["warnings"] = list(selfbench.execution_evidence_basis(plan)["warnings"])
     try:
         result["launch_evidence"] = [
             file_evidence(directory / name)
-            for name in ("generator-request.json", "run.sh", "fpm_env.sh", "collector-runtime-env.sh")
+            for name in (
+                "generator-request.json",
+                "run.sh",
+                "fpm_env.sh",
+                "collector-runtime-env.sh",
+                *(("request.json", "launch.json") if selfbench is not None else ()),
+            )
             if (directory / name).is_file()
         ]
         result["cache_observation_evidence"] = [
@@ -73,25 +148,9 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
         ]
         # Preserve diagnostics even when protocol validation rejects the attempt.
         # They remain explicitly unverified; never use these counts for admission.
-        for path, payload in _rank_artifacts(raw):
-            result["rank_diagnostics"].append(
-                {
-                    "source": file_evidence(path),
-                    "verified": False,
-                    "kvwarm": payload.get("kvwarm"),
-                    "regime_counts": dict(
-                        Counter(
-                            row["kv_seed_regime"]
-                            if isinstance(row.get("kv_seed_regime"), str)
-                            else "unreported"
-                            if row.get("kv_seed_regime") is None
-                            else "invalid"
-                            for row in payload.get("results", [])
-                            if isinstance(row, dict)
-                        )
-                    ),
-                }
-            )
+        artifacts = _rank_artifacts(raw)
+        for path, payload in artifacts:
+            result["rank_diagnostics"].append(_rank_diagnostic(path, payload, contract=selfbench is not None))
         attempt = entry.get("attempt_id")
         if not isinstance(attempt, str) or not attempt:
             raise ValueError("checkpoint has no current attempt identity; inspect existing artifacts before retrying")
@@ -102,6 +161,8 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
             expected_attempt_id=attempt,
             expected_backend=plan.backend,
             expected_moe=plan_is_moe(plan),
+            expected_points=plan_points_source(plan),
+            expected_power=bool(getattr(plan.options, "measure_power", False)),
         )
         result.update(
             native_regime_counts=dict(Counter(item.kv_seed_regime or "unreported" for item in collection.points)),
@@ -117,18 +178,31 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
         # This is the existing direct consumer's row eligibility rule, not an
         # interpolation implementation or a claim of query-domain coverage.
         eligible = len(rows) - formal_counts["fake_fallback"]
+        execution = (
+            inspect_execution_evidence(cell, raw, collection, plan=plan)
+            if selfbench is None
+            else selfbench.execution_evidence(plan, cell, raw, collection)
+        )
         result.update(
             formal_regime_counts=dict(formal_counts),
             direct_eligible_points=eligible,
             coverage="partial" if formal_counts["fake_fallback"] else "sampled_points_only",
-            execution=inspect_execution_evidence(cell, raw, collection, plan=plan),
+            execution=execution,
         )
+        for warning in execution.get("warnings", []):
+            if warning not in result.setdefault("warnings", []):
+                result["warnings"].append(warning)
         if cell.workload_kind == "decode" and collection.kvwarm_meta is None:
             result["blockers"].append("decode KV warm-up metadata is unreported; inspect the runtime protocol")
         if not eligible:
+            cause = None
+            if selfbench is not None and plan.backend == "vllm" and cell.workload_kind == "decode":
+                from collector.fpm_forward.vllm_backend import fabricated_decode_cells
+
+                cause = fabricated_decode_cells(plan)
             result["blockers"].append(
                 "no direct-eligible timing points; inspect KV warm-up eligibility/skip reason and fallback logs; "
-                "an unchanged full collection is not justified"
+                "an unchanged full collection is not justified" + ("" if cause is None else f". The cause: {cause}")
             )
         captures = plan.options.prefill_sampling.cudagraph_capture_sizes
         expected = dict(plan.options.compilation_config)
@@ -138,7 +212,11 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
                 max_cudagraph_capture_size=plan.options.prefill_sampling.max_cudagraph_capture_size,
             )
         if expected and not plan.options.enforce_eager:
-            flags = _effective_launch(plan, directory)
+            # The validation has held the arguments that each rank records to the record of the launch.
+            engine = None if selfbench is None else artifacts[0][1]["engine"]
+            argv = None if engine is None else engine["argv"]
+            max_num_seqs = None if engine is None else engine["limits"]["max_num_seqs"]
+            flags = _effective_launch(plan, directory, argv=argv)
             configured = json.loads(flags.get("--compilation-config", "{}"))
             if not isinstance(configured, dict) or any(configured.get(key) != value for key, value in expected.items()):
                 result["blockers"].append(
@@ -148,35 +226,32 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
             # memory import verifies initial settings and those downgrades;
             # the graph size fields must still match here when reported.
             expected.pop("cudagraph_mode", None)
-            for worker in result["execution"]["observed_workers"]:
+            for worker in execution["observed_workers"]:
                 graph = worker.get("graph_config")
-                if isinstance(graph, dict) and any(
-                    key in graph and graph[key] != value for key, value in expected.items()
+                if isinstance(graph, dict) and not _as_reviewed(
+                    plan, expected, graph, {name: name for name in expected}, max_num_seqs
                 ):
                     result["blockers"].append(
                         "observed prefill graph configuration differs from the reviewed explicit settings"
                     )
             # Dynamo b83b1d9304ebfc624709ac46db32b1b6f1ff1615 instrumented_scheduler.py:2302-2350,6223-6236:
             # Full native captures reflect compilation_config; phase lists may be filtered.
-            native_expected = {
-                native: expected[configured]
-                for configured, native in (
-                    ("cudagraph_capture_sizes", "capture_sizes"),
-                    ("max_cudagraph_capture_size", "max_capture_size"),
-                )
-                if configured in expected
+            native_names = {
+                "cudagraph_capture_sizes": "capture_sizes",
+                "max_cudagraph_capture_size": "max_capture_size",
             }
-            for native in result["execution"]["native_graph_config"]:
+            native_expected = {name: value for name, value in expected.items() if name in native_names}
+            for native in execution["native_graph_config"]:
                 graph = native["config"]
-                if isinstance(graph, dict) and any(
-                    key in graph and graph[key] != value for key, value in native_expected.items()
+                if isinstance(graph, dict) and not _as_reviewed(
+                    plan, native_expected, graph, native_names, max_num_seqs
                 ):
                     result["blockers"].append(
                         "native prefill graph configuration differs from the reviewed explicit settings"
                     )
-        if result["execution"]["failures"]:
-            result["blockers"].extend(result["execution"]["failures"])
-        cpu = result["execution"]["cpu_affinity"]
+        if execution["failures"]:
+            result["blockers"].extend(execution["failures"])
+        cpu = execution["cpu_affinity"]
         if cpu["policy_required"]:
             # Unaudited vLLM without instrumentation cannot emit rank CPU records. Keep other plans strict even
             # when their cell-specific observer predicates are false. Launcher evidence is always required;
@@ -208,6 +283,21 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
         "qualify a runtime/launch change with a new bounded campaign when required"
     )
     return result
+
+
+def measured_as_requested(request: SupportRequest, plan) -> bool:
+    """Whether the cells of a saved plan were measured by the producer and on the clock of the request.
+
+    The times of two producers, or of two clocks, are two measurements. A request that names no clock leaves it to the
+    collector, which derives it from the observed vLLM version and freezes it in the plan. A request that names no
+    producer is one of Dynamo's worker, and so is a plan that names none.
+    """
+    from collector.fpm_forward.config import TIMING_SOURCE_AUTO, derived_timing_source
+
+    clock = request.collection.timing_source
+    if request.collection.producer == "aisim" and clock in (None, TIMING_SOURCE_AUTO):
+        clock = derived_timing_source(getattr(plan, "runtime_backend_version", None))
+    return (plan.options.vllm_producer, plan.options.timing_source) == (request.collection.producer, clock)
 
 
 def _matches_request(request: SupportRequest, plan) -> bool:
@@ -245,9 +335,7 @@ def _matches_request(request: SupportRequest, plan) -> bool:
         and plan.options.max_cudagraph_capture_size == request.collection.max_cudagraph_capture_size
         and (plan.options.gpu_memory_utilization or 0.9) == request.collection.memory_fraction
         and plan.options.measure_power == request.collection.measure_power
-        and plan.options.vllm_producer == request.collection.producer
-        # A request that names no clock leaves it to the collector, which freezes the derived one in the plan.
-        and request.collection.timing_source in (None, plan.options.timing_source)
+        and measured_as_requested(request, plan)
         and plan.options.warmup_iterations == (FPM_WARMUP_ITERATIONS if warmup is None else warmup)
         and all(
             cell.topology.tp == parallel["tensor"]

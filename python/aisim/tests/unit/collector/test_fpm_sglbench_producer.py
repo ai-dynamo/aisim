@@ -8,14 +8,14 @@ One test compares what the three pod modules must agree on. One test publishes a
 Python path (``aggregate_cell``, then ``write_formal_database``) and reads the table back through AISim's
 compiled reader.
 
-Every time value that goes into an artifact is FAKE. It comes from ``_fake_reader_seconds`` or a ``FAKE_*``
-constant. These values were typed in to exercise the arithmetic and were never measured. The artifacts say so
-in ``producer``.
+Every time value that goes into a result is FAKE. It comes from ``_fake_reader_seconds`` or a ``FAKE_*``
+constant. These values were typed in to exercise the arithmetic and were never measured. The results say so
+in ``engine.build``.
 
-The collected layout is written by ``_pod`` of ``test_fpm_sglbench_artifact.py``, with the provenance file of
-an SGLang cell (``"backend": "sglang"`` and a tested release). Publication then wants the same release in the
-producer block of every rank artifact, where the launcher writes it; here ``_publish_with_fake_times`` writes
-it in the launcher's place.
+The folder of a collected cell is written by ``_pod`` of ``test_fpm_sglbench_artifact.py``: the provenance
+file of an SGLang cell (``"backend": "sglang"`` and a tested release), and the request file and the record of
+the launch of the cell. Publication holds the results of a cell against them, so ``_publish_with_fake_times``
+builds the results of each cell with the helpers of that file, as the results of the request ``_pod`` wrote.
 """
 
 from __future__ import annotations
@@ -35,9 +35,11 @@ from collector.fpm_forward import planner as fpm_planner
 from collector.fpm_forward.config import FPMCollectionOptions
 from collector.fpm_forward.database import aggregate_cell, write_formal_database
 from collector.fpm_forward.planner import build_collection_plan
+from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
 from collector.fpm_forward.runtime import sglbench_content as content
 from collector.fpm_forward.runtime import sglbench_grid as grid
+from collector.fpm_forward.runtime import sglbench_rules as rules
 
 import aisim_core
 from aisim_core.sdk import common, models
@@ -46,7 +48,15 @@ from aisim_core.sdk.engine import EngineHandle, _fpm_spec_dict
 from aisim_core.sdk.operations.fpm_forward import _CELL_MATCH_COLUMNS
 from aisim_core.sdk.perf_database import PerfDatabase
 
-from .test_fpm_sglbench_artifact import POD_KV_CACHE, POD_SGLANG_VERSION, _pod
+from .test_fpm_sglbench_artifact import (
+    FAKE_ATTEMPT_ID,
+    FAKE_PLAN_SHA256,
+    POD_SGLANG_VERSION,
+    _engine,
+    _pod,
+    _rank_artifacts,
+    _request,
+)
 from .test_fpm_sglbench_grid import H200_DECODE_GRAPH_ROWS, H200_PAGE_1, H200_PAGE_64, H200_PREFILL_GRAPH_ROWS, _ladder
 
 pytestmark = pytest.mark.unit
@@ -87,10 +97,16 @@ def _with_types(value):
     return type(value), value
 
 
+def _fake_samples(seconds: list[float]) -> list[dict]:
+    """The raw samples of one point as a driver hands them over, with FAKE times and without clock readings."""
+    return [{"wall_time": value, "start": None, "end": None} for value in seconds]
+
+
 def test_the_three_modules_agree_on_their_shared_constants():
     """Each module is a leaf and repeats what it needs; this is where the copies are compared."""
     assert grid.STAMP_EXPLICIT not in artifact.REGIME_STAMPS  # "explicit" is a free reason, not a regime stamp
-    assert set(artifact.MEASUREMENT_POLICY) == {grid.PREFILL, grid.DECODE}
+    # A result names the basis of the sample of each phase the grid plans.
+    assert set(artifact.SAMPLE_BASIS) == {grid.PREFILL, grid.DECODE}
     # Of seven output tokens the first comes from an extend batch and the other six from six decode batches.
     assert artifact.DECODE_RAW_STEPS == grid.DECODE_OUTPUT_TOKENS - 1
     # The middle kept decode step reads exactly the point's context: the prompt has k - 3 tokens and the decode
@@ -112,7 +128,7 @@ def test_the_three_modules_agree_on_their_shared_constants():
             assert one == other and _with_types(one) == _with_types(other), (first.__name__, second.__name__, name)
         shared_names[first, second] = names
     assert shared_names[grid, content] >= {"DECODE_PROMPT_LEAD", "MIN_DECODE_CONTEXT", "DECODE_OUTPUT_TOKENS"}
-    assert shared_names[grid, artifact] >= {"PREFILL", "DECODE", "AGG", "MODES", "STAMP_DECODE_REAL_KV"}
+    assert shared_names[grid, artifact] >= {"PREFILL", "DECODE", "STAMP_DECODE_REAL_KV"}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -211,8 +227,8 @@ def _publish_with_fake_times(
         ("prefill", "single", 1),
         ("decode", "single", 1),
     ]
-    # "plan-sha" is the plan hash in the provenance file of _pod.
-    plan = dataclasses.replace(plan, sha256="plan-sha")
+    # The plan hash that the provenance file and the request of _pod carry.
+    plan = dataclasses.replace(plan, sha256=FAKE_PLAN_SHA256)
     cells = {cell.workload_kind: cell for cell in plan.cells}
     # The reader's own operators for the same model, built without the plan.
     model_config = sdk_config.ModelConfig(
@@ -226,7 +242,7 @@ def _publish_with_fake_times(
     reader_ops = {"prefill": model.context_ops[0], "decode": model.generation_ops[0]}
     assert model.model_path == plan.model_path
 
-    # Plan each phase, write its rank artifact with FAKE times, and collect the rows AISim publishes for it.
+    # Plan each phase, write its rank result with FAKE times, and collect the rows AISim publishes for it.
     grids = {}
     fake_ms = {}  # (phase, benchmark id) -> the FAKE time in the published unit
     rows = []
@@ -235,48 +251,66 @@ def _publish_with_fake_times(
         assert built.missing_phases == () and built.source == "generated"
         grids[phase] = built
         cell_dir = root / "cells" / cell.cell_id
-        pod = _pod(cell_dir, cell)
+        output_path = str(cell_dir / "raw" / "pod-0" / "benchmark.json")
+        # The request of the cell generates its grid, as the plan says, under the caps of this grid.
+        request = _request(phase, output_path=output_path, cell=cell)
+        request["workload"]["points"] = {
+            "source": "generated",
+            "manifest": None,
+            "sha256": None,
+            "caps": {name: getattr(caps or grid.SampleCaps(), field) for name, field in rules.CAP_FIELDS.items()},
+        }
+        # The request leaves the limits to the engine, and the FAKE rank reports those of this grid: the host
+        # holds the inputs of a grid block to the request and to the limits its result records.
+        request["engine"]["limits"] = dict.fromkeys(request["engine"]["limits"])
+        engine = _engine(request)
+        engine["native"]["limits"] = limits.as_dict()
+        restated = rules.restated_limits(engine["native"]["limits"])
+        engine["limits"] |= restated["limits"] | {"context_length": limits.max_req_input_len + 6}
+        engine["graphs"] |= restated["graphs"]
+        pod = _pod(cell_dir, cell, request=request)
+        assert output_path == str(pod / "benchmark.json")
+        points = built.point_dicts()
         measurements = []
         fake_elapsed = 0.0
-        for record in built.point_dicts():
+        for record in points:
             fake_seconds = fake_seconds_of(record)
-            if phase == "prefill":
-                fpm = artifact.build_fpm(record, 0, fake_seconds)
-            else:
+            fake_steps = [fake_seconds]
+            if phase == "decode":
                 fake_steps = [fake_seconds * factor for factor in FAKE_DECODE_STEP_FACTORS]
                 assert statistics.median_high(fake_steps[2:5]) == fake_seconds
-                fake_sample = artifact.decode_wall_time(fake_steps)
-                fpm = artifact.build_fpm(record, 0, fake_sample, extra={artifact.DECODE_STEPS_KEY: fake_steps})
+            observed = contract.expected_scheduled_requests(record)
+            fpm = artifact.build_fpm(record, 0, _fake_samples(fake_steps), scheduled_requests=observed)
+            # The value a step record keeps of its samples: the one sample of a prefill point, and of the
+            # six steps of a decode point the upper median of steps 3 to 5.
+            assert fpm["wall_time"] == fake_seconds
             measurements.append(artifact.build_measurement(record, {0: fpm}))
             fake_elapsed += FAKE_POINT_OVERHEAD_SECONDS + fake_seconds
             # AISim publishes milliseconds: the wall time times 1000.0 (aggregate_cell).
             fake_ms[phase, record["benchmark_id"]] = fake_seconds * 1000.0
-        payload = artifact.build_rank_artifact(
-            dp_rank=0,
-            dp_size=1,
-            mode=phase,
+        # The result of the request that _pod wrote for the cell: its engine block is the one of a FAKE pod
+        # that resolved the layout and the KV cache of the cell, which publication holds against the cell, and
+        # that reports the limits of this grid. The grid block is the one the grid rules give for the request
+        # on a rank with those limits: the planned points and their digest, with the inputs from which the
+        # host plans them again.
+        planned = rules.grid(rules.grid_inputs(request, engine["native"]["limits"]))
+        assert planned.pop("points") == points and planned["digest"] == built.digest
+        (payload,) = _rank_artifacts(
+            phase,
+            points,
+            request=request,
             run_id=FAKE_RUN_ID,
-            grid_digest=built.digest,
-            expected_points=len(built.points),
+            elapsed_seconds=fake_elapsed,
             measurements=measurements,
-            benchmark_elapsed_seconds=fake_elapsed,
-            config={"points_source": built.source},
-            producer={
-                "timing_source": "FAKE: typed into test_fpm_sglbench_producer.py, never measured",
-                "sglang_version": POD_SGLANG_VERSION,
-                # What the launcher records of the layout in a pod of this cell: SGLang's TP size, one
-                # attention-DP rank and no block of expert layers. Publication holds the three against the
-                # cell of a dense plan.
-                "tp_size": cell.topology.tp,
-                "attn_dp_size": 1,
-                "moe": None,
-                # What the pod of this cell records about its KV cache. Publication holds the stored dtype
-                # against the KV-cache label of the cell.
-                **POD_KV_CACHE[cell.kv_cache_dtype],
-            },
+            engine=engine,
+            checks=rules.fact_checks(request, engine),
+            grid=planned,
         )
-        artifact.write_artifacts(str(pod / "benchmark.json"), [payload])
-        cell_rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+        artifact.write_artifacts(output_path, [payload])
+        cell_rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id=FAKE_ATTEMPT_ID)
+        # The rows of both phases carry the policy the backend gives.
+        policies = {(row["measurement_policy"], row["warmup_repeats"], row["measurement_repeats"]) for row in cell_rows}
+        assert policies == {("dynamo_native_single_sample_v1", 0, 1)}
         # Every row carries the cell identity the reader's operator of this phase asks for, column by column.
         published_identity = {
             tuple("" if row[column] is None else str(row[column]) for column in _CELL_MATCH_COLUMNS)

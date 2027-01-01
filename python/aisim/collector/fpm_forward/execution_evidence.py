@@ -11,6 +11,7 @@ import math
 import re
 import shlex
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -19,7 +20,7 @@ import yaml
 from .config import resolve_archived_generator_overrides, semantic_generator_overrides, with_kv_warmup_defaults
 from .cpu_affinity import inspect_cpu_affinity
 from .native_artifact import NativeCollection, _rank_artifacts
-from .planner import FPMCell, FPMCollectionPlan, _canonical_hash, aisim_vllm_plan
+from .planner import FPMCell, FPMCollectionPlan, _canonical_hash
 from .runtime.fpm_memory_observer import EXECUTION_SUPPORTED_VERSIONS, audited_release
 from .runtime_memory import _dtype, _resolved_cache_dtype, _validate_graph, _validate_precision, _validate_revision
 
@@ -85,24 +86,20 @@ def _requested_scheduling(flags: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-# The first tokens of the frozen engine command of a vLLM cell, by producer: Dynamo's vLLM worker, or AISim's vLLM
-# launcher started by path (vllm_fpm_builder.py LAUNCHER_COMMAND; a test compares the two).
-_DYNAMO_WORKER_COMMAND = ("python3", "-m", "dynamo.vllm")
-_AISIM_LAUNCHER_COMMAND = ("python3", "/tmp/fpm-bench/vllmbench_launcher.py")
+def _effective_launch(plan: FPMCollectionPlan, cell_dir: Path, *, argv: Sequence[str] | None = None) -> dict[str, Any]:
+    """Read the flags of the engine's frozen launch; never evaluate archived shell.
 
-
-def _effective_launch(plan: FPMCollectionPlan, cell_dir: Path) -> dict[str, Any]:
-    """Read the literal argv array of the cell's frozen launch; never evaluate archived shell.
-
-    The array is the command of the producer the plan names. Both producers hand the same vLLM flags to vLLM's
-    own parser, so the flags read the same way.
+    Without ``argv`` they are read from the generator's literal argv array in ``run.sh``. ``argv`` holds the
+    arguments that a rank result of the self-benchmark contract records (``engine.argv``), which the validation
+    of the cell has held to the record of the launch: they are read in the place of ``run.sh``. Everything else
+    is held either way: the files of the launch, the archived deployment inputs and the model path.
     """
     try:
         for name in ("fpm_env.sh", "collector-runtime-env.sh"):
             (cell_dir / name).read_bytes()
         deployment = json.loads((cell_dir.parent.parent / "generator-overrides.json").read_text())
         request = json.loads((cell_dir / "generator-request.json").read_text())
-        script = (cell_dir / "run.sh").read_text()
+        script = (cell_dir / "run.sh").read_text() if argv is None else ""
     except FileNotFoundError as error:
         raise _MissingExecutionEvidence(f"frozen generated launch is missing: {error.filename}") from error
     if not isinstance(deployment, dict):
@@ -128,13 +125,13 @@ def _effective_launch(plan: FPMCollectionPlan, cell_dir: Path) -> dict[str, Any]
         raise ValueError("generated ServiceConfig must be an object")
     if service.get("model_path") != expected_model:
         raise ValueError("generated model path differs from the plan and its explicit checkpoint mount")
-    commands = re.findall(r"^engine_command=\((.*)\)$", script, re.MULTILINE)
-    if len(commands) != 1:
-        raise _MissingExecutionEvidence("frozen launch does not contain one literal generated engine_command array")
-    argv = shlex.split(commands[0])
-    expected_command = _AISIM_LAUNCHER_COMMAND if aisim_vllm_plan(plan) else _DYNAMO_WORKER_COMMAND
-    if tuple(argv[: len(expected_command)]) != expected_command:
-        raise _MissingExecutionEvidence("frozen launch uses an unsupported engine command")
+    if argv is None:
+        commands = re.findall(r"^engine_command=\((.*)\)$", script, re.MULTILINE)
+        if len(commands) != 1:
+            raise _MissingExecutionEvidence("frozen launch does not contain one literal generated engine_command array")
+        argv = shlex.split(commands[0])
+        if argv[:3] != ["python3", "-m", "dynamo.vllm"]:
+            raise _MissingExecutionEvidence("frozen launch uses an unsupported engine command")
     # The current generator emits one shell-quoted token per argument. Read
     # only these literal tokens, including argparse's --option=value form.
     flags = {}
@@ -345,7 +342,9 @@ def _validate_native_attention_groups(groups, worker):
         raise ValueError("execution attention backends differ from the validated initialized worker")
 
 
-def _inspect_config(payload, cell, plan, flags, missing, failures, native_worker=None):
+def _inspect_config(
+    payload, cell, plan, flags, missing, failures, native_worker=None, *, allow_unpinned_snapshot=False
+):
     native_model = native_worker["resolved_config"]["model_config"] if native_worker is not None else None
     config = payload.get("resolved_config")
     if not isinstance(config, dict):
@@ -445,8 +444,8 @@ def _inspect_config(payload, cell, plan, flags, missing, failures, native_worker
             if valid[section][name] != value:
                 if flag == "--model" and (
                     _matches_pinned_hub_snapshot(value, config["model_config"], revisions, native_model)
-                    # Reported below as a missing pin.
-                    or _is_unpinned_hub_snapshot(value, valid[section][name], revisions)
+                    # The missing pin is reported below.
+                    or (allow_unpinned_snapshot and _is_unpinned_hub_snapshot(value, valid[section][name], revisions))
                 ):
                     continue
                 failures.append(f"runtime {section}.{name} differs from generated {flag}")
@@ -587,13 +586,28 @@ def file_evidence(path: Path, raw: bytes | None = None) -> dict[str, Any]:
 
 
 def inspect_execution_evidence(
-    cell: FPMCell, raw_root: Path, collection: NativeCollection, *, plan: FPMCollectionPlan, evidence_version: int = 2
+    cell: FPMCell,
+    raw_root: Path,
+    collection: NativeCollection,
+    *,
+    plan: FPMCollectionPlan,
+    evidence_version: int = 2,
+    engine_argv: Sequence[str] | None = None,
+    native_graphs: Sequence[dict[str, Any]] | None = None,
+    measurements: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Require actual worker observations; native point expectations stay labelled.
 
     The caller first validates native point/rank/timing integrity. Missing
     execution observations leave qualification incomplete without invalidating
     historical timing artifacts or manufacturing a requested backend identity.
+
+    The last three arguments are what the result files of the cell say, for a backend of the self-benchmark
+    registry, whose files are not the rank artifacts of Dynamo's vLLM worker: ``engine_argv`` the arguments the
+    engine was started with (``_effective_launch``), ``native_graphs`` the graph configuration of each rank
+    (``dp_rank``, ``config`` and ``source``, the ``file_evidence`` of its file), and ``measurements`` what the
+    ``measurement_evidence`` of the backend returned. One that is None is read from the launch script and from
+    the rank artifacts.
     """
     if type(evidence_version) is not int or evidence_version not in {1, 2}:
         raise ValueError("unsupported execution evidence version")
@@ -601,7 +615,7 @@ def inspect_execution_evidence(
     failures = []
     flags = None
     try:
-        flags = _effective_launch(plan, raw_root.parent)
+        flags = _effective_launch(plan, raw_root.parent, argv=engine_argv)
     except _MissingExecutionEvidence as error:
         missing.append(str(error))
     except (ValueError, TypeError) as error:
@@ -712,7 +726,16 @@ def inspect_execution_evidence(
                 missing.append(f"runtime model snapshot evidence: {error}")
             except (OSError, ValueError, KeyError, TypeError) as error:
                 failures.append(f"runtime model snapshot evidence: {error}")
-        _inspect_config(payload, cell, plan, flags, missing, failures, native_worker)
+        _inspect_config(
+            payload,
+            cell,
+            plan,
+            flags,
+            missing,
+            failures,
+            native_worker,
+            allow_unpinned_snapshot=engine_argv is not None,
+        )
         config = payload.get("resolved_config")
         scheduler = config.get("scheduler_config") if isinstance(config, dict) else None
         scheduling["observed_workers"].append(
@@ -748,13 +771,14 @@ def inspect_execution_evidence(
         and all(type(item["async_scheduling"]) is bool for item in scheduling["observed_workers"])
         else "unestablished"
     )
-    native_graphs = []
-    for path, payload in _rank_artifacts(raw_root):
-        native_graphs.append(
+    if native_graphs is None:
+        native_graphs = [
             {"dp_rank": payload["dp"]["rank"], "config": payload.get("cudagraph"), "source": file_evidence(path)}
-        )
-        if not isinstance(payload.get("cudagraph"), dict):
-            missing.append(f"native graph configuration unreported for {path.name}")
+            for path, payload in _rank_artifacts(raw_root)
+        ]
+    for graph in native_graphs:
+        if not isinstance(graph["config"], dict):
+            missing.append(f"native graph configuration unreported for {Path(graph['source']['path']).name}")
     regimes = Counter(measurement.kv_seed_regime or "unreported" for measurement in collection.points)
     if "unreported" in regimes:
         missing.append("per-point KV initialization regime is unreported")
@@ -782,13 +806,14 @@ def inspect_execution_evidence(
         failures.extend(f"CPU affinity: {message}" for message in cpu["failures"])
     dispatch = "unreported"
     if evidence_version == 2:
-        from .measurement_evidence import extract_measurement_evidence
+        if measurements is None:
+            from .measurement_evidence import extract_measurement_evidence
 
-        measurements = extract_measurement_evidence(raw_root, collection)
+            measurements = extract_measurement_evidence(raw_root, collection)
         missing.extend(f"measurement evidence: {reason}" for reason in measurements["reasons"])
         for point in measurements["points"].values():
             missing.extend(f"measurement evidence: {reason}" for reason in point["reasons"])
-        if measurements["warmup_evidence"]:
+        if measurements.get("warmup_evidence"):
             dispatch = (
                 "observed" if "observed_per_call_graph_dispatch" not in measurements["unobserved"] else "incomplete"
             )
@@ -797,7 +822,7 @@ def inspect_execution_evidence(
         "missing_evidence": sorted(set(missing)),
         "failures": sorted(set(failures)),
         "observed_workers": workers,
-        "native_graph_config": native_graphs,
+        "native_graph_config": list(native_graphs),
         "kv_seed_regime_counts": dict(regimes),
         "cpu_affinity": cpu,
         **({"scheduling": scheduling} if evidence_version == 2 else {}),

@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 from collector.fpm_forward.slurm import SlurmCellRunner
 
-pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
+pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
@@ -897,6 +897,7 @@ def test_darwin_cleanup_waits_for_communicate_owner_to_reap(monkeypatch):
     assert denied[:2] == [signal.SIGTERM, 0]
 
 
+@pytest.mark.usefixtures("dynamo_vllm_producer")
 @pytest.mark.parametrize("actual_version", ["0.25.1", "0.24.0"])
 def test_profile_campaign_observes_slurm_version_before_native_collection(tmp_path, monkeypatch, actual_version):
     """Run the real profile campaign; only external Slurm/container operations are faked."""

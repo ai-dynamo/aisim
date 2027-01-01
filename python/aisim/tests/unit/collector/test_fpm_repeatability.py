@@ -1058,30 +1058,6 @@ def test_fallback_commit_satisfies_revision_and_model_evidence(campaign, tmp_pat
     assert "runtime model_config.model differs from generated --model" not in result["failures"]
 
 
-@pytest.mark.parametrize("repository", ["launched", "another"])
-def test_a_hub_snapshot_without_a_source_pin_is_missing_evidence_and_no_other_model(campaign, repository):
-    """A plan without an FPM profile pins no revision, and its offline engine names the snapshot directory."""
-    plan, source, checkpoint = campaign
-    plan = replace(plan, _fpm_profile_json=None)
-    _write_campaign(source, checkpoint, plan)
-    name = plan.model_path.replace("/", "--") if repository == "launched" else "other--model"
-    snapshot = f"/hub/models--{name}/snapshots/{'a' * 40}"
-    _mutate_workers(
-        source,
-        lambda payload: payload["resolved_config"]["model_config"].update(
-            model=snapshot, revision=None, loaded_config_commit_hash="a" * 40
-        ),
-    )
-    cell = plan.cells[0]
-    raw = source / "cells" / cell.cell_id / "raw"
-    collection = validate_native_collection(cell, raw, expected_plan_sha256=plan.sha256, expected_attempt_id="source")
-    result = execution_evidence.inspect_execution_evidence(cell, raw, collection, plan=plan)
-    mismatch = "runtime model_config.model differs from generated --model"
-    assert (mismatch in result["failures"]) is (repository == "another")
-    assert "source has no pinned model revision" in result["missing_evidence"]
-    assert result["status"] == ("incomplete" if repository == "launched" else "failed")
-
-
 def test_explicit_checkpoint_mount_does_not_accept_a_hub_snapshot_alias(campaign):
     plan, source, checkpoint = campaign
     revision = "a" * 40

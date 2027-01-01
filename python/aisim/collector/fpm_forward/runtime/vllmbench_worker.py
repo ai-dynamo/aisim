@@ -4,20 +4,20 @@
 # components/src/dynamo/vllm/benchmark_worker_extension.py, gc_policy.py and benchmark_worker.py at
 # 77723136624bbcb3270725443f9026dcd6f45d27, joined into one module. See THIRD_PARTY_NOTICES.md.
 
-"""Model-worker side of AISim's vLLM self-benchmark: the worker extensions, the GC policy and the benchmark worker.
+"""Model-worker side of AISim's vLLM self-benchmark: the worker extension, the GC policy and the benchmark worker.
 
 This module runs inside the vLLM pod, where AISim is not installed: standard library, ``torch``, vLLM and the
-sibling modules ``vllmbench_points`` and ``vllmbench_kv_groups`` by flat name. vLLM resolves its three classes
+sibling modules ``vllmbench_points`` and ``vllmbench_kv_groups`` by flat name. vLLM resolves its two classes
 by qualified name (``vllmbench_points`` holds the paths) in the processes it spawns.
 
-Worker extensions
+Worker extension
     ``AsyncLLM.collective_rpc`` reaches the model workers through the engine-core
     client, which encodes the RPC with msgpack and refuses a Python callable
     unless ``VLLM_ALLOW_INSECURE_SERIALIZATION=1``; a method name always goes
     through. vLLM adds the class named by ``--worker-extension-cls`` to every
     model worker's bases, so a method defined on ``FpmBenchmarkWorkerExtension``
-    can be called as ``collective_rpc("<method name>")``. The launcher calls them
-    by name after a self-benchmark.
+    can be called as ``collective_rpc("<method name>")``. The launcher calls
+    ``fpm_engine_probe`` this way, before the first measured step.
 
 GC pause mitigation
     CPython gen2 (full) collections walk every tracked object and trigger on
@@ -35,30 +35,30 @@ GC pause mitigation
     The policy's only goal is keeping GC pauses out of measured wall_time:
     automatic gen2 collections are disabled entirely and the periodic tick
     only freezes (no traversal, no pause). Cyclic garbage is therefore NOT
-    reclaimed while the policy is active - acceptable for benchmark sweeps;
-    long-running processes can reclaim it by calling :func:`gc_maintain`
-    from an untimed window.
+    reclaimed while the policy is active - acceptable for benchmark sweeps.
 
-    The policy is env-gated and off by default:
+    The policy is off by default. A model worker reads it from its environment
+    (the names are ``ENV_GC_POLICY`` and ``ENV_GC_FREEZE_INTERVAL`` of
+    ``vllmbench_points``), where the launcher sets both for every run:
 
-      DYN_FPM_GC_POLICY=freeze        enable the periodic freeze loop
-      DYN_FPM_GC_FREEZE_INTERVAL_S=60 tick interval in seconds
+      VLLMBENCH_GC_POLICY=freeze         enable the periodic freeze loop
+      VLLMBENCH_GC_FREEZE_INTERVAL_S=60  tick interval in seconds, at least 1
 
     Coverage:
-      * worker processes  - pass ``--worker-extension-cls
-        vllmbench_worker.FpmGcWorkerExtension``; resolving the class
-        imports this module inside every worker, which auto-starts the
-        policy (no collective_rpc required). The RPC methods remain
-        available for explicit control.
+      * worker processes  - resolving the worker extension imports this module
+        inside every worker, which starts the policy (no collective_rpc
+        required). It ends with the process.
       * engine-core process - ``VllmBenchScheduler`` imports this module,
-        calls :func:`start_gc_policy` when benchmarking starts, and
-        :func:`stop_gc_policy` when it deactivates.
+        calls :func:`start_gc_policy` with the values of its benchmark config
+        when benchmarking starts, and :func:`stop_gc_policy` when it
+        deactivates.
 
-    Apart from that env-gated start, importing this module has no side effect.
+    Apart from the start the environment asks for, importing this module has no
+    side effect.
 
 Benchmark worker
     GPU-side initialization of private self-benchmark recurrent states. Only the
-    opt-in benchmark worker (``--benchmark-randomize-kda-state``) uses
+    opt-in benchmark worker (engine option ``recurrent_state`` ``random``) uses
     ``BenchmarkWorker``. Real attention prefixes are untouched; random recurrent
     states are a synthetic performance input, not valid model history.
     Preparation finishes in the discarded admission step.
@@ -82,7 +82,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.gpu_worker import Worker
 from vllmbench_kv_groups import kv_group_is_state
-from vllmbench_points import RANDOM_KDA_BOUND, RANDOM_KDA_REQUEST_PREFIX
+from vllmbench_points import ENV_GC_FREEZE_INTERVAL, ENV_GC_POLICY, RANDOM_KDA_BOUND, RANDOM_KDA_REQUEST_PREFIX
 
 # A child of vLLM's logger. vLLM configures only its own logger tree in the EngineCore and worker processes, so a
 # logger outside that tree would drop every INFO line of the GC policy there.
@@ -95,34 +95,23 @@ logger = logging.getLogger(f"vllm.{__name__}")
 
 
 class FpmBenchmarkWorkerExtension:
-    """vLLM worker extension for the launcher's post-benchmark worker calls."""
+    """vLLM worker extension for the worker call of the launcher."""
 
     # Set by vLLM's WorkerBase. A bare annotation adds no class attribute, so it
     # cannot trip vLLM's check for names the worker class already has.
     vllm_config: Any
     rank: int
-
-    def fpm_disable_cudagraph_metrics(self) -> dict[str, Any]:
-        """Turn vLLM's ``cudagraph_metrics`` off in this worker.
-
-        The model runner reads the option on every step, so the change takes
-        effect from the next forward pass. The launcher calls this only when it
-        found the option, so a worker without ``vllm_config`` or its
-        ``observability_config`` fails the call.
-        """
-        self.vllm_config.observability_config.cudagraph_metrics = False
-        return {"cudagraph_metrics": False}
+    device: torch.device
 
     def fpm_engine_probe(self) -> dict[str, Any]:
-        """Report what this worker resolved: attention backends and graphs.
+        """Report what this worker resolved: attention backends, graphs and its GPU.
 
         vLLM chooses the attention backend inside the worker
         (``Attention.__init__`` -> ``get_attn_backend``) and never writes the
         result back into ``VllmConfig``, so the layer registry in
         ``compilation_config.static_forward_context`` is the only place the
-        resolved names exist. Same attribute names in vLLM 0.28.0 to 0.30.0.
-        A worker whose config lacks one of the fields read here fails the call,
-        which the launcher records as a failed probe.
+        resolved names exist. A worker whose config lacks one of the fields
+        read here fails the call, which ends the run.
         """
         compilation_config = self.vllm_config.compilation_config
         parallel_config = self.vllm_config.parallel_config
@@ -153,9 +142,8 @@ class FpmBenchmarkWorkerExtension:
         # vLLM zeroes parallel_config.data_parallel_rank on every engine for a
         # dense (non-MoE) model under external DP, keeping the true rank only
         # in data_parallel_index -- the same trap
-        # VllmBenchScheduler._resolve_dp_rank already routes around, so
-        # engine.resolved.dp_rank does not silently disagree with
-        # engine.parallel.data_parallel_rank / dp.rank in the same artifact.
+        # VllmBenchScheduler._resolve_dp_rank already routes around, so the
+        # rank named here is the one the scheduler of this worker reports.
         dp_rank = parallel_config.data_parallel_index
         # No live process group is guaranteed where this method runs.
         # vLLM orders ranks as DP x PP x PCP x TP, so derive the model-parallel
@@ -177,12 +165,21 @@ class FpmBenchmarkWorkerExtension:
                 int(size) for size in compilation_config.cudagraph_capture_sizes or []
             ],
             "capture_errors": capture_errors,
+            "host": {
+                "gpu_model": torch.cuda.get_device_name(self.device),
+                "torch": str(torch.__version__),
+                "cuda": torch.version.cuda,
+            },
         }
 
 
 # ---------------------------------------------------------------------------
 # GC policy: periodic gc.freeze() while benchmarking
 # ---------------------------------------------------------------------------
+
+# The words of ``measurement.gc_policy`` of a request.
+GC_POLICY_DEFAULT = "default"
+GC_POLICY_FREEZE = "freeze"
 
 _lock = threading.Lock()
 _started = False
@@ -191,39 +188,25 @@ _freeze_thread: threading.Thread | None = None
 _saved_gen2_threshold: int | None = None
 
 
-def _policy() -> str:
-    return os.environ.get("DYN_FPM_GC_POLICY", "").strip().lower()
+def _policy_of_environment() -> tuple[str, float]:
+    """The GC policy and the tick interval the launcher set for this process; ``default`` where it set none.
 
-
-def _interval_seconds() -> float:
-    raw = os.environ.get("DYN_FPM_GC_FREEZE_INTERVAL_S", "60")
-    try:
-        value = float(raw)
-    except ValueError:
-        logger.warning("invalid DYN_FPM_GC_FREEZE_INTERVAL_S=%r, using 60", raw)
-        return 60.0
-    if not math.isfinite(value):
-        logger.warning("invalid DYN_FPM_GC_FREEZE_INTERVAL_S=%r, using 60", raw)
-        return 60.0
-    return max(1.0, value)
-
-
-def gc_maintain() -> int:
-    """Reclaim cyclic garbage from an untimed window, then re-freeze.
-
-    Unfreeze first: the periodic ticks freeze unreachable-but-uncollected
-    cycles into the permanent generation, which ``gc.collect()`` never
-    scans. The full-heap walk this costs is why callers must be outside
-    any measured window.
+    The launcher writes both values itself, so an unknown word or a bad interval is an error of the run and no
+    reason to measure under another policy than the request names.
     """
-    # Serialize with the periodic tick: a freeze fired between unfreeze()
-    # and collect() would re-freeze the garbage this call is meant to
-    # reclaim, silently turning the maintenance pass into a no-op.
-    with _lock:
-        gc.unfreeze()
-        gc.collect()
-        gc.freeze()
-    return gc.get_freeze_count()
+    policy = os.environ.get(ENV_GC_POLICY) or GC_POLICY_DEFAULT
+    if policy == GC_POLICY_DEFAULT:
+        return policy, 0.0
+    if policy != GC_POLICY_FREEZE:
+        raise ValueError(f"{ENV_GC_POLICY}={policy!r} is not one of {GC_POLICY_DEFAULT}, {GC_POLICY_FREEZE}")
+    raw = os.environ.get(ENV_GC_FREEZE_INTERVAL)
+    try:
+        interval = float(raw or "")
+    except ValueError:
+        interval = math.nan
+    if not (math.isfinite(interval) and interval >= 1.0):
+        raise ValueError(f"{ENV_GC_FREEZE_INTERVAL}={raw!r} is not a number of seconds of at least 1")
+    return policy, interval
 
 
 def _freeze_loop(interval: float, stop: threading.Event) -> None:
@@ -234,7 +217,7 @@ def _freeze_loop(interval: float, stop: threading.Event) -> None:
             # the unfrozen heap) and never call gc.get_freeze_count() here
             # (it walks the whole permanent generation: measured 0.4-4s
             # pauses once millions of objects are frozen). Serialized with
-            # gc_maintain() through _lock.
+            # stop_gc_policy() through _lock.
             with _lock:
                 gc.freeze()
         except Exception:  # pragma: no cover - defensive
@@ -242,10 +225,10 @@ def _freeze_loop(interval: float, stop: threading.Event) -> None:
             raise
 
 
-def start_gc_policy() -> bool:
-    """Idempotently start the env-gated freeze loop in this process."""
+def start_gc_policy(policy: str, freeze_interval_seconds: float) -> bool:
+    """Idempotently start the freeze loop in this process when ``policy`` is ``freeze``."""
     global _started, _stop_event, _freeze_thread, _saved_gen2_threshold
-    if _policy() != "freeze":
+    if policy != GC_POLICY_FREEZE:
         return False
     with _lock:
         if _started:
@@ -257,11 +240,10 @@ def start_gc_policy() -> bool:
         t0, t1, _saved_gen2_threshold = gc.get_threshold()
         gc.set_threshold(t0, t1, 1 << 30)
         gc.freeze()
-        interval = _interval_seconds()
         _stop_event = threading.Event()
         _freeze_thread = threading.Thread(
             target=_freeze_loop,
-            args=(interval, _stop_event),
+            args=(freeze_interval_seconds, _stop_event),
             name="fpm-gc-freeze",
             daemon=True,
         )
@@ -269,7 +251,7 @@ def start_gc_policy() -> bool:
         _started = True
     logger.info(
         "FPM GC policy active: auto-gen2 disabled, gc.freeze() every %.0fs (pid=%d)",
-        interval,
+        freeze_interval_seconds,
         os.getpid(),
     )
     return True
@@ -306,8 +288,9 @@ def stop_gc_policy() -> None:
         _saved_gen2_threshold = None
     if thread is not None:
         thread.join(timeout=5.0)
-    # Serialized like gc_maintain(): a late tick must not interleave with
-    # the unfreeze/collect/freeze sequence.
+    # A late tick must not interleave with the unfreeze/collect/freeze
+    # sequence: a freeze between unfreeze() and collect() would re-freeze the
+    # garbage this is meant to reclaim.
     with _lock:
         gc.unfreeze()
         gc.collect()
@@ -323,23 +306,6 @@ def stop_gc_policy() -> None:
         "FPM GC policy stopped: auto-gen2 restored, serving freeze re-established (pid=%d)",
         os.getpid(),
     )
-
-
-class FpmGcWorkerExtension(FpmBenchmarkWorkerExtension):
-    """vLLM worker extension exposing GC control inside worker processes.
-
-    vLLM takes one extension class and this one replaces the benchmark
-    extension when ``DYN_FPM_GC_POLICY`` is set, so it inherits its methods.
-    """
-
-    def fpm_gc_start(self) -> bool:
-        return start_gc_policy()
-
-    def fpm_gc_stop(self) -> None:
-        return stop_gc_policy()
-
-    def fpm_gc_maintain(self) -> int:
-        return gc_maintain()
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +349,7 @@ class BenchmarkWorker(Worker):
                 for name in group.layer_names:
                     self._benchmark_kda_layers.append((group_id, name, context[name].kv_cache))
         if not self._benchmark_kda_layers:
-            raise ValueError("--benchmark-randomize-kda-state requires recurrent cache groups")
+            raise ValueError("a random recurrent state needs a model with recurrent cache groups")
         # V1 wraps zeroing on the runner; V2 exposes the zeroer directly.
         # Native initialization can omit the V2 zeroer when the cache dtype
         # needs no automatic zeroing, but benchmark shadows still request it.
@@ -399,11 +365,6 @@ class BenchmarkWorker(Worker):
             raise ValueError("Random KDA benchmarking requires a vLLM GPU runner KV-zeroing API")
         self._benchmark_zero_block_ids = zero_blocks
         self._benchmark_kda_active = True
-
-    def finish_benchmark_kda_state(self) -> None:
-        """Called by the launcher after the benchmark, including benchmark failure cleanup."""
-        self._benchmark_kda_active = False
-        self._benchmark_kda_layers = []
 
     @torch.inference_mode()
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
@@ -442,6 +403,6 @@ class BenchmarkWorker(Worker):
 # worker_extension_cls or worker_cls (vllmbench_points holds the class paths
 # as literals for the same reason: importing this module starts the policy in
 # the importing process). The engine-core process instead imports lazily and
-# starts from VllmBenchScheduler._bench_init, so an engine without an active
-# benchmark never runs the policy. No-op unless DYN_FPM_GC_POLICY is set.
-start_gc_policy()
+# starts from VllmBenchScheduler._bench_start, so an engine without an active
+# benchmark never runs the policy. No-op unless the environment asks for the policy.
+start_gc_policy(*_policy_of_environment())

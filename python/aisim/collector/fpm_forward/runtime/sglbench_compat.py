@@ -12,11 +12,14 @@ This module is the only place where the launcher's process calls SGLang. It pars
 server arguments, builds the in-process engine with another scheduler entry, sends one batch of prompts and
 returns what each request reported, and reads the vocabulary, the child processes and the model's expert
 keys. It also turns texts into token ids with the served tokenizer and names the class of that tokenizer. It
-decides nothing about the run: it rejects no setup, plans no point and reads no log.
+says what the package tells about its build and what the model config tells about the model, whether SGLang
+took a stop signal for itself, and it stops SGLang's watchdog of its child processes. It decides nothing about
+the run: it rejects no setup, plans no point and reads no log.
 
-Public functions: ``sglang_version``, ``load_plugins``, ``parse_server_args``, ``resolve``, ``resolved_dict``,
-``platform_facts``, ``model_expert_keys``, ``build_engine``, ``generate_batch``, ``vocabulary``,
-``model_vocabulary_size``, ``encode_texts``, ``tokenizer_class``, ``child_pids`` and ``shutdown``.
+Public functions: ``sglang_version``, ``build_facts``, ``load_plugins``, ``parse_server_args``, ``resolve``,
+``resolved_dict``, ``platform_facts``, ``model_expert_keys``, ``model_facts``, ``build_engine``,
+``generate_batch``, ``vocabulary``, ``model_vocabulary_size``, ``encode_texts``, ``tokenizer_class``,
+``child_pids``, ``stop_requested``, ``stop_subprocess_watchdog`` and ``shutdown``.
 
 It runs inside the SGLang pod, where AISim is not installed. At module level it imports the standard library
 only. Every function imports SGLang inside its body, so the module imports on a machine without SGLang, torch
@@ -34,8 +37,8 @@ SGLang v0.5.22 (baa9befa381511cd4d56f83980951e5a45fffc6d) and
 v0.5.23 (297e54fd105e974cdf401e5b4d20253a22c16f90) of ``sgl-project/sglang`` (Apache-2.0), files under
 ``python/sglang``, read in the source at both tags:
 
-* ``__init__.py`` and ``version.py``: ``__version__``; ``Engine`` in ``__init__.py`` is a ``LazyImport``
-  instance (``utils.py``), which is not a class;
+* ``__init__.py`` and ``version.py``: ``__version__`` and ``__version_tuple__``; ``Engine`` in
+  ``__init__.py`` is a ``LazyImport`` instance (``utils.py``), which is not a class;
 * ``srt/plugins/__init__.py``, ``load_plugins``; ``launch_server.py`` calls it before
   ``prepare_server_args``;
 * ``srt/server_args.py``: ``prepare_server_args``, ``ServerArgs.resolve_once``, ``ServerArgs.resolved_dict``
@@ -45,11 +48,16 @@ v0.5.23 (297e54fd105e974cdf401e5b4d20253a22c16f90) of ``sgl-project/sglang`` (Ap
 * ``srt/runtime_context.py``, ``get_platform`` and ``PlatformContext``; ``srt/utils/common.py``, ``is_cuda``
   and ``is_hip``;
 * ``srt/configs/model_config.py``, ``ModelConfig.from_server_args`` and ``ModelConfig.__init__``
-  (``hf_config``, ``hf_text_config``, ``vocab_size``); ``srt/model_loader/utils.py``, ``_is_moe_model``;
+  (``model_path``, ``hf_config``, ``hf_text_config``, ``vocab_size``, ``dtype``) and
+  ``_get_and_verify_dtype``; ``srt/model_executor/model_runner.py``, where ``ModelRunner`` takes its dtype
+  from ``model_config.dtype``; ``srt/model_loader/utils.py``, ``_is_moe_model``;
   ``srt/models/step3_vl.py``, ``Step3TextMoEMLP``; ``srt/models/glm_image_vl.py``, ``GlmImageTextModel``
   (``embed_tokens``) and ``GlmImageForConditionalGeneration`` (the size of its output head);
-* ``srt/entrypoints/engine.py``, ``Engine``: ``run_scheduler_process_func``, ``__init__``,
+* ``srt/entrypoints/engine.py``, ``Engine``: ``run_scheduler_process_func``, ``__init__`` (which hands the
+  watchdog of the child processes to the tokenizer manager as ``_subprocess_watchdog``),
   ``_ensure_event_loop``, ``async_generate``, ``get_all_child_pids`` and ``shutdown``;
+* ``srt/utils/watchdog.py``, ``SubprocessWatchdog``: ``start``, ``stop``, ``_monitor_loop`` and
+  ``_check_processes``;
 * ``srt/managers/io_struct.py``, ``GenerateReqInput._determine_batch_size`` and ``_normalize_rid``, and the
   field ``dp_ranks`` of ``BatchTokenIDOutput`` and of ``BatchStrOutput``;
 * ``srt/managers/tokenizer_manager.py``, ``TokenizerManager``: ``generate_request``,
@@ -58,7 +66,9 @@ v0.5.23 (297e54fd105e974cdf401e5b4d20253a22c16f90) of ``sgl-project/sglang`` (Ap
   ``_stream_batch_responses``, ``_stream_one_response``, ``_coalesce_streaming_chunks``,
   ``_handle_batch_output``, ``_handle_abort_req``, ``_release_req_states_on_failure``,
   ``_validate_one_request``, ``sigterm_watchdog``, ``init_model_config``,
-  ``init_tokenizer_and_processor`` and ``_tokenize_texts`` (SGLang's own batch call of the tokenizer);
+  ``init_tokenizer_and_processor`` and ``_tokenize_texts`` (SGLang's own batch call of the tokenizer); the
+  property ``gracefully_exit``, the attribute ``_subprocess_watchdog`` that ``__init__`` sets to None, and
+  ``SignalHandler.sigterm_handler`` and ``running_phase_sigquit_handler`` of the same file;
 * ``srt/managers/schedule_batch.py``: the ``to_json`` forms of ``FINISH_LENGTH``, ``FINISH_MATCHED_TOKEN``
   and ``FINISH_ABORT``, and ``Req._check_token_based_finish``;
 * ``srt/managers/scheduler_components/output_streamer.py``, ``_GenerationStreamAccumulator.accept`` and
@@ -94,7 +104,7 @@ GPUs: ``encode_texts`` and ``tokenizer_class``, with the tokenizers of ``Qwen/Qw
 ``Qwen/Qwen3-0.6B``. ``model_vocabulary_size`` ran in two of them, smoke runs of the first model with SGLang
 0.5.23 at TP 2, whose text pools were built with the value it returned. The result file of the first does
 not hold the value: the launcher began to write it afterwards, as the upper end of
-``producer.content.pool.id_range``, wherever a result file has the ``pool`` record. The result file of the
+``protocol.content.pool.id_range``, wherever a result file has the ``pool`` record. The result file of the
 second holds it. At 0.5.22 it rests on the source, where it reads the attribute that ``vocabulary`` read on
 those engines.
 
@@ -109,8 +119,9 @@ engine with DP attention: more than four ranks (four ran in one prefill cell, on
 an answer that names another rank than planned or none, and a model other than that one. The files of those
 runs are not kept in this repository.
 
-Not run on any engine, and so resting on the source alone: an abort or a timeout of a call and
-``child_pids``. The tokenizer interface (``vocab_size``, ``all_special_ids``,
+Not run on any engine, and so resting on the source alone: an abort or a timeout of a call,
+``child_pids``, ``build_facts``, ``model_facts``, ``stop_requested`` and ``stop_subprocess_watchdog``. The
+tests of the four give them FAKE objects. The tokenizer interface (``vocab_size``, ``all_special_ids``,
 ``get_added_vocab`` and the batch call ``tokenizer(texts, add_special_tokens=False)``) belongs to the
 transformers library, whose source was not read; SGLang's use of the three names and of the batch call was.
 
@@ -147,26 +158,34 @@ TESTED_VERSIONS = ("0.5.22", "0.5.23")
 # - ``is_cuda`` and ``is_hip`` of ``get_platform()``. ``PlatformContext.__getattr__`` answers both from a
 #   table of probes (srt/runtime_context.py), and reading ``is_cuda`` calls ``torch.cuda.is_available()``
 #   (srt/utils/common.py), which asks the device;
-# - what an engine and a model config set on themselves while they are built (``loop``,
-#   ``tokenizer_manager``, ``hf_config``, ``hf_text_config``, ``vocab_size``), the tokenizer's attributes and
-#   its batch call, the request fields ``generate_batch`` sets and the chunk fields it reads. A change of one
-#   of these shows at the call that uses it.
-# The last two rows are of another kind: names this module does not import. ``dp_rank``, which
-# ``generate_batch`` reads from a chunk, is there only when both output records have the field ``dp_ranks``.
-# The scheduler writes the rank into a ``BatchTokenIDOutput``
-# (srt/managers/scheduler_components/output_streamer.py ``_GenerationStreamAccumulator.to_payload``), the
-# detokenizer copies it into the ``BatchStrOutput`` it sends on (srt/managers/detokenizer_manager.py
-# ``DetokenizerManager.handle_batch_token_id_out``), and the tokenizer manager reads it with
-# ``getattr(recv_obj, "dp_ranks", None)`` (srt/managers/tokenizer_manager.py
-# ``TokenizerManager._handle_batch_output``). A record without the field then gives a chunk without the key
-# and raises nothing, and a run with several attention-DP ranks would fail at its first call, after the model
-# was loaded. Both records are ``msgspec.Struct`` classes of srt/managers/io_struct.py, which the engine module
-# imports at both tags. A field of such a class is an attribute of the class, so the kind is "attribute" and
-# not "field", which is for dataclasses. That was seen with msgspec 0.21.1 on a class typed for the purpose,
-# and on SGLang's own classes when the preflight passed with both rows in the runs of 2026-11-18 (module
-# docstring).
+# - what an engine, a tokenizer manager and a model config set on themselves while they are built (``loop``,
+#   ``tokenizer_manager``, ``_subprocess_watchdog``, ``model_path``, ``hf_config``, ``hf_text_config``,
+#   ``vocab_size``, ``dtype``), the tokenizer's attributes and its batch call, the request fields
+#   ``generate_batch`` sets and the chunk fields it reads. A change of one of these shows at the call that
+#   uses it.
+# The last four rows are of another kind: names this module does not import.
+# - ``TokenizerManager.gracefully_exit`` is the property ``stop_requested`` reads on the manager of a built
+#   engine, and ``SubprocessWatchdog.stop`` the method ``stop_subprocess_watchdog`` calls on the object the
+#   engine handed that manager. Both are reached through the engine object, so no import shows them; the
+#   engine module imports both classes at both tags. Without the first a stop that SGLang took for itself
+#   would go unseen until SGLang ends the process, and without the second the watchdog would end the process
+#   while a stopped run still writes its result. Either would show only after the model was loaded.
+# - ``dp_rank``, which ``generate_batch`` reads from a chunk, is there only when both output records have the
+#   field ``dp_ranks``. The scheduler writes the rank into a ``BatchTokenIDOutput``
+#   (srt/managers/scheduler_components/output_streamer.py ``_GenerationStreamAccumulator.to_payload``), the
+#   detokenizer copies it into the ``BatchStrOutput`` it sends on (srt/managers/detokenizer_manager.py
+#   ``DetokenizerManager.handle_batch_token_id_out``), and the tokenizer manager reads it with
+#   ``getattr(recv_obj, "dp_ranks", None)`` (srt/managers/tokenizer_manager.py
+#   ``TokenizerManager._handle_batch_output``). A record without the field then gives a chunk without the
+#   key and raises nothing, and a run with several attention-DP ranks would fail at its first call, after
+#   the model was loaded. Both records are ``msgspec.Struct`` classes of srt/managers/io_struct.py, which
+#   the engine module imports at both tags. A field of such a class is an attribute of the class, so the
+#   kind is "attribute" and not "field", which is for dataclasses. That was seen with msgspec 0.21.1 on a
+#   class typed for the purpose, and on SGLang's own classes when the preflight passed with both rows in the
+#   runs of 2026-11-18 (module docstring).
 SGLANG_SEAM_NAMES = (
     ("sglang", "__version__", "name"),
+    ("sglang.version", "__version_tuple__", "name"),
     ("sglang.srt.plugins", "load_plugins", "name"),
     ("sglang.srt.server_args", "prepare_server_args", "name"),
     ("sglang.srt.server_args", "ServerArgs.resolve_once", "attribute"),
@@ -179,6 +198,8 @@ SGLANG_SEAM_NAMES = (
     ("sglang.srt.entrypoints.engine", "Engine.async_generate", "attribute"),
     ("sglang.srt.entrypoints.engine", "Engine.get_all_child_pids", "attribute"),
     ("sglang.srt.entrypoints.engine", "Engine.shutdown", "attribute"),
+    ("sglang.srt.managers.tokenizer_manager", "TokenizerManager.gracefully_exit", "attribute"),
+    ("sglang.srt.utils.watchdog", "SubprocessWatchdog.stop", "attribute"),
     ("sglang.srt.managers.io_struct", "BatchTokenIDOutput.dp_ranks", "attribute"),
     ("sglang.srt.managers.io_struct", "BatchStrOutput.dp_ranks", "attribute"),
 )
@@ -262,6 +283,30 @@ def sglang_version() -> str:
     if not isinstance(version, str):
         raise TypeError(f"sglang.__version__ is {version!r}, not a string")
     return version
+
+
+def build_facts() -> dict:
+    """What the installed SGLang package says about its build: ``{"version_tuple": [part, ...]}``.
+
+    ``sglang.version.__version_tuple__`` (``version.py``), the parts of the version beside the string
+    ``sglang_version`` returns. ``version.py`` takes both from ``sglang/_version.py``, a file that is written
+    when the package is built and is not in the source tree, so what a build puts there was not read. Without
+    that file it splits the version of the installed distribution at its dots, and every part is then text.
+    Each part is returned as it is, a whole number or text; ``TypeError`` for anything else. The value is a
+    record of the build and decides nothing: the caller compares ``sglang_version()`` with
+    ``TESTED_VERSIONS``.
+
+    It reads one attribute of a module that ``sglang`` imports anyway, and asks no device.
+    """
+    from sglang.version import __version_tuple__
+
+    parts = __version_tuple__
+    if not isinstance(parts, tuple) or not parts:
+        raise TypeError(f"sglang.version.__version_tuple__ is {parts!r}, not a tuple of version parts")
+    for part in parts:
+        if not _is_count(part) and type(part) is not str:
+            raise TypeError(f"sglang.version.__version_tuple__ holds {part!r}, which is neither an int nor a str")
+    return {"version_tuple": list(parts)}
 
 
 def load_plugins() -> None:
@@ -357,7 +402,11 @@ def model_expert_keys(server_args) -> dict:
     """
     from sglang.srt.configs.model_config import ModelConfig
 
-    model_config = ModelConfig.from_server_args(server_args)
+    return _expert_keys_of(ModelConfig.from_server_args(server_args))
+
+
+def _expert_keys_of(model_config) -> dict:
+    """The truthy expert keys of a built ``ModelConfig``; ``model_expert_keys`` says how they are looked up."""
     configs = []
     for part in _MODEL_CONFIG_PARTS:
         config = getattr(model_config, part)
@@ -372,6 +421,54 @@ def model_expert_keys(server_args) -> dict:
                 found[key] = value
                 break
     return found
+
+
+def model_facts(server_args) -> dict:
+    """The model as SGLang's model config holds it, in the four keys of the result's ``engine.model``.
+
+    Returns ``{"path": str, "architectures": [str, ...] | None, "dtype": str, "has_expert_layers": bool}``
+    from one ``ModelConfig.from_server_args(server_args)`` (srt/configs/model_config.py), the call
+    ``model_expert_keys`` makes; what is said there about the config, the weights and ``resolve`` holds here
+    as well. Each call builds a config of its own.
+
+    - ``path``: ``ModelConfig.model_path``, the place SGLang loads the model from. ``ModelConfig.__init__``
+      sets it from the resolved model path and replaces a remote address by the local folder it was fetched
+      to.
+    - ``architectures``: ``hf_config.architectures``, the class names the checkpoint's config gives, as a
+      list; None when the config names none.
+    - ``dtype``: the text of ``ModelConfig.dtype``, for example ``"torch.bfloat16"``. It is the torch dtype
+      SGLang loads the weights with (``_get_and_verify_dtype``: what ``--dtype`` names, or with ``auto`` the
+      dtype of the config, where a float32 config becomes float16, or bfloat16 for a Gemma model);
+      ``ModelRunner`` takes its dtype from it (srt/model_executor/model_runner.py). torch is not imported
+      here: the class of a torch dtype is told by its module and its name, as sglbench_recorder.py tells
+      the dtype of the KV pool, and the text has the same form.
+    - ``has_expert_layers``: whether ``model_expert_keys`` finds a key on this config.
+
+    ``TypeError`` when a value is not of the type named above, ``ValueError`` when a config part is missing.
+    Nothing here asks a device: the values are attributes of the config object.
+    """
+    from sglang.srt.configs.model_config import ModelConfig
+
+    model_config = ModelConfig.from_server_args(server_args)
+    path = model_config.model_path
+    if type(path) is not str or not path:
+        raise TypeError(f"ModelConfig.model_path is {path!r}, not a non-empty str")
+    expert_keys = _expert_keys_of(model_config)
+    architectures = getattr(model_config.hf_config, "architectures", None)
+    if architectures is not None:
+        if not isinstance(architectures, (list, tuple)) or not all(type(name) is str for name in architectures):
+            raise TypeError(f"hf_config.architectures is {architectures!r}, not a list of str")
+        architectures = list(architectures)
+    dtype = model_config.dtype
+    kind = type(dtype)
+    if (kind.__module__, kind.__name__) != ("torch", "dtype"):
+        raise TypeError(f"ModelConfig.dtype is a {kind.__module__}.{kind.__name__}, not a torch.dtype")
+    return {
+        "path": path,
+        "architectures": architectures,
+        "dtype": str(dtype),
+        "has_expert_layers": bool(expert_keys),
+    }
 
 
 def build_engine(server_args, scheduler_entry):
@@ -663,7 +760,7 @@ def generate_batch(engine, prompts, rids, max_new_tokens, timeout_seconds) -> li
     call is never sent again.
 
     ``SystemExit`` and ``KeyboardInterrupt`` pass through; the launcher's stop on a signal is a ``SystemExit``
-    (sglbench_launcher.py ``_StopRequested``). SGLang's own SIGTERM handling ends with ``sys.exit(0)`` inside a
+    (selfbench_driver.py ``StopRequested``). SGLang's own SIGTERM handling ends with ``sys.exit(0)`` inside a
     task of the loop (``TokenizerManager.sigterm_watchdog``). By asyncio's rules that would leave the running
     call as ``SystemExit`` too; that path was read and not run.
     """
@@ -867,6 +964,54 @@ def child_pids(engine) -> list[int]:
         if not _is_count(pid):
             raise TypeError(f"Engine.get_all_child_pids() holds {pid!r}, which is not a process id")
     return pids
+
+
+def stop_requested(engine) -> bool:
+    """Whether SGLang took a stop signal for itself: ``engine.tokenizer_manager.gracefully_exit``.
+
+    ``TokenizerManager.gracefully_exit`` (srt/managers/tokenizer_manager.py) is a property over a bool that
+    ``TokenizerManager.__init__`` sets to False. With its first request the manager puts handlers of its own
+    on the engine's loop for SIGTERM and SIGQUIT, when it runs in the main thread
+    (``TokenizerManager.auto_create_handle_loop``). While the loop runs, a SIGTERM then reaches
+    ``SignalHandler.sigterm_handler`` and not the handler the process had; it sets the property to True and
+    nothing else. ``TokenizerManager.sigterm_watchdog``, a task of the same loop, looks at the property every
+    five seconds, waits for the requests that are running, stops the watchdog of the child processes, asks
+    the schedulers to leave and then kills every descendant of this process. So a caller that wants to hear
+    of a stop asks here after every engine call.
+
+    The read sends nothing and changes nothing. ``TypeError`` when the value is not a bool.
+    """
+    value = engine.tokenizer_manager.gracefully_exit
+    if type(value) is not bool:
+        raise TypeError(f"tokenizer_manager.gracefully_exit is {value!r}, not a bool")
+    return value
+
+
+def stop_subprocess_watchdog(engine) -> bool:
+    """Stop SGLang's watchdog of its child processes; True when there was one to stop.
+
+    The watchdog is ``engine.tokenizer_manager._subprocess_watchdog``, a private attribute.
+    ``TokenizerManager.__init__`` sets it to None and ``Engine.__init__`` (srt/entrypoints/engine.py) then
+    stores the watchdog it started there, so None means that SGLang started none. A
+    ``SubprocessWatchdog`` (srt/utils/watchdog.py) looks at the child processes once a second from a thread
+    of its own, and when one of them has ended with another status than 0 it sends SIGQUIT to this process
+    (``_check_processes``), which SGLang answers by killing the process tree, this process included
+    (``SignalHandler.running_phase_sigquit_handler``, and before the first request the handler
+    ``_set_envs_and_config`` of the engine module installs for the launch, unless the operator named one of
+    their own). ``SubprocessWatchdog.stop`` sets the event that ends
+    the thread and waits up to two of its intervals for it. SGLang calls it at three places before it ends
+    children itself: in that handler, in ``TokenizerManager.sigterm_watchdog`` and in ``Engine.shutdown``,
+    there only after the gRPC server was stopped.
+
+    A caller that goes on after a stop, to write what it holds while the schedulers may already be leaving,
+    calls this first. A second call finds a stopped watchdog and stops it again, which does nothing more.
+    What ``stop`` raises passes through.
+    """
+    watchdog = engine.tokenizer_manager._subprocess_watchdog
+    if watchdog is None:
+        return False
+    watchdog.stop()
+    return True
 
 
 def shutdown(engine) -> None:

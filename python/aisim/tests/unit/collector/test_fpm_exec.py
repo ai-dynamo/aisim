@@ -1723,6 +1723,8 @@ def test_fpm_exec_consumes_only_contract_environment():
         "FPM_SLURM_CPUS_PER_TASK",
         "FPM_SLURM_CPU_BIND",
         "FPM_LOCAL_GPU_COUNT",
+        "FPM_EXITS_WHEN_DONE",
+        "FPM_DISCOVERY",
     }
     assert consumed <= allowed, sorted(consumed - allowed)
 

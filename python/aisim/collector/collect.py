@@ -6460,7 +6460,7 @@ def export_collector_system(gpu: str | None) -> None:
 def main():
     global logger
     parser = argparse.ArgumentParser(description="Collect performance data for backends")
-    parser.add_argument("--backend", type=str, choices=["trtllm", "sglang", "vllm"], default="trtllm")
+    parser.add_argument("--backend", type=str, choices=["trtllm", "sglang", "vllm"], default=None)
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     parser.add_argument(
         "--ops",
@@ -6627,6 +6627,11 @@ def main():
     # reject_fpm_arguments_without_fpm keeps them explicit-only.
     add_fpm_generator_arguments(parser)
     args = parser.parse_args()
+    # The backend of an op collection is trtllm unless one is named. An FPM collection has no backend of its
+    # own to fall back on, so it must tell a backend that was named from one that was not.
+    backend_named = args.backend is not None
+    if not backend_named:
+        args.backend = "trtllm"
     from collector.fpm_forward.config import reject_fpm_arguments_without_fpm
 
     try:
@@ -6651,6 +6656,10 @@ def main():
         parser.error("--include-long-context applies to operation collection, not fpm_forward")
     if fpm_requested and set(args.ops or ()) != {FPM_FORWARD_OP}:
         parser.error("fpm_forward must be collected alone; do not mix campaign and local op entries")
+    if fpm_requested and not backend_named:
+        from collector.fpm_forward.selfbench_registry import selfbench_backend_names
+
+        parser.error(f"fpm_forward requires --backend: one of {', '.join(selfbench_backend_names())}")
     if fpm_requested and not (args.model_path or args.model_architecture or args.model_cases):
         parser.error("fpm_forward requires --model-path, --model-architecture, or --model-cases")
     if args.include_long_context and not (

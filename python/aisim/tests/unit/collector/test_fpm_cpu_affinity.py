@@ -16,7 +16,7 @@ from collector.fpm_forward.runtime import fpm_memory_observer as observer
 from .test_fpm_profile_collection import no_models_or_timing_data  # noqa: F401
 from .test_fpm_repeatability import _write_campaign, campaign  # noqa: F401
 
-pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
+pytestmark = pytest.mark.unit
 
 
 def _snapshot(host, pid, cpus):
@@ -277,6 +277,7 @@ def test_launcher_support_threads_must_stay_inside_its_main_thread_pool(tmp_path
     assert "outside the launcher CPU pool" in str(_inspect(tmp_path, context)["failures"])
 
 
+@pytest.mark.usefixtures("dynamo_vllm_producer")
 @pytest.mark.parametrize("state", ["missing", "qualified", "failed"])
 def test_fresh_cpu_policy_gates_readiness_and_quality_without_discarding_native_rows(
     campaign,  # noqa: F811

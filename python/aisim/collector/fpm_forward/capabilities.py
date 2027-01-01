@@ -480,14 +480,13 @@ def resolve_model_capability(
     # pure TP is a backend capability rather than an attention-family
     # capability. Enumerate it for every MoE checkpoint; the target runtime
     # remains authoritative for exact topology and quantization alignment.
-    # SGLang has the layout as well: with its default expert-parallel size of 1
-    # every tensor-parallel rank holds a slice of every expert, so --tp-size N
-    # alone is pure TP (sglang_fpm_builder.py, ``_EXPERT_PARALLEL_SWITCH``).
-    # The DeepSeek-V4.1 profile above keeps the vLLM-only form: no SGLang plan
-    # is made for that model, which the planner refuses for its execution
-    # identity (planner.py, "does not support a model with an FPM execution
-    # identity").
-    allow_pure_tp = is_moe and backend in ("vllm", "sglang")
+    # A backend of the self-benchmark registry says whether it has the layout
+    # as well (selfbench_api.py, ``Backend.moe_pure_tp``), and its own module
+    # says why. The DeepSeek-V4.1 profile above keeps the vLLM-only form.
+    from .selfbench_registry import selfbench_backend
+
+    selfbench = selfbench_backend(backend)
+    allow_pure_tp = is_moe and (backend == "vllm" or (selfbench is not None and selfbench.moe_pure_tp))
     return ModelCapabilityProfile(
         architecture=architecture,
         model_family=model_family,

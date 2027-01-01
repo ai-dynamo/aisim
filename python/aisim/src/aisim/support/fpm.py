@@ -5,15 +5,18 @@
 
 from __future__ import annotations
 
+import io
 import json
+import re
 import shlex
 import sys
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
 from pathlib import Path
 
 from aisim import fpm_contract
 from aisim.fpm_advisory import prefill_graph_advisory
 
+from .producer import LAUNCHER_IMAGE, launcher_refusal, needs_runtime_version, require_launcher_support
 from .schema import EXTERNAL_SYSTEM_COLLECTION, FPMDeployment, SupportRequest
 
 
@@ -39,6 +42,8 @@ def fpm_cli_args(
     command names no producer, and the collector's own default is AISim's launcher, so whoever previews, resolves
     or runs it for such a request takes ``execution_command``.
     """
+    # Whoever plans, previews, runs or finalizes a request gets here, before the collector reads the command.
+    require_launcher_support(request)
     if limit is not None and (not smoke or type(limit) is not int or limit < 1):
         raise ValueError("limit must be a positive cell count and requires smoke=True")
     root = Path(output_dir).expanduser().resolve()
@@ -58,17 +63,8 @@ def fpm_cli_args(
         )
         deployment = deployment.model_copy(update={"cpus_per_task": cpus, "cpu_bind": binding})
     profile = request.profile_deployment()
-    from .runtime import runtime_collection_inputs, runtime_probe_manifest
+    from .runtime import runtime_collection_inputs
 
-    if request.collection.producer == "aisim" and runtime_probe_manifest(request) is not None:
-        # The collector refuses the instrumentation flags of such a command with its own option names. Whoever
-        # plans, previews, runs or finalizes the request gets the request field here, before a plan is written.
-        raise ValueError(
-            "collection.vllm_producer: aisim cannot collect a profile that holds an accepted runtime probe: the "
-            "probe ran Dynamo's vLLM worker with an instrumentation bundle, which AISim's launcher does not start, "
-            "and the collection is held against that probe; set collection.vllm_producer: dynamo, which needs "
-            f"{fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE}"
-        )
     if hardware_path is None:
         runtime_arguments, deployment = runtime_collection_inputs(
             request, deployment, _finalized_source=_finalized_source
@@ -291,6 +287,52 @@ def _resolve_execution(command: list[str], *, preview_request: SupportRequest | 
     return args, resolved
 
 
+def _require_usable_decode(plan) -> None:
+    """Refuse a plan whose decode rows direct timing will leave out: no smoke of it can admit a full collection."""
+    from collector.fpm_forward.selfbench_registry import plan_backend
+    from collector.fpm_forward.vllm_backend import fabricated_decode_cells
+
+    if plan_backend(plan) is None or plan.backend != "vllm":
+        return
+    reason = fabricated_decode_cells(plan)
+    if reason is not None:
+        raise ValueError(
+            f"this collection is not started, because its decode cells could never admit the full one: {reason}"
+        )
+
+
+def require_collector_plan(
+    request: SupportRequest, deployment: FPMDeployment | None, output_dir: str | Path, *, smoke: bool
+) -> None:
+    """Refuse a request that the collector does not plan, or whose smoke could admit no full collection.
+
+    Writes nothing. The run that follows plans again and says what there is to say, so the output of an accepted plan
+    is dropped here.
+    """
+    command = execution_command(
+        request, fpm_cli_args(request, output_dir=output_dir, plan_only=True, smoke=smoke, deployment=deployment)
+    )
+    said = io.StringIO()
+    try:
+        with redirect_stderr(said):
+            resolved = _resolve_execution(command, preview_request=request if request.fpm_profile is not None else None)
+    except BaseException:
+        print(said.getvalue(), end="", file=sys.stderr)
+        raise
+    _require_usable_decode(resolved[1][0])
+
+
+def _at_its_label(request: SupportRequest) -> SupportRequest | None:
+    """The request as if its image ran the release that its data label names, or None when the label names none that
+    the launcher takes. The label is free text; the version of the image decides once it is read."""
+    label = request.identity.framework_version
+    if label is None or re.match(r"\d+\.\d+\.\d+", label) is None:
+        return None
+    identity = request.identity.model_copy(update={"runtime_framework_version": label})
+    labelled = request.model_copy(update={"identity": identity})
+    return labelled if launcher_refusal(labelled) is None else None
+
+
 def _guided_producer_hint(args, refusal: str) -> str:
     """What a guided request changes when the collector refuses AISim's vLLM producer by its own option name.
 
@@ -352,6 +394,9 @@ def run_fpm(
     bound = bound_runtime_request(request, deployment, root)
     if bound is not None:
         request, root = bound
+    elif execute and request.collection.producer == "aisim" and (deployment is None or deployment.image is None):
+        # Without an image the Generator names a Dynamo image, which the collector refuses for the launcher.
+        raise ValueError(f"--execute needs --image, the image of the cells: {LAUNCHER_IMAGE}")
     elif (
         execute
         and request.identity.runtime_framework_version is None
@@ -360,10 +405,34 @@ def run_fpm(
     ):
         if checkpoint_dir is not None:
             raise ValueError("resolve the runtime version before selecting a custom checkpoint directory")
-        request, root = resolve_runtime_request(request, deployment, root)
+        request, root = resolve_runtime_request(request, deployment, root, smoke=smoke)
         print(f"Resolved collection: --config {root / 'request.yaml'} --output-dir {root}")
-    if request.identity.framework_version is None:
-        check_plan(request, root)
+    if request.identity.framework_version is None or needs_runtime_version(request):
+        labelled = request.identity.framework_version is not None
+        if not labelled or execute or resume or check_readiness or (root.exists() and any(root.iterdir())):
+            check_plan(request, root)
+        if labelled:
+            # The collector plans AISim's launcher for the observed version of an image, so there is no command to show
+            # yet. It is built here for the refusals of its other inputs, and planned for the release that the data
+            # label names, when it names one.
+            previewed = request.fpm_profile is not None and not (execute or resume or check_readiness)
+            planned = _at_its_label(request) if previewed else None
+            command = fpm_cli_args(
+                planned or request,
+                output_dir=root,
+                plan_only=True,
+                smoke=smoke,
+                limit=limit,
+                resume=resume,
+                checkpoint_dir=checkpoint_dir,
+                deployment=deployment,
+            )
+            if planned is not None:
+                _resolve_execution(command, preview_request=planned)
+        memory_note = launcher_memory_note(request)
+        if memory_note is not None:
+            print(memory_note, file=sys.stderr)
+        image = f" IMAGE is {LAUNCHER_IMAGE}." if request.collection.producer == "aisim" else ""
         print(
             json.dumps(
                 {
@@ -371,7 +440,7 @@ def run_fpm(
                     "simulation_ready": False,
                     "next": "Resolve the request's backend version before executing this existing campaign."
                     if execute
-                    else "Use --execute --image IMAGE to detect the target runtime version.",
+                    else f"Use --execute --image IMAGE to detect the target runtime version.{image}",
                 },
                 indent=2,
             )
@@ -415,7 +484,7 @@ def run_fpm(
         print(advisory, file=sys.stderr)
     memory_note = launcher_memory_note(request)
     if memory_note is not None:
-        # Said before the collector resolves the plan, which may refuse the runtime version of the request.
+        # Said before the collector resolves the plan, which may refuse it for another reason.
         print(memory_note, file=sys.stderr)
     if not execute:
         if request.system_spec is not None:
@@ -477,7 +546,9 @@ def run_fpm(
             args, resolved = _resolve_execution(command)
             frozen = resolved[0]
             _report_dropped_points(frozen)
-            if not smoke:
+            if smoke:
+                _require_usable_decode(frozen)
+            else:
                 before = assess_readiness(request, root, selected_checkpoint, expected_plan=frozen)
                 recovery_only = resume and resume_without_workers(frozen, selected_checkpoint / "fpm_forward.json")
                 if not before["ready_for_full_collection"] and not recovery_only:

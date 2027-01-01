@@ -1029,15 +1029,26 @@ impl ForwardPassPerfModelConfig {
         if let Some(location) = self.afd_routing_location {
             location.ensure_supported()?;
         }
-        if self.estimator_config.fpm_interpolation.collect_coverage
-            && (self.estimation_mode != EstimationMode::FpmInterpolation
-                || self.fallback_policy != ForwardPassFallbackPolicy::Deny
-                || self.estimator_config.fpm_interpolation.method
-                    != super::FpmInterpolationMethod::Direct)
-        {
+        let interpolation = &self.estimator_config.fpm_interpolation;
+        let strict_direct = self.estimation_mode == EstimationMode::FpmInterpolation
+            && self.fallback_policy == ForwardPassFallbackPolicy::Deny
+            && interpolation.method == super::FpmInterpolationMethod::Direct;
+        if interpolation.collect_coverage && !strict_direct {
             return Err(invalid_config(
                 "collect_coverage requires estimation_mode='fpm_interpolation', method='direct', and fallback_policy='deny'",
             ));
+        }
+        if let Some(cap) = interpolation.tgp_cap_w {
+            if !cap.is_finite() || cap <= 0.0 {
+                return Err(invalid_config(
+                    "estimator_config.fpm_interpolation.tgp_cap_w must be finite and positive",
+                ));
+            }
+            if !strict_direct {
+                return Err(invalid_config(
+                    "estimator_config.fpm_interpolation.tgp_cap_w requires estimation_mode='fpm_interpolation', method='direct', and fallback_policy='deny'",
+                ));
+            }
         }
         let unknown = self.unknown_identity_facts();
         if !unknown.is_empty() {
@@ -2052,6 +2063,53 @@ mod tests {
                     .unwrap_err()
                     .to_string()
                     .contains("collect_coverage")
+            );
+        }
+    }
+
+    #[test]
+    fn tgp_cap_requires_explicit_strict_direct_configuration() {
+        let cfg = config(serde_json::json!({
+            "estimation_mode": "fpm_interpolation",
+            "fallback_policy": "deny",
+            "estimator_config": {"fpm_interpolation": {"method": "direct", "tgp_cap_w": 475.5}}
+        }));
+        cfg.validate().unwrap();
+        let restored: ForwardPassPerfModelConfig =
+            serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        assert_eq!(restored, cfg);
+        assert_eq!(
+            restored.estimator_config.fpm_interpolation.tgp_cap_w,
+            Some(475.5)
+        );
+        for cap in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut invalid = cfg.clone();
+            invalid.estimator_config.fpm_interpolation.tgp_cap_w = Some(cap);
+            assert!(
+                invalid
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("finite and positive")
+            );
+        }
+        for (mode, method, fallback) in [
+            ("auto", "direct", "deny"),
+            ("op_level", "direct", "deny"),
+            ("fpm_interpolation", "auto", "deny"),
+            ("fpm_interpolation", "sol", "deny"),
+            ("fpm_interpolation", "direct", "allow"),
+        ] {
+            let invalid = config(serde_json::json!({
+                "estimation_mode": mode, "fallback_policy": fallback,
+                "estimator_config": {"fpm_interpolation": {"method": method, "tgp_cap_w": 475}}
+            }));
+            assert!(
+                invalid
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("tgp_cap_w")
             );
         }
     }

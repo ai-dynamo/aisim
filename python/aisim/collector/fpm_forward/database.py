@@ -18,17 +18,25 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from aisim.fpm_contract import FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION, FPM_RESOLVED_CONFIG_GLOB
+from aisim.fpm_contract import (
+    FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION,  # noqa: F401  (a name of this module that callers read)
+    FPM_RESOLVED_CONFIG_GLOB,
+)
 from aisim_core.decoder_config import decoder_config_key
 from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
 
 from . import sglang_native_fpm
 from .capabilities import GENERIC_RUNTIME_TEMPLATE_ID
-from .config import TIMING_SOURCE_CUDA_EVENT, TIMING_SOURCE_HOST, TIMING_SOURCE_OPTION
+from .config import (
+    POINT_SOURCE_AISIM_VLLM,
+    POINT_SOURCES,
+    TIMING_SOURCE_CUDA_EVENT,
+    TIMING_SOURCE_HOST,
+    TIMING_SOURCE_OPTION,
+)
 from .measurement_evidence import GLM_PRODUCER_PROTOCOL, extract_measurement_evidence
 from .native_artifact import (
     GLM_TIMING_BOUNDARY,
-    GPU_TIMING_SCOPE,
     TRTLLM_RUNTIME_VERSION,
     NativeCollection,
     _rank_artifacts,
@@ -37,7 +45,9 @@ from .native_artifact import (
     select_native_measurements,
     validate_native_collection,
 )
-from .planner import FPMCell, FPMCollectionPlan, aisim_vllm_plan, backend_identity_columns
+from .planner import FPMCell, FPMCollectionPlan, _cell_id, backend_identity_columns
+from .runtime.vllmbench_grid import steady_decode_tokens
+from .runtime.vllmbench_timing import supports_gpu_timing
 from .runtime_instrumentation import bind_backend_instrumentation
 
 if TYPE_CHECKING:
@@ -83,6 +93,9 @@ _RUN_IDENTITY_FIELDS = (
 SINGLE_SAMPLE_MEASUREMENT_POLICY = "dynamo_native_single_sample_v1"
 # Schema-8 sidecar and row policy of runs measured with the power window.
 POWER_WINDOW_MEASUREMENT_POLICY = "dynamo_native_single_sample_power_window_v1"
+TGP_MEASUREMENT_POLICY = "dynamo_native_settled_tgp_window_v1"
+_TGP_COLUMNS = ("enforced_tgp_cap_mw", "nominal_tier_bps")
+_TGP_LIMIT_FIELDS = ("default_mw", "min_mw", "max_mw", "increment_mw")
 # Sidecar and row policy of the rows of a GLM-5.3-Flash producer cell: after its warm-ups, the producer measures each
 # point ten times and each row holds the upper median of the repetitions after the first
 # (measurement_evidence.GLM_PRODUCER_PROTOCOL). The FPM table loader of crates/core admits it for schema 7 and vLLM.
@@ -96,18 +109,41 @@ _MEDIAN_PROTOCOLS = {
     ),
 }
 TRTLLM_POWER_MEASUREMENT_POLICY = "trtllm_observer_single_sample_power_window_v1"
+# The power-window policy of the backends outside the self-benchmark registry. A backend of the registry names
+# its own (``Backend.power_measurement_policy``); ``_power_policy`` reads both.
 _POWER_POLICIES = {
     "vllm": POWER_WINDOW_MEASUREMENT_POLICY,
     "trtllm": TRTLLM_POWER_MEASUREMENT_POLICY,
-    "sglang": "sglbench_single_sample_power_window_v1",
 }
-# Sidecar and row policy of a cell that AISim's vLLM self-benchmark timed with vLLM's CUDA-event iteration records
-# (native_artifact.NativeCollection.gpu_timed): each row holds the GPU time of the model step, not the scheduler's
-# wall time. The FPM table loader of crates/core admits it for schema 7 and vLLM, with the sidecar and row form of
-# its other model-step CUDA policies: the sidecar and every row name the timing scope, and every row names how
-# its latency was reduced from the recorded steps and from how many.
+# Sidecar and row policy of a cell that AISim's vLLM self-benchmark timed with vLLM's CUDA-event iteration records:
+# each row holds the GPU time of the model step, not the scheduler's wall time. The FPM table loader of crates/core
+# admits it for schema 7 and vLLM, with the sidecar and row form of its other model-step CUDA policies: the
+# sidecar and every row name the timing scope, and every row names how its latency was reduced from the recorded
+# steps and from how many.
 VLLM_SELFBENCH_CUDA_POLICY = "vllm_selfbench_ar_model_step_cuda_v1"
+GPU_TIMING_SCOPE = "model_step_cuda"
 _CUDA_ROW_COLUMNS = ("timing_scope", "measurement_reduction", "source_sample_count")
+# The policies whose rows hold a GPU time, with the timing scope of each. A backend of the self-benchmark registry
+# publishes the time ``gpu_time`` under one of them, and no other time.
+_GPU_TIME_SCOPES = {VLLM_SELFBENCH_CUDA_POLICY: GPU_TIMING_SCOPE}
+
+
+def _power_policy(backend: object) -> str | None:
+    """The measurement policy of the rows ``backend`` publishes with power; None for one that publishes none."""
+    from .selfbench_registry import selfbench_backend
+
+    selfbench = selfbench_backend(backend)
+    if selfbench is not None:
+        return selfbench.power_measurement_policy
+    return _POWER_POLICIES.get(backend) if isinstance(backend, str) else None
+
+
+def _power_policies() -> set[str]:
+    """Every measurement policy that says a row was published with power, of any backend."""
+    from .selfbench_registry import BACKENDS
+
+    of_the_registry = {backend.power_measurement_policy for backend in BACKENDS.values()}
+    return {*_POWER_POLICIES.values(), *(policy for policy in of_the_registry if policy is not None)}
 
 
 def _dotted_get(payload: object, path: str) -> object:
@@ -262,6 +298,63 @@ def _full_attention_group_035(group: object) -> bool:
     )
 
 
+def _rank_engines(plan: FPMCollectionPlan, raw_root: Path) -> list[tuple[dict[str, Any], list[str] | None]]:
+    """What each rank of a collected cell records of its engine, in the places of the rank artifacts of Dynamo's
+    vLLM worker (``engine`` and ``dp.rank``), with the arguments the engine was started with. Those are None for a
+    rank artifact, whose launch is read from the cell folder.
+
+    A result of the self-benchmark contract holds the same facts in other places: the version, the layout, the
+    model and the arguments in the ``engine`` block, and what only this engine has under ``engine.native``. A fact
+    that such a result lacks is None here, which matches nothing.
+    """
+    from .selfbench_registry import plan_backend
+
+    if plan_backend(plan) is None:
+        return [(payload, None) for _path, payload in _rank_artifacts(raw_root)]
+    from .selfbench_evidence import rank_results
+
+    def block(holder: dict[str, Any], name: str) -> dict[str, Any]:
+        value = holder.get(name)
+        return value if isinstance(value, dict) else {}
+
+    records = []
+    for rank, (_path, payload) in enumerate(rank_results(raw_root)):
+        engine = payload["engine"]
+        layout, native = engine["layout"], engine["native"]
+        parallel = block(native, "parallel")
+        facts = {
+            "model": {
+                "model": engine["model"]["path"],
+                "model_type": block(native, "model").get("model_type"),
+                "architectures": engine["model"]["architectures"],
+            },
+            "parallel": {
+                "tensor_parallel_size": layout["tp"],
+                "pipeline_parallel_size": layout["pp"],
+                "data_parallel_size": layout["dp"],
+                "prefill_context_parallel_size": parallel.get("prefill_context_parallel_size"),
+                "decode_context_parallel_size": layout["cp"],
+                "enable_expert_parallel": parallel.get("enable_expert_parallel"),
+                "data_parallel_rank": layout["dp_rank"],
+            },
+            "versions": {"vllm": engine["version"]},
+            "kv_cache": {"groups": block(native, "kv_cache").get("groups")},
+        }
+        records.append(({"engine": facts, "dp": {"rank": rank}}, engine["argv"]))
+    return records
+
+
+def dense_decode_unqualified(version: str | None, source: dict[str, Any]) -> bool:
+    """Whether ``_dense_synthetic_kv_eligible`` accepts no decode row of a dense model on this vLLM release, as far as
+    the version and config.json show. False too where the cache that the engine reports decides."""
+    architectures, model_type = source.get("architectures"), source.get("model_type")
+    if version == "0.35.0" and isinstance(architectures, list) and architectures and isinstance(model_type, str):
+        return not _full_attention_model_035(source, source.get(decoder_config_key(source)))
+    # From 0.35.0 on, the release that the GPU timing starts with too, vLLM reports its cache in another form, which
+    # the rule reads for a version text of exactly 0.35.0.
+    return supports_gpu_timing(version)
+
+
 def _dense_synthetic_kv_eligible(
     plan: FPMCollectionPlan, cell: FPMCell, raw_root: Path, collection: NativeCollection
 ) -> bool:
@@ -307,8 +400,8 @@ def _dense_synthetic_kv_eligible(
         "decode_context_parallel_size": cell.topology.cp,
         "enable_expert_parallel": False,
     }
-    artifacts = _rank_artifacts(raw_root)
-    for _path, payload in artifacts:
+    artifacts = _rank_engines(plan, raw_root)
+    for payload, argv in artifacts:
         engine = payload.get("engine")
         if not isinstance(engine, dict) or engine.get("capture_error") is not None:
             return False
@@ -331,7 +424,7 @@ def _dense_synthetic_kv_eligible(
             from .execution_evidence import _effective_launch, _pinned_hub_snapshot_commit
 
             try:
-                flags = _effective_launch(plan, raw_root.parent)
+                flags = _effective_launch(plan, raw_root.parent, argv=argv)
             except (OSError, TypeError, ValueError, KeyError):
                 return False
             launch_model = flags.get("--model")
@@ -446,35 +539,6 @@ def require_kda_real_kv(plan, cell, collection):
         raise KdaSeedError("KDA decode publication requires real_kv seeding of the request's recurrent state")
 
 
-def require_plan_clock(plan: FPMCollectionPlan, cell: FPMCell, collection: NativeCollection) -> None:
-    """Hold the clock a cell was collected on against the clock its plan freezes.
-
-    A plan of AISim's vLLM producer freezes one clock (``options.timing_source``, part of the plan hash). The
-    cell builder hands it to the launcher (vllm_fpm_builder.py), and the producer writes the request it ran with
-    into the ``gpu_timing`` block of every rank file. Rank files that name another request, or carry no block,
-    were not collected from the command this plan renders, and their rows would name a plan that freezes
-    another clock. The reader has already held the status of a block against its own request
-    (native_artifact.py ``_gpu_timing_block``), so the request alone is compared: ``cuda-event`` is always
-    GPU-timed, ``host`` never, and ``auto`` may end on either clock.
-
-    A plan that names no clock (every other producer and backend, and a stand-in) is not held to one.
-    """
-    planned = getattr(getattr(plan, "options", None), "timing_source", None)
-    if planned is None:
-        return
-    block = collection.gpu_timing
-    if block is None:
-        found = "its rank files carry no gpu_timing block"
-    elif block["requested"] == planned:
-        return
-    else:
-        found = f"its rank files were collected with the timing source {block['requested']!r}"
-    raise ValueError(
-        f"{cell.cell_id} does not match the clock of its plan: {found}, and the plan freezes {planned!r} "
-        f"({TIMING_SOURCE_OPTION}); collect the cell again from the plan"
-    )
-
-
 def aggregate_cell(
     plan: FPMCollectionPlan,
     cell: FPMCell,
@@ -495,11 +559,9 @@ def aggregate_cell(
     A row of a GLM-5.3-Flash producer cell carries the vLLM median policy with
     its counts, state protocol and timing boundary. Readers pass ``median_policy=False``
     for a historical single-sample publication verified against the collector checkpoint.
-    A cell whose rank artifacts all report complete GPU timing takes the latency
-    of each point from the GPU time instead, the maximum over the ranks as for the
-    wall time, under ``VLLM_SELFBENCH_CUDA_POLICY``. The KV seed regime of a row is
-    classified the same way under either clock. A cell of a plan that freezes a clock
-    must have been collected with it (``require_plan_clock``).
+    A cell whose backend publishes the GPU time takes the latency of each point from the slowest rank, as for the
+    wall time, under a policy of ``_GPU_TIME_SCOPES``. The KV seed regime of a row is classified the same way under
+    either clock.
     """
 
     if not expected_attempt_id:
@@ -524,10 +586,10 @@ def aggregate_cell(
         expected_attempt_id=expected_attempt_id,
         expected_moe=plan_is_moe(plan),
         expected_points=plan_points_source(plan),
+        expected_power=bool(getattr(plan.options, "measure_power", False)),
         deployment=deployment or plan_deployment,
         **attempt_pins,
     )
-    require_plan_clock(plan, cell, collection)
     require_kda_real_kv(plan, cell, collection)
     if collection.execution_mode == "native_graph_policy":
         # Raises on a malformed or contradictory record. A gap that the reader reports, such as prompt hashes that
@@ -565,19 +627,23 @@ def aggregate_cell(
         and kvwarm_meta.get("skip_reason") == "dense_model_content_insensitive"
         and _dense_synthetic_kv_eligible(plan, cell, cell_dir / "raw", collection)
     )
-    # Only a validated schema-3 collection selects the power policy (P4).
-    powered = collection.artifact_schema_version == FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION
-    if plan.backend == "sglang" and not powered and getattr(plan.options, "measure_power", False):
-        raise ValueError(f"{cell.cell_id} did not write schema-3 artifacts for its SGLang power plan")
-    if powered and (plan.backend not in _POWER_POLICIES or not getattr(plan.options, "measure_power", False)):
+    # Only a validated collection that carries power selects the power policy (``NativeCollection.powered``).
+    powered = collection.powered
+    if powered and not getattr(plan.options, "measure_power", False):
         # An image-level DYN_BENCHMARK_POWER_WINDOW_S bypasses the plan's identity.
         raise ValueError(f"{cell.cell_id} wrote power-window artifacts under a plan without measure_power")
+    if powered and _power_policy(plan.backend) is None:
+        raise ValueError(
+            f"{cell.cell_id} wrote power-window artifacts, and backend {plan.backend!r} names no measurement "
+            "policy for rows with power"
+        )
     if powered and collection.execution_mode == "native_graph_policy":
         # The median label holds no power, and the power-window label names a single sample: neither is true here.
         raise ValueError(
             f"{cell.cell_id} wrote power-window artifacts for a GLM-5.3-Flash producer cell, and no FPM measurement "
             "policy describes the rows of such a cell with a power window"
         )
+    timing_scope = None
     if median_policy and collection.execution_mode == "native_graph_policy":
         # The loader of the published pair reads a median row only with a global warm-up of the integer 0, so a pair
         # that holds another value, a boolean or a float among them, cannot be read at all.
@@ -595,21 +661,69 @@ def aggregate_cell(
             "state_protocol": GLM_PRODUCER_PROTOCOL["state_protocol"],
             "timing_boundary": GLM_TIMING_BOUNDARY,
         }
-    elif collection.gpu_timed:
-        # Native validation admits GPU timing only from AISim's vLLM producer, which writes neither a power block
-        # nor the execution mode of a model adapter. Each row adds its own reduction and sample count below.
-        policy_columns = {
-            "warmup_repeats": 0,
-            "measurement_repeats": 1,
-            "measurement_policy": VLLM_SELFBENCH_CUDA_POLICY,
-            "timing_scope": GPU_TIMING_SCOPE,
-        }
     else:
         policy_columns = {
             "warmup_repeats": 0,
             "measurement_repeats": 1,
-            "measurement_policy": _POWER_POLICIES[plan.backend] if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY,
+            "measurement_policy": _power_policy(plan.backend) if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY,
         }
+        from .selfbench_registry import plan_backend
+
+        selfbench = plan_backend(plan)
+        if selfbench is not None:
+            # A backend of the self-benchmark registry says how its rows publish a point. The latency of a row
+            # is the largest time of its ranks, and a collection holds the one time its results name
+            # (``NativeCollection.measurement_metric``), so a backend that publishes another one is refused. The
+            # policy says which time a row holds: the GPU time under a policy of ``_GPU_TIME_SCOPES``, and the
+            # wall time under every other.
+            # The sidecar of a publication states the policy and the repeats of rows without a power window
+            # and without a median itself (``write_formal_database``) and asks no backend: a backend that
+            # returned others here would publish rows that the sidecar contradicts. The sidecar of rows with a
+            # power window holds the backend's own power policy (``Backend.power_measurement_policy``) and
+            # one sample without a warm-up, so the rows of a collection with power must say the same.
+            published = selfbench.published_measurement(collection)
+            if not powered and published.measurement_policy in _power_policies():
+                raise ValueError(
+                    f"{cell.cell_id}: backend {plan.backend!r} publishes the points of a collection without "
+                    f"power under {published.measurement_policy!r}, which is the policy of rows with power"
+                )
+            if powered and (
+                published.measurement_policy != selfbench.power_measurement_policy
+                or published.warmup_repeats != 0
+                or published.measurement_repeats != 1
+            ):
+                raise ValueError(
+                    f"{cell.cell_id}: backend {plan.backend!r} publishes the points of a collection with power "
+                    f"under {published.measurement_policy!r} with {published.warmup_repeats} warm-up and "
+                    f"{published.measurement_repeats} measurement repeats, and the sidecar of such a publication "
+                    f"holds {selfbench.power_measurement_policy!r}, no warm-up and one repeat"
+                )
+            timing_scope = _GPU_TIME_SCOPES.get(published.measurement_policy)
+            if timing_scope is not None and (
+                published.metric != "gpu_time" or published.warmup_repeats != 0 or published.measurement_repeats != 1
+            ):
+                raise ValueError(
+                    f"{cell.cell_id}: backend {plan.backend!r} publishes the time {published.metric!r} of a point "
+                    f"under {published.measurement_policy!r} with {published.warmup_repeats} warm-up and "
+                    f"{published.measurement_repeats} measurement repeats, and that policy holds the time 'gpu_time', "
+                    "no warm-up and one repeat"
+                )
+            if timing_scope is None and published.metric != "wall_time":
+                raise ValueError(
+                    f"{cell.cell_id}: backend {plan.backend!r} publishes the time {published.metric!r} of a point, "
+                    "and a collection holds the wall time of each rank only"
+                )
+            if collection.measurement_metric != published.metric:
+                raise ValueError(
+                    f"{cell.cell_id}: the results of the cell name the time {collection.measurement_metric!r}, and "
+                    f"backend {plan.backend!r} publishes the time {published.metric!r} of a point"
+                )
+            policy_columns = {
+                "warmup_repeats": published.warmup_repeats,
+                "measurement_repeats": published.measurement_repeats,
+                "measurement_policy": published.measurement_policy,
+                **({"timing_scope": timing_scope} if timing_scope is not None else {}),
+            }
 
     def _kv_seed_regime(point: dict[str, Any], phase: str, native_regime: str | None) -> str:
         if phase == "prefill" and (not cell.execution_identity[0] or int(point["total_kv_read_tokens"]) == 0):
@@ -673,22 +787,23 @@ def aggregate_cell(
                 "cached prefill for this cache layout requires real_prefix seeding, "
                 f"got {measurement.kv_seed_regime or 'unreported'}"
             )
+        # The lowest rank of a tie, since the ranks are in order.
+        slowest_rank, slowest_time = max(measurement.rank_wall_times, key=lambda item: item[1])
         timing_columns: dict[str, Any] = {}
-        if collection.gpu_timed:
+        if timing_scope is not None:
             # The row is the estimate of the slowest rank, so it names the recorded steps of that rank: one step, or
-            # the upper median of several steady steps (native_artifact._gpu_estimate). The host wall time of the
-            # point stays in the rank artifacts and in ``measurement.rank_wall_times``; the row schema has no column
-            # for a second clock.
-            assert measurement.rank_gpu_times is not None and measurement.rank_gpu_sample_counts is not None
-            slowest_rank, gpu_time = max(measurement.rank_gpu_times, key=lambda item: item[1])
-            sample_count = dict(measurement.rank_gpu_sample_counts)[slowest_rank]
-            latency_ms = gpu_time * 1000.0
+            # the upper median of several steady steps. The wall time of the point stays in the result files; the
+            # row schema has no column for a second clock.
+            sample_count = dict(measurement.rank_sample_counts or ()).get(slowest_rank)
+            if sample_count is None:
+                raise ValueError(
+                    f"{cell.cell_id}: the collection does not say how many samples the time of rank {slowest_rank} "
+                    f"was reduced from, which every row of {policy_columns['measurement_policy']!r} names"
+                )
             timing_columns = {
                 "measurement_reduction": "single_sample" if sample_count == 1 else "actual_upper_median",
                 "source_sample_count": sample_count,
             }
-        else:
-            latency_ms = max(latency for _rank, latency in measurement.rank_wall_times) * 1000.0
         rows.append(
             {
                 "cell_id": cell.cell_id,
@@ -719,7 +834,7 @@ def aggregate_cell(
                 "total_kv_read_tokens": total_kv,
                 "partition_policy": "balanced_v1",
                 "kv_seed_regime": regime,
-                "latency_ms": latency_ms,
+                "latency_ms": slowest_time * 1000.0,
                 # Power travels with the selected latency sample; never combined across samples.
                 **({"power_w": measurement.power_w} if powered else {}),
                 "global_warmup_iterations": plan.options.warmup_iterations,
@@ -917,8 +1032,8 @@ def _mixed_clock_refusal(
     )
     published = names(existing, sidecar_policy)
     if len(names(incoming, SINGLE_SAMPLE_MEASUREMENT_POLICY)) > 1:
-        # The cells of one collection ended on different clocks: a cell fell back to the host clock under the
-        # timing source auto, or its GPU timing turned invalid.
+        # A plan freezes one clock for its cells (config.py ``FPMCollectionOptions.resolve_timing_source``), so such
+        # rows come from options that the planner did not resolve.
         action = (
             "The cells of this collection ended on different clocks. Collect every cell on one clock: plan with "
             f"{TIMING_SOURCE_OPTION} cuda-event, under which a cell that cannot time on the GPU fails instead of "
@@ -944,6 +1059,39 @@ def _mixed_clock_refusal(
     return f"{two_clocks}. {held}. {action}. Nothing was written: {path}"
 
 
+def other_producer_cell_id(plan: FPMCollectionPlan, cell: FPMCell) -> str | None:
+    """The id that the configuration of ``cell`` has under the other producer of the backend of ``plan``.
+
+    A cell id names its producer, so the two producers of one backend give one configuration two ids. None for a
+    cell of a backend with one producer, and for a cell whose own id is not the id of its configuration (a
+    stand-in), for which no twin can be named.
+    """
+    from .selfbench_registry import CONTRACT_POINT_SOURCES
+
+    if getattr(plan, "backend", None) not in CONTRACT_POINT_SOURCES:
+        return None
+
+    def cell_id(point_source: str) -> str:
+        return _cell_id(
+            backend=plan.backend,
+            model_path=plan.model_path,
+            system=plan.system,
+            phase=cell.workload_kind,
+            topology=cell.topology,
+            weight_quantization=cell.weight_quantization,
+            kv_cache_dtype=cell.kv_cache_dtype,
+            policy=cell.backend_policy,
+            execution=cell.execution_identity,
+            input_text_sha256=cell.input_text_sha256,
+            point_source=point_source,
+        )
+
+    if cell_id(cell.point_source) != cell.cell_id:
+        return None
+    (other,) = (source for source in POINT_SOURCES if source != cell.point_source)
+    return cell_id(other)
+
+
 def _refuse_other_producer_cells(
     plan: FPMCollectionPlan, existing: list[dict[str, Any]], incoming: list[dict[str, Any]], path: Path
 ) -> None:
@@ -955,8 +1103,6 @@ def _refuse_other_producer_cells(
     every point of the configuration to two cells. The loader refuses such a pair as a whole
     (crates/core/src/perfmodel/perf_database/fpm_forward.rs, the coordinate-collision check of ``load_pair``).
     """
-    from .planner import other_producer_cell_id
-
     published = {row.get("cell_id") for row in existing}
     arriving = {row.get("cell_id") for row in incoming}
     for cell in getattr(plan, "cells", ()):
@@ -976,10 +1122,9 @@ def _refuse_other_producer_cells(
 def _validate_committed_clock(metadata: dict[str, Any], plan: FPMCollectionPlan) -> None:
     """Hold the policy of a committed pair against the clock that the plan of its cells freezes.
 
-    The counterpart of ``require_plan_clock`` for a pair that is read back without its rank files. A plan of
-    AISim's vLLM producer that freezes ``cuda-event`` publishes GPU-timed rows only, and one that freezes
-    ``host`` none; a pair holds one policy, so the sidecar answers for every cell. ``auto`` may end on either
-    clock, and a plan that names no clock is not held to one.
+    A pair is read back without the results of its cells, whose request named the clock. A plan of AISim's vLLM
+    producer that freezes ``cuda-event`` publishes GPU-timed rows only, and one that freezes ``host`` none; a pair
+    holds one policy, so the sidecar answers for every cell. A plan that names no clock is not held to one.
     """
     planned = getattr(getattr(plan, "options", None), "timing_source", None)
     gpu_timed = metadata.get("measurement_policy") == VLLM_SELFBENCH_CUDA_POLICY
@@ -996,13 +1141,94 @@ def _validate_kv_seed_classification(metadata: dict[str, Any], rows: list[dict[s
         raise ValueError("FPM KV seed classification policy differs from published rows")
 
 
+def _validate_tgp_limits(limits: Any) -> None:
+    if not isinstance(limits, dict) or set(limits) != set(_TGP_LIMIT_FIELDS):
+        raise ValueError("FPM tgp_limits must specify default_mw, min_mw, max_mw and increment_mw")
+    if any(type(value) is not int or not 0 < value < 2**31 for value in limits.values()):
+        raise ValueError("FPM tgp_limits must contain positive INT32 milliwatt values")
+    if (
+        not limits["min_mw"] <= limits["default_mw"] <= limits["max_mw"]
+        or (limits["default_mw"] - limits["min_mw"]) % limits["increment_mw"]
+    ):
+        raise ValueError("invalid FPM tgp_limits bounds or increment")
+
+
+def _tgp_row_key(row: dict[str, Any]) -> tuple:
+    return (*[row[name] for name in _ROW_KEY], row.get("dcp", 0), row["enforced_tgp_cap_mw"] or 0)
+
+
+def _validate_tgp_rows(rows: list[dict[str, Any]], limits: dict[str, int], *, require_baselines: bool) -> None:
+    keys = set()
+    has_dcp = bool(rows) and "dcp" in rows[0]
+    for row in rows:
+        # In Parquet, DCP is an optional column with a required value in each row when present.
+        if ("dcp" in row) != has_dcp:
+            raise ValueError("cap-aware FPM DCP must be recorded for every row or omitted from every row")
+        if has_dcp:
+            dcp, tp = row["dcp"], row["tp"]
+            if type(dcp) is not int or not 0 < dcp <= 0xFFFFFFFF or type(tp) is not int or tp <= 0 or tp % dcp:
+                raise ValueError("cap-aware FPM DCP must be a positive integer that divides TP")
+        if any(name not in row for name in _TGP_COLUMNS):
+            raise ValueError("cap-aware FPM rows require enforced_tgp_cap_mw and nominal_tier_bps")
+        cap, tier = (row[name] for name in _TGP_COLUMNS)
+        if cap is not None and (
+            type(cap) is not int
+            or not limits["min_mw"] <= cap <= limits["default_mw"]
+            or (cap - limits["min_mw"]) % limits["increment_mw"]
+        ):
+            raise ValueError(f"FPM row has unsupported enforced TGP cap {cap!r}")
+        if tier is not None and (cap is None or type(tier) is not int or not 1 <= tier <= 10_000):
+            raise ValueError("FPM row has invalid nominal_tier_bps")
+        regime = row.get("kv_seed_regime")
+        if regime == "fake_fallback" or (
+            (row["workload_kind"] == "decode" or row["total_kv_read_tokens"] > 0) and regime != "real_kv"
+        ):
+            raise ValueError("cap-aware FPM rows require measured KV provenance")
+        key = _tgp_row_key(row)
+        if key in keys:
+            raise ValueError(f"duplicate cap-aware FPM physical row key: {key}")
+        keys.add(key)
+    if require_baselines and any(cap and (*identity, 0) not in keys for *identity, cap in keys):
+        raise ValueError("capped FPM rows require matching baseline rows")
+
+
+def _validate_cap_aware_measurement_rows(rows: list[dict[str, Any]]) -> None:
+    """Reject rows the commit check and Rust loader would refuse after a replace.
+
+    Cap and power checks still accept a non-positive latency or a non-vLLM
+    backend. Sealing those rows makes the previously valid baseline unreadable.
+    """
+    for row in rows:
+        if row.get("backend") != "vllm":
+            raise ValueError("cap-aware FPM rows require the vLLM backend")
+        latency = row.get("latency_ms")
+        if (
+            isinstance(latency, bool)
+            or not isinstance(latency, int | float)
+            or not math.isfinite(latency)
+            or latency <= 0
+        ):
+            raise ValueError("cap-aware FPM rows require finite positive latency_ms")
+
+
 def _validate_power_schema(metadata: dict[str, Any], schema: Any) -> None:
-    """Check a sealed schema-8 pair before interpreting or republishing rows."""
-    if metadata.get("schema_version") != 8:
-        return
+    """Check a sealed pair before interpreting or republishing power rows."""
     import pyarrow as pa
 
-    policy = _POWER_POLICIES.get(metadata.get("backend"))
+    cap_aware = metadata.get("measurement_policy") == TGP_MEASUREMENT_POLICY
+    if cap_aware:
+        if metadata.get("backend") != "vllm" or metadata.get("schema_version") != 8:
+            raise ValueError("the cap-aware FPM measurement policy requires schema 8 and vLLM")
+        _validate_tgp_limits(metadata.get("tgp_limits"))
+        for column in _TGP_COLUMNS:
+            if column not in schema.names or not pa.types.is_int32(schema.field(column).type):
+                raise ValueError(f"cap-aware FPM {column} must be a nullable Parquet INT32 column")
+    elif "tgp_limits" in metadata or set(_TGP_COLUMNS).intersection(schema.names):
+        raise ValueError("FPM TGP settings require the cap-aware measurement policy")
+    if metadata.get("schema_version") != 8:
+        return
+
+    policy = TGP_MEASUREMENT_POLICY if cap_aware else _power_policy(metadata.get("backend"))
     if policy is None or metadata.get("measurement_policy") != policy:
         raise ValueError("schema-8 FPM sidecar measurement_policy must be the power-window policy")
     if not pa.types.is_float64(schema.field("power_w").type):
@@ -1018,6 +1244,39 @@ def _validate_power_rows(rows: list[dict[str, Any]], policy: str) -> None:
             isinstance(power, bool) or not isinstance(power, int | float) or not math.isfinite(power) or power <= 0
         ):
             raise ValueError("schema-8 FPM power_w must be null or finite and greater than zero")
+
+
+def _json_uint(value: Any) -> int | None:
+    """Accept a nonnegative integral JSON number the way Rust `json_uint` does.
+
+    Bools are not integers here. An integral float is accepted because the
+    loader compares sidecar numbers by value, then the value is saturated to ``u64``.
+    """
+    if type(value) is int:
+        return value if value >= 0 else None
+    if type(value) is not float or not math.isfinite(value) or value < 0 or value != math.trunc(value):
+        return None
+    # `u64::MAX as f64` is 2**64; `f as u64` saturates at u64::MAX.
+    if value > 2**64:
+        return None
+    return min(int(value), 2**64 - 1)
+
+
+def _declared_prefill_cuda_graph_max_tokens(metadata: dict[str, Any], backend: str) -> int | None:
+    """Return the declared vLLM prefill capture limit, or None when the key is absent.
+
+    This is the Rust sidecar contract. Key presence is distinct from JSON null:
+    ``dict.get`` collapses both to None, and treating null as absent would drop
+    the boundary on republish. A present value must be a positive ``u32`` on vLLM.
+    """
+    if "prefill_cuda_graph_max_tokens" not in metadata:
+        return None
+    if backend != "vllm":
+        raise ValueError("FPM prefill_cuda_graph_max_tokens requires backend=vllm")
+    value = _json_uint(metadata["prefill_cuda_graph_max_tokens"])
+    if value is None or value == 0 or value > 0xFFFFFFFF:
+        raise ValueError("FPM prefill_cuda_graph_max_tokens must be a positive integer")
+    return value
 
 
 def validate_formal_database_commit(
@@ -1068,6 +1327,7 @@ def validate_formal_database_commit(
         raise ValueError(f"FPM database commit record does not match the frozen plan: {mismatches}")
     if payload.get("parquet_sha256") != _sha256(parquet_path):
         raise ValueError(f"FPM database does not match its commit record: {parquet_path}")
+    _declared_prefill_cuda_graph_max_tokens(payload, plan.backend)
 
     try:
         import pyarrow.parquet as pq
@@ -1096,6 +1356,9 @@ def validate_formal_database_commit(
     _validate_committed_clock(payload, plan)
     if payload["schema_version"] == 8:
         _validate_power_rows(rows, payload["measurement_policy"])
+    tgp_limits = payload.get("tgp_limits")
+    if tgp_limits is not None:
+        _validate_tgp_rows(rows, tgp_limits, require_baselines=True)
     _validate_kv_seed_classification(payload, rows)
     identities = _run_identities_by_cell(rows, source="committed")
     grouped: dict[str, list[dict[str, Any]]] = {}
@@ -1159,14 +1422,19 @@ def validate_formal_database_commit(
                 cell.cell_id
             ):
                 raise ValueError(f"committed FPM cell has a different Collector attempt: {cell.cell_id}")
+        baselines = [row for row in selected if row.get("enforced_tgp_cap_mw") is None]
         coordinates = {
-            (row["batch_size"], row["total_prefill_tokens"], row["total_kv_read_tokens"]) for row in selected
+            (row["batch_size"], row["total_prefill_tokens"], row["total_kv_read_tokens"]) for row in baselines
         }
-        if len(coordinates) != len(selected):
+        # Cap-aware rows already passed physical-key validation, which includes DCP.
+        if tgp_limits is None and len(coordinates) != len(baselines):
             raise ValueError(f"committed FPM cell contains duplicate coordinates: {cell.cell_id}")
         # New checkpoints bind the actually achieved native coordinates,
         # including legal context clamping. Legacy explicit checkpoints and
         # first-publisher reuse must prove requested coverage from the table.
+        # Recorded DCP values are separate lookup identities, so a reused
+        # cap-aware cell must cover the request inside one DCP group. The
+        # comparison stays on the three workload coordinates.
         if explicit is not None and (
             cell.cell_id in reused_cell_ids or (expected_attempt_ids is not None and expected_cell_rows is None)
         ):
@@ -1174,7 +1442,19 @@ def validate_formal_database_commit(
                 (point["batch_size"], point.get("total_prefill_tokens", 0), point["total_kv_read_tokens"])
                 for point in explicit[cell.workload_kind]
             }
-            if not requested <= coordinates:
+            if cell.workload_kind == "decode" and cell.point_source == POINT_SOURCE_AISIM_VLLM:
+                # AISim's launcher publishes a decode point at the context that its step measures.
+                requested = {(batch, new, steady_decode_tokens(batch, total)) for batch, new, total in requested}
+            if tgp_limits is not None and baselines and "dcp" in baselines[0]:
+                groups: dict[Any, set[tuple[Any, ...]]] = {}
+                for row in baselines:
+                    groups.setdefault(row["dcp"], set()).add(
+                        (row["batch_size"], row["total_prefill_tokens"], row["total_kv_read_tokens"])
+                    )
+                covered = any(requested <= group for group in groups.values())
+            else:
+                covered = requested <= coordinates
+            if not covered:
                 raise ValueError(f"committed FPM cell does not cover requested coordinates: {cell.cell_id}")
         # A null power_w is the column a schema-8 republish adds to older rows;
         # omitting it keeps cell digests sealed before that republish valid.
@@ -1292,6 +1572,7 @@ def write_formal_database(
     rows: list[dict[str, Any]],
     *,
     systems_root: Path | None = None,
+    tgp_limits: dict[str, int] | None = None,
 ) -> tuple[Path, Path, tuple[str, ...]]:
     """Atomically merge conflict-free native-grid rows into the AIC data tree.
 
@@ -1305,6 +1586,23 @@ def write_formal_database(
 
     if not rows:
         raise ValueError("refusing to write an empty FPM database")
+    cap_aware = tgp_limits is not None
+    if cap_aware:
+        if plan.backend != "vllm":
+            raise ValueError("the cap-aware FPM measurement policy requires vLLM")
+        _validate_tgp_limits(tgp_limits)
+        if any(row.get("measurement_policy") == VLLM_SELFBENCH_CUDA_POLICY for row in rows):
+            raise ValueError(
+                f"GPU-timed FPM rows cannot be published with tgp_limits: {VLLM_SELFBENCH_CUDA_POLICY!r} is a "
+                f"latency-only policy of schema 7, and a cap-aware pair holds {TGP_MEASUREMENT_POLICY!r} in schema 8"
+            )
+        _validate_tgp_rows(rows, tgp_limits, require_baselines=False)
+        rows = [dict(row, power_w=row.get("power_w")) for row in rows]
+        _validate_power_rows(rows, TGP_MEASUREMENT_POLICY)
+    elif any(
+        row.get("measurement_policy") == TGP_MEASUREMENT_POLICY or set(_TGP_COLUMNS).intersection(row) for row in rows
+    ):
+        raise ValueError("cap-aware FPM publication requires tgp_limits")
     incoming_identities = _run_identities_by_cell(rows, source="incoming")
     try:
         import pyarrow as pa
@@ -1349,6 +1647,7 @@ def write_formal_database(
     lock_path = destination / ".fpm_forward_perf.lock"
     with _publication_lock(lock_path):
         merged = []
+        prefill_graph_limit = None
         committed_policy = committed_scope = None
         if parquet_path.exists():
             # The metadata sidecar is the commit record of the last successful
@@ -1382,7 +1681,15 @@ def write_formal_database(
                     f"contract (missing columns: {missing}); publish to a clean destination: {parquet_path}"
                 )
             _validate_power_schema(committed, table.schema)
+            if committed.get("tgp_limits") != tgp_limits:
+                raise ValueError(
+                    "cannot merge FPM profiles with different TGP contracts; publish to a clean destination"
+                )
+            # Reject a malformed limit before either published file is replaced.
+            prefill_graph_limit = _declared_prefill_cuda_graph_max_tokens(committed, plan.backend)
             existing_rows = table.to_pylist()
+            if cap_aware:
+                _validate_tgp_rows(existing_rows, tgp_limits, require_baselines=True)
             _validate_median_publication(committed, existing_rows, plan.backend)
             _validate_cuda_publication(committed, existing_rows, plan.backend)
             if committed.get("schema_version") == 8:
@@ -1422,13 +1729,18 @@ def write_formal_database(
         # Rows of any other policy would be merged under a rewritten sidecar that names no scope, and the loader
         # would then read the model-step rows of the pair as rows of the scheduler's wall time.
         scope_bound = committed_scope == GPU_TIMING_SCOPE
-        # A pair of the power window or of a median policy takes no row of AISim's vLLM producer, which collects
-        # under neither policy on either clock and has no option that does. A sidecar policy that is no string
-        # names neither, and it is not looked up: a JSON list or object cannot be hashed.
+        # A pair of a power window or of a median policy takes no row of a self-benchmark backend that measures no
+        # power: it collects under neither policy on any clock and has no option that does, so the advice of the
+        # refusals below would not help. A sidecar policy that is no string names neither, and it is not looked
+        # up: a JSON list or object cannot be hashed.
+        from .selfbench_registry import plan_backend
+
+        selfbench = plan_backend(plan)
         no_policy_of_this_producer = (
-            aisim_vllm_plan(plan)
+            selfbench is not None
+            and selfbench.power_measurement_policy is None
             and isinstance(committed_policy, str)
-            and (committed_policy in _POWER_POLICIES.values() or committed_policy in _MEDIAN_PROTOCOLS)
+            and (committed_policy in _power_policies() or committed_policy in _MEDIAN_PROTOCOLS)
         )
         # The rows are held against the sidecar policy as a list: no set holds a sidecar policy that is a JSON
         # list or object, and such a policy is the policy of no row.
@@ -1445,7 +1757,7 @@ def write_formal_database(
                     sidecar_policy=committed_policy,
                     path=parquet_path,
                     # The clock of the pair adds the cells that the pair does not hold, and no other.
-                    clock_option=aisim_vllm_plan(plan)
+                    clock_option=getattr(getattr(plan, "options", None), "timing_source", None) is not None
                     and any(row.get("cell_id") not in published_cells for row in rows),
                 )
             )
@@ -1459,8 +1771,8 @@ def write_formal_database(
         # Schema 8 binds every row to the power-window policy, so one pair
         # cannot hold power-window and latency-only rows. Refuse the merge
         # before anything is written; the existing pair stays as committed.
-        policy = _POWER_POLICIES.get(plan.backend)
-        powered = bool(policies.intersection(_POWER_POLICIES.values()))
+        policy = TGP_MEASUREMENT_POLICY if cap_aware else _power_policy(plan.backend)
+        powered = cap_aware or bool(policies.intersection(_power_policies()))
         if powered and (policy is None or policies != {policy}):
             raise ValueError(
                 "cannot mix power-window and latency-only FPM rows in one database: schema 8 requires every "
@@ -1480,15 +1792,32 @@ def write_formal_database(
                 "identity; database left unchanged"
             )
             return parquet_path, metadata_path, tuple(skipped_cells)
+        # The sidecar declares one capture limit for every prefill row. The plan hash covers the capture
+        # settings, so prefill rows of another plan cannot be assumed to share it.
+        if prefill_graph_limit is not None:
+            published, incoming = (
+                {row["source_plan_sha256"] for row in group if row["workload_kind"] == "prefill"}
+                for group in (merged, rows)
+            )
+            if not incoming <= published:
+                raise ValueError(
+                    "cannot merge prefill rows from another collection plan into an FPM profile that declares "
+                    f"prefill_cuda_graph_max_tokens={prefill_graph_limit}. Publish to a clean destination: "
+                    f"{parquet_path}"
+                )
         if powered:
             for row in [*merged, *rows]:
                 row.setdefault("power_w", None)
-            _validate_power_rows(rows, _POWER_POLICIES[plan.backend])
-        index = {tuple(row[key] for key in _ROW_KEY): row for row in merged}
+            _validate_power_rows(rows, policy)
+
+        def row_key(row: dict[str, Any]) -> tuple:
+            return _tgp_row_key(row) if cap_aware else tuple(row[name] for name in _ROW_KEY)
+
+        index = {row_key(row): row for row in merged}
         if len(index) != len(merged):
             raise ValueError(f"existing FPM database contains duplicate physical keys: {parquet_path}")
         for row in rows:
-            key = tuple(row[name] for name in _ROW_KEY)
+            key = row_key(row)
             existing = index.get(key)
             if existing is not None:
                 if existing != row:
@@ -1496,7 +1825,10 @@ def write_formal_database(
                 continue
             index[key] = row
             merged.append(row)
-        merged.sort(key=lambda row: tuple(row[name] for name in _ROW_KEY))
+        merged.sort(key=row_key)
+        if cap_aware:
+            _validate_tgp_rows(merged, tgp_limits, require_baselines=True)
+            _validate_cap_aware_measurement_rows(merged)
 
         # Additive schema evolution: rows merged from a parquet written before
         # kv_seed_regime existed lack the key, and pyarrow's from_pylist
@@ -1526,6 +1858,10 @@ def write_formal_database(
                     )
                 elif not pa.types.is_float64(table.schema.field(column).type):
                     raise ValueError("schema-8 FPM power_w must be a nullable Parquet DOUBLE column")
+            if cap_aware:
+                for name in _TGP_COLUMNS:
+                    index = table.schema.get_field_index(name)
+                    table = table.set_column(index, pa.field(name, pa.int32()), table[name].cast(pa.int32()))
             pq.write_table(table, temporary, compression="zstd")
             metadata = {
                 "schema_name": "aic_fpm_forward_perf",
@@ -1534,7 +1870,7 @@ def write_formal_database(
                 "measurement_policy": (
                     median
                     or (VLLM_SELFBENCH_CUDA_POLICY if cuda_timed else None)
-                    or (_POWER_POLICIES[plan.backend] if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY)
+                    or (policy if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY)
                 ),
                 **({"timing_scope": GPU_TIMING_SCOPE} if cuda_timed else {}),
                 "warmup_repeats": GLM_PRODUCER_PROTOCOL["warmup_repeats"] if median else 0,
@@ -1551,6 +1887,10 @@ def write_formal_database(
                 "backend": plan.backend,
                 "backend_version": version,
             }
+            if cap_aware:
+                metadata["tgp_limits"] = tgp_limits
+            if prefill_graph_limit is not None:
+                metadata["prefill_cuda_graph_max_tokens"] = prefill_graph_limit
             _validate_median_publication(metadata, merged, plan.backend)
             _validate_cuda_publication(metadata, merged, plan.backend)
             dense_cells = sorted(

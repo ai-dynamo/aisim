@@ -483,7 +483,7 @@ def _verify_collection(
         raise ValueError("memory revision requires the original imported runtime profile")
 
     # Normalize the reviewed inputs through the same local collector options
-    # parser. This does not resolve a model or regenerate Dynamo's runtime grid.
+    # parser. This does not resolve a model or regenerate the runtime grid.
     saved_options = dict(payload["options"])
     # Deployment is selected at collection, after the request is saved. Retain
     # its verified frozen values while deriving runtime/grid limits from the
@@ -531,17 +531,12 @@ def _verify_collection(
             generator_overrides=generator_overrides,
         )
         snapshots[overrides_path] = _digest(overrides_bytes)
+    # A plan of AISim's launcher freezes the clock that the collector derives from the observed vLLM version, which is
+    # held against the request above.
+    reviewed_collection = reviewed_collection.resolve_timing_source(getattr(frozen, "runtime_backend_version", None))
     reviewed_options = reviewed_collection.to_dict()
     for options in (reviewed_options, saved_options):
         options.setdefault("gpu_memory_utilization", request.collection.memory_fraction)
-    if (
-        reviewed_options.get("vllm_producer") == "aisim"
-        and request.collection.timing_source is None
-        and "timing_source" in saved_options
-    ):
-        # The request leaves the clock to the collector, which derived it from the vLLM version of the plan and
-        # froze it there. The versions of the saved plan are held against the request above.
-        reviewed_options["timing_source"] = saved_options["timing_source"]
     saved_points = saved_options.get("benchmark_points", {})
     if saved_points.get("origin") == GLM_POINTS_ORIGIN:
         # The planner generated this list from the collection limits and the accepted profile. The reviewed settings

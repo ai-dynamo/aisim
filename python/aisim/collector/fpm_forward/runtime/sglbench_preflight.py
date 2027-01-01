@@ -6,10 +6,10 @@
 Where it runs
     In the SGLang pod, as a process of its own, started by path by the collector's gate in the place of
     preflight.py (collector/fpm_forward/runtime/fpm_exec.sh): ``python3 <dir>/sglbench_preflight.py``. AISim is
-    not installed there. At import the module needs the standard library only. The launcher's modules lie
-    flat in the same directory and are found because Python puts the directory of a script started by path
-    on ``sys.path``. With ``-I``, ``-P``, ``PYTHONSAFEPATH`` or ``-m`` it does not, and the launcher would not
-    start either (sglbench_launcher.py).
+    not installed there. At import the module needs the standard library only. The launcher's modules and the
+    contract module they read lie flat in the same directory and are found because Python puts the directory
+    of a script started by path on ``sys.path``. With ``-I``, ``-P``, ``PYTHONSAFEPATH`` or ``-m`` it does
+    not, and the launcher would not start either (sglbench_launcher.py).
 
 What it checks
     1. Every module of ``LAUNCHER_MODULES`` imports. That proves the staging and the interpreter.
@@ -51,8 +51,16 @@ _AUDIT_PATH = Path("/results/runtime-preflight.json")
 AUDIT_SCHEMA_VERSION = 1
 RUNTIME_CONTRACT = "sglbench_launcher_seam_v1"
 
-# The launcher's files. The collector stages them flat beside this one.
+# The files of the pod, in the order the collector stages them flat beside this one
+# (collector/fpm_forward/runner.py): the modules every backend shares, the contract module among them, which
+# the launcher's modules read the request and write the result with, and then the launcher's own modules.
 LAUNCHER_MODULES = (
+    "selfbench_adapter",
+    "selfbench_artifact",
+    "selfbench_content",
+    "selfbench_contract",
+    "selfbench_driver",
+    "selfbench_grid",
     "sglbench_artifact",
     "sglbench_compat",
     "sglbench_content",
@@ -60,6 +68,7 @@ LAUNCHER_MODULES = (
     "sglbench_grid",
     "sglbench_launcher",
     "sglbench_recorder",
+    "sglbench_rules",
 )
 
 # The module that reads the installed version and names the tested ones, and the modules that hold a

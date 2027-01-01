@@ -32,6 +32,14 @@ from aisim.fpm_contract import FPM_DYNAMO_PRODUCER_IMAGE
 
 from .config_profile import _cache_group_shapes, linear_block_size, linear_runtime_resources
 from .fpm import fpm_cli_args
+from .producer import (
+    LAUNCHER_IMAGE,
+    LAUNCHER_MIN_VERSION,
+    LAUNCHER_STARTS_ON,
+    needs_runtime_version,
+    release_numbers,
+    require_launcher_support,
+)
 from .schema import EXTERNAL_SYSTEM_COLLECTION, SupportRequest
 
 _LOCK_NAME = ".support.lock"
@@ -42,22 +50,10 @@ _GLM_ARCHITECTURE = "Glm5NextForConditionalGeneration"
 # and audited_release; onboard init must not import the observer. A test keeps the copies equal.
 MEMORY_OBSERVATION_VERSIONS = ("0.27.0", "0.32.0", "0.33.0", "0.35.0")
 SOURCE_MANIFEST_RELEASES = ("0.32.0", "0.33.0")
-# Mirror collector.fpm_forward.planner.AISIM_VLLM_MIN_VERSION, the oldest vLLM release AISim's launcher starts on,
-# and the way collector.fpm_forward.runtime.vllmbench_timing.parse_version reads the release numbers that the
-# collector holds against it. Planning must not import the collector. Tests keep the copies equal.
-LAUNCHER_MIN_VERSION = (0, 33, 0)
-_LAUNCHER_STARTS_ON = f"AISim's vLLM launcher starts on vLLM {'.'.join(map(str, LAUNCHER_MIN_VERSION))} or later"
 # The releases of MEMORY_OBSERVATION_VERSIONS that AISim's launcher starts on.
 LAUNCHER_MEMORY_VERSIONS = tuple(
-    version
-    for version in MEMORY_OBSERVATION_VERSIONS
-    if tuple(int(part) for part in version.split(".")) >= LAUNCHER_MIN_VERSION
+    version for version in MEMORY_OBSERVATION_VERSIONS if release_numbers(version) >= LAUNCHER_MIN_VERSION
 )
-_VERSION_RELEASE = re.compile(r"^v?(\d+(?:\.\d+)*)(.*)$")
-_VERSION_MARKER = re.compile(r"[.\-_]?(alpha|beta|preview|pre|post|rev|dev|rc|a|b|c|r)[.\-_]?\d*")
-_VERSION_LOCAL = re.compile(r"^[a-z0-9]+(?:[.\-_][a-z0-9]+)*$")
-# The page whose vLLM producers table says which vLLM releases AISim's launcher was run on, by repository path.
-_COLLECTOR_README = "python/aisim/collector/README.md"
 
 
 class _PlannerVersion(IntEnum):
@@ -125,28 +121,6 @@ def audited_memory_release(version: str | None) -> str | None:
         if release in SOURCE_MANIFEST_RELEASES and release.split(".")[:2] == line
     ]
     return max(candidates, key=lambda release: tuple(int(part) for part in release.split(".")), default=None)
-
-
-def _release_numbers(version: str | None) -> tuple[int, ...] | None:
-    """Return the release numbers of a version text, at least three of them, or None when it is not a version.
-
-    A pre-release, development, post-release or local build has the numbers of its release.
-    """
-    if not isinstance(version, str):
-        return None
-    match = _VERSION_RELEASE.match(version.strip().lower())
-    if match is None:
-        return None
-    suffix, plus, local = match.group(2).partition("+")
-    if plus and _VERSION_LOCAL.match(local) is None:
-        return None
-    while suffix:
-        marker = _VERSION_MARKER.match(suffix)
-        if marker is None:
-            return None
-        suffix = suffix[marker.end() :]
-    release = tuple(int(part) for part in match.group(1).split("."))
-    return release + (0,) * (3 - len(release))
 
 
 def request_id(request: SupportRequest) -> str:
@@ -415,12 +389,12 @@ def memory_text_version(request: SupportRequest) -> str | None:
 def _launcher_unstarted_version(request: SupportRequest) -> str | None:
     """The vLLM version of this request when it is older than the first release AISim's launcher starts on.
 
-    The collector refuses that producer once the image is seen to run such a release, with declared memory too. The
-    observed version of the image decides, and the data label of the request stands for it until the image is
-    read. None for every other version, and for a request without one.
+    The data label stands for the version of the image until the image is read, and a label alone refuses nothing: a
+    plan only says what follows. Once the image is seen to run such a release, the request is refused
+    (``producer.launcher_refusal``). None for every other version, and for a request without one.
     """
     version = request.identity.runtime_framework_version or request.identity.framework_version
-    release = _release_numbers(version)
+    release = release_numbers(version)
     return version if release is not None and release < LAUNCHER_MIN_VERSION else None
 
 
@@ -444,7 +418,7 @@ def launcher_memory_note(request: SupportRequest) -> str | None:
     version = memory_text_version(request)
     if _launcher_unstarted_version(request) is not None:
         return (
-            f"The FPM profile has pending memory. {_LAUNCHER_STARTS_ON}, so this request collects no timings and "
+            f"The FPM profile has pending memory. {LAUNCHER_STARTS_ON}, so this request collects no timings and "
             f"observes no memory on an image of vLLM {version}. Collect with collection.vllm_producer: dynamo on a "
             f"vLLM release that the memory observers are audited for, which needs {FPM_DYNAMO_PRODUCER_IMAGE}."
         )
@@ -459,9 +433,9 @@ def launcher_memory_note(request: SupportRequest) -> str | None:
             if request.identity.runtime_framework_version is None
             else ""
         )
-        + "Timings can be collected; prediction, "
-        "recommendation and replay require resolved memory. Either declare the four non-KV memory values of the "
-        "profile (weights_bytes, activations_bytes, runtime_overhead_bytes and comm_overhead_bytes) and plan again, "
+        + "Prediction, recommendation and replay require resolved memory. Either declare the four non-KV memory "
+        "values of the profile (weights_bytes, activations_bytes, runtime_overhead_bytes and comm_overhead_bytes) and "
+        "plan again, "
         f"or collect on an image of vLLM {' or '.join(LAUNCHER_MEMORY_VERSIONS)}."
     )
 
@@ -527,6 +501,10 @@ def _commands(
             for item in value if name == "container_mount" else [value]:
                 encoded = json.dumps(item, ensure_ascii=False) if name == "extra_env" else str(item)
                 commands["fpm_run_local"].extend(("--" + name.replace("_", "-"), encoded))
+    if needs_runtime_version(request):
+        # The collector plans AISim's launcher for the vLLM version of an image that nobody has read yet, so it refuses
+        # the command above. The guided preview says what is missing, and shows that command once the image is read.
+        commands["fpm_plan_local"] = commands["fpm_run_local"][:-1]
     if (
         request.fpm_profile is not None
         # Finalization resolves pending memory from the records of observers, which this collection does not run.
@@ -618,8 +596,7 @@ def _plan_documents(
         + (
             # The text names no release that the launcher was run on: that list grows, and check_plan compares a
             # saved plan byte for byte.
-            "a stock vLLM image for AISim's vLLM self-benchmark. The launcher starts on release 0.33.0 or later; "
-            f"the Image row of the vLLM producers table in {_COLLECTOR_README} names the releases it was run on. "
+            f"a stock vLLM image for AISim's vLLM self-benchmark. {LAUNCHER_STARTS_ON}. "
             if aisim_producer
             else "compatible Dynamo self-benchmark runtime. "
         )
@@ -719,8 +696,7 @@ def _plan_documents(
             f"{'AISimulate' if legacy_cli else 'AISim'} launches and manages benchmark workers "
             "when collection is executed; no separately "
             "launched HTTP server is required. vLLM initializes the model, caches and CUDA graphs; "
-            + ("AISim's vLLM " if request.collection.producer == "aisim" else "Dynamo ")
-            + "self-benchmark generates and measures the feasible grid. Initialization and planning do not launch GPUs."
+            f"{benchmark} generates and measures the feasible grid. Initialization and planning do not launch GPUs."
         )
     if request.fpm_profile is not None:
         from aisim_core.sdk.memory import estimate_kv_cache
@@ -880,7 +856,7 @@ def _plan_documents(
             plan["search"]["baseline_rule"] = (
                 "Selected profile deployment; memory is pending and this collection does not observe it. "
                 + (
-                    f"The collector refuses this collection on an image of vLLM {unstarted}: {_LAUNCHER_STARTS_ON}."
+                    f"The collector refuses this collection on an image of vLLM {unstarted}: {LAUNCHER_STARTS_ON}."
                     if unstarted is not None
                     else "Collection is permitted; prediction, recommendation and replay require resolved memory."
                 )
@@ -987,6 +963,7 @@ def _pending_version_documents(
     request: SupportRequest, root: Path, *, legacy_cli: bool = False
 ) -> tuple[dict[str, Any], dict[Path, bytes]]:
     """Offline registration before the target image supplies a data identity."""
+    require_launcher_support(request)
     command = [
         "aisimulate" if legacy_cli else "aisim",
         "onboard",
@@ -1019,7 +996,8 @@ def _pending_version_documents(
             "prediction_configs": [],
             "recommendation_configs": [],
         },
-        "next": "collect-fpm --execute --image IMAGE probes the target runtime and freezes runtime-resolved/",
+        "next": "collect-fpm --execute --image IMAGE probes the target runtime and freezes runtime-resolved/"
+        + (f"; IMAGE is {LAUNCHER_IMAGE}" if request.collection.producer == "aisim" else ""),
         "generated_files_sha256": {
             path.as_posix(): hashlib.sha256(data).hexdigest() for path, data in documents.items()
         },

@@ -30,6 +30,7 @@ from .collector.test_fpm_repeatability import _write_campaign
 from .test_support_serving_validation import materialized_workload, write_server_tokenization  # noqa: F401
 from .test_support_validation import validation_case  # noqa: F401
 
+# These tests exercise the cells of Dynamo's vLLM worker.
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
@@ -53,6 +54,11 @@ def _synthetic_campaign(root, checkpoint, plan, *, attempt_id, generator_overrid
         _write(path, payload)
 
 
+# What the request of ``quality_case`` says of its runtime and its producer. The tests of the other producer set both.
+_RUNTIME_VERSION = "0.27.0"
+_COLLECTION: dict = {}
+
+
 @pytest.fixture
 def quality_case(validation_case, tmp_path, monkeypatch, materialized_workload, request):  # noqa: F811
     selection = getattr(request, "param", False)
@@ -60,10 +66,9 @@ def quality_case(validation_case, tmp_path, monkeypatch, materialized_workload, 
     worker_type = selection if isinstance(selection, str) else None
     replay_args, request, root, trace, replay_output = validation_case
     payload = request.model_dump(mode="json")
-    if isinstance(selection, dict):
-        payload["collection"].update(selection)
+    payload["collection"].update({**_COLLECTION, **(selection if isinstance(selection, dict) else {})})
     payload["identity"]["framework_version"] = "0.27.0"
-    payload["identity"]["runtime_framework_version"] = "0.27.0"
+    payload["identity"]["runtime_framework_version"] = _RUNTIME_VERSION
     payload["fpm_profile"]["deployments"][0].update(backend_version="0.27.0", fmha_quant_mode="fp8")
     payload["collection"]["prefill_cudagraph_policy"] = "runtime"
     if worker_type is not None:

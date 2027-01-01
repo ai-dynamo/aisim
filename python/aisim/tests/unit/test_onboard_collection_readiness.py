@@ -24,6 +24,7 @@ from .test_support_serving_validation import materialized_workload  # noqa: F401
 from .test_support_validation import validation_case  # noqa: F401
 from .test_support_validation_workflow import quality_case  # noqa: F401
 
+# These tests exercise the cells of Dynamo's vLLM worker.
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 

@@ -334,15 +334,12 @@ aisim onboard init "${init_args[@]}" --output "$FPM_RUN/draft-request.yaml"
 ```
 
 `--vllm-producer dynamo` selects Dynamo's vLLM worker for this campaign, which
-needs a Dynamo vLLM runtime image whose worker has `--benchmark-mode`. The
-profile's memory stays pending here, and
-[B5](#b5-finalize-memory-and-check-queries) resolves it from the memory
-observations of the collection. Without the flag, a new request collects with
-AISim's own launcher, which times the GPU step on vLLM 0.35.0 and later: pass a
-stock vLLM image as `--image`. B5 stays the same on a release that the memory
-observers are audited for. See
-[vLLM producers](implementation.md#vllm-producers) and
-[Example G](#example-g-collect-a-qwen3-06b-profile-with-the-default-vllm-producer).
+needs a Dynamo vLLM runtime image whose worker has `--benchmark-mode` as
+`--image` in B2. Without the flag a new request collects with AISim's own
+launcher in a stock vLLM image, as
+[Example G](#example-g-collect-a-qwen3-06b-profile-with-the-default-vllm-producer)
+does; B5 stays the same on a release that the memory observers are audited for. See
+[vLLM producers](implementation.md#vllm-producers).
 
 `FPM_VLLM_VERSION` is the backend identity label for this campaign. Replace the
 illustrative custom label with your chosen version or build label; it need not
@@ -427,7 +424,7 @@ aisim onboard collect-fpm "${collect_args[@]}"
 ```
 
 If useful, add `--dynamo-version YOUR_DYNAMO_BUILD_LABEL` to record the
-provenance of this Dynamo-producer collection. It does not select a template or
+provenance of this collection by Dynamo's worker. It does not select a template or
 validate the backend/runtime.
 
 Set the final `--model-cache` component to the pinned checkpoint directory
@@ -971,7 +968,7 @@ the place of each guided step of
 | 1–2. Inspect; choose the worker and limits | Fields of the `onboard init` request | Collector options and a stock SGLang 0.5.22 or 0.5.23 image |
 | 3. Profile | `onboard init`; a reviewed request and profile | No request or profile. The frozen collector plan records the model config and its hash |
 | 4. Plan | `onboard plan`; the `onboard collect-fpm` preview | The collector command with `--plan-only` |
-| 5. Collect and verify | `collect-fpm --execute --smoke`, then `--execute`; `validate-collection`; `finalize` | The collector command with `--smoke`, then without it; the pair check of B4. No repeatability validation and no memory finalization |
+| 5. Collect and verify | `collect-fpm --execute --smoke`, then `--execute`; `validate-collection`; `finalize` | The collector command with `--smoke`, then without it; the pair check of B4; the collector's readiness check and repeatability comparison (E6, not part of this example's run). No collection validation and no memory finalization |
 | 6. Use | SDK query; `validate-fpm`; `validate-serving` | SDK query. No guided Replay or serving validation |
 
 Read [SGLang cells](../../../python/aisim/collector/README.md#sglang-cells)
@@ -1078,9 +1075,11 @@ export FPM_PARQUET="$FPM_RUN/systems/data/h200_sxm/sglang/$FPM_SGLANG_VERSION/fp
 
 Expect `backend` `sglang`, `backend_version` equal to `FPM_SGLANG_VERSION`,
 and metadata schema 7. This TP1 plan collects latency only. The
-`validate-collection` and `finalize` steps of B4 and B5 do not apply.
-Collection repeatability and runtime memory therefore remain unverified for an
-SGLang table; record them as open results.
+`validate-collection` and `finalize` steps of B4 and B5 do not take an SGLang
+campaign. [E6](#e6-check-readiness-and-repeatability) gives the two collector
+commands that stand in for part of the first. Runtime memory remains unverified
+for an SGLang table, and so does collection repeatability until the comparison
+of E6 has run; record them as open results.
 
 ### E5. Check queries
 
@@ -1130,6 +1129,86 @@ is expected for this systems tree. A measured-point match validates the lookup
 path; it is not held-out accuracy evidence. `onboard validate-fpm` and
 `onboard validate-serving` do not accept an SGLang plan, so Replay coverage and
 matched serving accuracy are separate work.
+
+### E6. Check readiness and repeatability
+
+The guided `onboard` commands take a request for vLLM only, so
+`collect-fpm --check-readiness` and `validate-collection` read no SGLang
+campaign: they stop at the request or at the onboarding plan, before a campaign
+is opened, with a message that does not name what to run instead. Two commands
+of the collector entry point read one. Neither needs a model, a system or
+`--backend`: the campaign folder holds its plan. The campaign folder is the
+folder under `--fpm-artifact-root` named by the first 16 characters of the plan
+hash, which the checkpoint records:
+
+```bash
+plan_hash="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["plan_sha256"])' \
+  "$FPM_RUN/fpm-checkpoint/fpm_forward.json")"
+export FPM_CAMPAIGN="$FPM_RUN/fpm-artifacts/${plan_hash:0:16}"
+```
+
+**Not verified on GPUs.** The two commands of this step were not part of the
+run this example reports. They have run on unit-test campaigns whose times were
+typed in: the readiness check has read no campaign that an engine collected,
+and no repeat of a collected SGLang cell has run on GPUs.
+
+The readiness check reads the files of the campaign and launches nothing:
+
+```bash
+python3 -m collector.fpm_forward \
+  --readiness-source-campaign "$FPM_CAMPAIGN" \
+  --readiness-source-checkpoint "$FPM_RUN/fpm-checkpoint/fpm_forward.json"
+```
+
+It prints a report as JSON and exits with 0 when every cell is `ready`, and
+with 1 when one is not; `blockers` says what holds a cell back. The report is
+worded for a check before a full collection (`ready_for_full_collection`,
+`next_action`); on a formal campaign it says that every collected cell
+validates. It takes no onboarding request, so it says nothing of runtime
+memory, query coverage, repeatability or serving accuracy.
+
+Before the formal run of E3, the same check reads the smoke: give the folder
+`smoke` of the campaign folder and
+`$FPM_RUN/fpm-checkpoint/fpm_forward_smoke.json`, which records the same plan
+hash. A smoke collects the first cell of each phase, so for a plan with more
+cells the check holds the others back and exits with 1.
+
+The repeatability comparison launches every cell of the campaign again, five
+times unless `--repeatability-samples` says otherwise, with the deployment
+inputs the campaign archived. It needs the deployment the campaign ran on, a
+formal campaign in which every cell passed, and the collector source revision
+that collected the campaign: a launch from another revision is refused, and a
+change to a tracked file counts as another revision. A smoke campaign is no
+source of a comparison: the command refuses it before a launch.
+
+```bash
+python3 -m collector.fpm_forward \
+  --repeatability-source-campaign "$FPM_CAMPAIGN" \
+  --repeatability-source-checkpoint "$FPM_RUN/fpm-checkpoint/fpm_forward.json" \
+  --repeatability-output-dir "$FPM_RUN/repeatability"
+```
+
+With `--plan-only` the command prints the frozen plan of the comparison and
+launches nothing. The report is `repeatability.json` of the output folder; the
+command exits with 0 when its `status` is `passed` and with 1 for another
+status. Either command ends with 2 and a message for a source or an option it
+refuses.
+
+Both reports state two facts of an SGLang cell, and neither holds a cell back:
+
+- the execution evidence is the record of the result files, because an SGLang
+  run writes no observation of its workers;
+- the CPUs the processes of a cell ran on were not recorded. For a cell on
+  Slurm the count of CPUs allocated on each node is recorded and checked
+  against `--fpm-slurm-cpus-per-task` before the cell starts, so a CPU policy
+  of the plan is what the job asked of Slurm, and nothing shows that the
+  binding held.
+
+These two commands do not make a collection validation. The interpolation gate
+of `validate-collection` runs on no SGLang campaign, and the comparison does
+not show which graph each sample ran on.
+[Readiness and repeatability of an SGLang campaign](../../../python/aisim/collector/README.md#readiness-and-repeatability-of-an-sglang-campaign)
+states what each report reads and compares.
 
 ### Boundaries of an SGLang table
 
@@ -1199,11 +1278,10 @@ aisim onboard init "${init_args[@]}" --output "$FPM_RUN/draft-request.yaml"
 Save the draft, review and accept the profile, then create `request.yaml` as
 in [B1](#b1-prepare-the-campaign), using configuration key `tp2` in place of
 `tp4` in the checkpoint commands. Keep this example's `init_args` for both
-draft and final requests. Power is measured by Dynamo's vLLM worker only, so
-the request names `--vllm-producer dynamo`; such a request measures power by
-default and needs a Dynamo vLLM runtime image whose worker has
-`--benchmark-mode`, as the image of F2 is. The default producer, AISim's own
-launcher, measures no power. See the
+draft and final requests. Only Dynamo's vLLM worker measures power, so the
+request names `--vllm-producer dynamo`. Such a request measures power by default
+and needs a Dynamo vLLM runtime image whose worker has `--benchmark-mode`, as the
+image of F2 is; see the
 [collection requirement](../power.md#collection-requirement).
 
 ### F2. Plan and preview on Slurm
@@ -1310,17 +1388,26 @@ compared with measured GPU power end to end; see
 
 ## Example G: collect a Qwen3-0.6B profile with the default vLLM producer
 
-This example collects a whole-forward table with the default vLLM producer:
-AISim's own launcher in a stock vLLM image, with no Dynamo image, no etcd and no
-`--vllm-producer` flag. `Qwen/Qwen3-0.6B` runs as one aggregated TP1 worker on
-one GPU, with vLLM 0.35.0 on Slurm, so the rows hold the GPU time of the model
-step. The stages are those of
+This example collects a whole-forward table with AISim's own launcher in a stock
+vLLM image, with no Dynamo image, no etcd and no `--vllm-producer` flag.
+`Qwen/Qwen3-0.6B` runs as one aggregated TP1 worker on one GPU, with vLLM 0.35.0
+on Slurm, so the rows hold the GPU time of the step. The stages are those of
 [Example B](#example-b-collect-a-minimax-m27-tp4-profile); this example gives
-the inputs and states what differs. Its values belong to this campaign and are
-not defaults for another model. The
-[evidence record](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md#collector-cells-guided-onboarding-without-dynamo)
-holds a run of these inputs and says what stood in for the cluster and the
-image.
+the inputs and says what differs. Its values belong to this campaign and are
+not defaults for another model.
+
+The inputs of G1 were run from `onboard init` to the `aisim predict` of G5 on
+1 January 2027, as the campaign `g8-guided-declared` of the
+[evidence record](../../../benchmarks/evidence/fpm_vllmbench_selfbench_api_20270101/README.md).
+`validate-collection` (G4) and `aisim recommend` (G5) were not part of that run.
+That run used the Kubernetes executor with a stand-in for `kubectl` and an
+installed vLLM 0.35.0 in place of the image, on an RTX 6000 Ada under the system
+name `l40s`. The Slurm commands below were only previewed, without a GPU, and no
+stock image was started.
+
+For a collection without the guided steps, one command of the collector is
+enough; see
+[vLLM producers](../../../python/aisim/collector/README.md#vllm-producers).
 
 ### G1. Prepare the campaign
 
@@ -1373,10 +1460,10 @@ declaration: review them for your runtime, as for any
 [declared profile](implementation.md#start-from-a-local-model-config).
 
 **Expected:** the request holds `collection.vllm_producer: aisim` and no
-power key (this producer measures no power), and the memory source of its
-profile is `declared`.
-There is no `--framework-version`: the first execution reads the vLLM version
-of the image, and that version is the label of the dataset.
+power key, because this producer measures no power, and the memory source of its
+profile is `declared`. There is no `--framework-version`: the first execution
+reads the vLLM version of the image, and that version is the label of the
+dataset.
 
 ### G2. Plan and preview on Slurm
 
@@ -1404,13 +1491,12 @@ aisim onboard collect-fpm "${collect_args[@]}"
 The image is a stock vLLM image of release 0.35.0, imported once into a
 SquashFS file with your cluster's container tool. It needs vLLM and nothing of
 Dynamo: the collector stages the launcher's files into every cell and starts
-them by path. A request of this producer must name an image, because the
-Generator's default image is a Dynamo image. Check the release of the image
-against the
-[releases the launcher was run on](../../../python/aisim/collector/README.md#vllm-producers).
+them by path. Execution needs `--image`, because the Generator's default image is
+a Dynamo image.
 
 Run this preview and the commands of G3 inside an allocation with one node, one
-GPU and 16 CPUs; see the
+GPU and 16 CPUs, and with enough time: a cell may take the 11,400 seconds of its
+time budget and the time around it. See the
 [executor requirements](implementation.md#choose-the-collection-executor) and
 the two notes on operation data and kernel caches in
 [F2](#f2-plan-and-preview-on-slurm).
@@ -1423,19 +1509,23 @@ to use `--execute --image` to detect the runtime version.
 Run the commands of [B3](#b3-run-smoke-then-formal-collection): smoke, the
 readiness check on `collection/runtime-resolved`, then the formal run.
 
-**Expected from smoke:** the first execution reads vLLM 0.35.0 in the image,
-writes the `runtime-resolved/` child plan, and that plan collects on the clock
-`cuda-event` ([the clock of a plan](implementation.md#vllm-producers)). Both
-cells pass and readiness reports `status: ready`: the prefill points are
+**Expected from smoke:** the first execution reads the vLLM version in the image
+and writes the `runtime-resolved/` child plan, which collects on the clock
+`cuda-event` ([vLLM producers](implementation.md#vllm-producers)). When both
+cells pass, readiness reports `status: ready`: the prefill points are
 direct-eligible, and the decode points of this dense model carry
-`skip:dense_model_content_insensitive`. `execution.status` is `qualified`: the
-observers recorded the attention backend, the resolved configuration and the
-CPU affinity of the worker. Without the pinned revision of G1 the decode points
-read `fake_fallback` and readiness is `blocked`.
+`skip:dense_model_content_insensitive`. Without the pinned revision of G1 the
+decode points read `fake_fallback` and readiness is `blocked`.
 
-**Expected from the formal run:** both cells publish. With these inputs the
-prefill cell holds 271 points and the decode cell 83, and the pair under
-`systems/data/l40s/vllm/0.35.0/` holds 354 rows.
+A cell that fails leaves `benchmark.json` with the status `failed` and an `error`
+block under its `raw/` folder; the
+[collector README](../../../python/aisim/collector/README.md#vllm-producers) has
+the exit codes.
+
+**Expected from the formal run:** both cells publish, into the pair under
+`systems/data/l40s/vllm/0.35.0/`. The recorded run published 271 prefill and 83
+decode rows; each cell took about a minute and a half, the start of the engine
+included.
 
 ### G4. Inspect the published pair
 
@@ -1462,17 +1552,36 @@ print(frame.groupby(["workload_kind", "kv_seed_regime", "measurement_reduction"]
 PY
 ```
 
-**Expected:** the sidecar and every row carry
-`measurement_policy: vllm_selfbench_ar_model_step_cuda_v1` and
-`timing_scope: model_step_cuda`, with metadata schema 7 and no `power_w`. The
-prefill rows carry the regime `n/a` and the decode rows
+**Expected:** the prefill rows carry the regime `n/a` and the decode rows
 `skip:dense_model_content_insensitive`, all with
 `measurement_reduction: single_sample`. A campaign on a vLLM release before
-0.35.0, or with `--timing-source host`, publishes the host-clock wall time
-under `dynamo_native_single_sample_v1` instead; one data root holds one of the
+0.35.0, or with `--timing-source host`, publishes the host-clock time
+under `dynamo_native_single_sample_v1` instead, without the column
+`timing_scope`; one data root holds one of the
 two ([contract](../methods/whole-forward.md#native-cuda-measured-rows)).
 
-`onboard validate-collection` works as in B4.
+`onboard validate-collection` works as in B4. Its repeats start cells with the
+deployment of the campaign, whose archive holds the three `--extra-env` entries
+of G2 by name and digest. So give their values to that one command:
+
+```bash
+env HF_HUB_OFFLINE=1 HF_HUB_CACHE=/models/hub VLLM_CACHE_ROOT=/vllm-cache \
+  aisim onboard validate-collection \
+  --config "$FPM_COLLECTION/request.yaml" --output-dir "$FPM_COLLECTION" \
+  --validation-output-dir "$FPM_RUN/quality" --resume --execute
+```
+
+Do not `export` them: `/models/hub` is the path in the container, and a later
+command of this shell would look for the model there.
+
+Do not expect every gate to pass. The recorded campaign `g7-guided-pending` has
+the model and the engine limits of this example, but observes its memory. Its
+`interpolation` gate failed for prefill, and its `repeatability` gate passed only
+with opened limits. The
+[record](../../../benchmarks/evidence/fpm_vllmbench_selfbench_api_20270101/README.md#cells-through-the-host-path-g2-to-g5-g7-g8)
+has the numbers and says where the errors lie. A table with a failed gate can be
+used, but it is
+[not qualified accuracy evidence](implementation.md#validate-collection-and-serving-accuracy).
 
 ### G5. Run Replay
 

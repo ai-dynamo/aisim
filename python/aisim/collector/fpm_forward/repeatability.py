@@ -3,16 +3,14 @@
 
 """Independent native sweep repetitions with auditable measurement evidence.
 
-AISim selects coordinates already measured by the source campaign. The producer
-of the source plan owns their admission and execution through its explicit-point
-API: Dynamo's vLLM worker
-(https://github.com/ai-dynamo/dynamo/blob/b83b1d9304ebfc624709ac46db32b1b6f1ff1615/components/src/dynamo/vllm/benchmark_points.py)
-or AISim's vLLM launcher, which reads the same manifest. No runtime scheduler
-implementation is copied or replaced here.
+AISim selects coordinates already measured by the source campaign. Dynamo
+owns their admission and execution through its existing explicit-point API:
+https://github.com/ai-dynamo/dynamo/blob/b83b1d9304ebfc624709ac46db32b1b6f1ff1615/components/src/dynamo/vllm/benchmark_points.py
+A campaign of the self-benchmark registry runs them through the request of its
+backend. No runtime scheduler implementation is copied or replaced here.
 
-The time that is judged is the time the source campaign published: the GPU time
-of the model step for a campaign whose GPU timing is complete, and the
-scheduler's wall time for every other one.
+The time that is judged is the one the source campaign published: the GPU time
+for a campaign whose results name it, and the wall time for every other one.
 """
 
 from __future__ import annotations
@@ -36,13 +34,15 @@ from aisim.fpm_contract import FPM_MANIFEST_FILENAME
 from . import planner
 from .capabilities import ModelCapabilityProfile, ResolvedDTypeProfile
 from .config import (
+    POINT_SOURCE_DYNAMO,
     FPMCollectionOptions,
     archive_generator_overrides,
+    bind_generator_environment,
     resolve_archived_generator_overrides,
 )
 from .execution_evidence import _deployment_hashes, file_evidence, inspect_execution_evidence
 from .glm53flash_points import GLM_SMOKE_MANIFEST
-from .measurement_evidence import compare_measurements, extract_measurement_evidence
+from .measurement_evidence import _GRAPH_FIELDS, compare_measurements, extract_measurement_evidence
 from .memory_admission import DTypeMemoryEstimate, TopologyMemoryDecision
 from .model_capability import ResolvedModelConfig
 from .native_artifact import (
@@ -51,6 +51,8 @@ from .native_artifact import (
     NativePointMeasurement,
     _rank_artifacts,
     _replace_producer_receipt,
+    plan_is_moe,
+    plan_points_source,
     select_native_measurements,
     validate_native_collection,
 )
@@ -70,7 +72,9 @@ from .runner import (
     _validate_points_receipts,
     run_collection,
 )
+from .runtime.selfbench_contract import METRIC_GPU_TIME, METRIC_WALL_TIME
 from .runtime_memory import cell_from_dict, validate_saved_plan
+from .selfbench_api import READER_ONBOARD, READER_REPEATABILITY
 from .types import ParallelTopology
 
 PLAN_FILENAME = "repeatability-plan.json"
@@ -121,8 +125,15 @@ def load_repeatability_deployment(
     return overrides
 
 
-def load_repeatability_source(source_campaign_dir: str | Path, *, saved_plan: dict | None = None) -> FPMCollectionPlan:
+def load_repeatability_source(
+    source_campaign_dir: str | Path, *, saved_plan: dict | None = None, reader: str = READER_ONBOARD
+) -> FPMCollectionPlan:
     """Load an exact archived runnable plan without resolving models or hardware.
+
+    ``reader`` names the caller (selfbench_api.py ``READER_*``). A backend of the self-benchmark registry
+    says which readers read its campaigns and refuses the others (``Backend.check_campaign_reader``); a
+    caller that names none is a part of the guided route. The campaign of any other backend is read here
+    when it is one of vLLM, whoever the reader is.
 
     Deployment-only Generator inputs are supplied separately to run_repeatability
     and checked against the source's frozen generator_config_sha256. This loader
@@ -131,7 +142,12 @@ def load_repeatability_source(source_campaign_dir: str | Path, *, saved_plan: di
     path = Path(source_campaign_dir).expanduser().resolve() / "collection-plan.json"
     saved = json.loads(path.read_text()) if saved_plan is None else saved_plan
     validate_saved_plan(saved)
-    if saved["backend"] != "vllm":
+    from .selfbench_registry import saved_plan_backend
+
+    selfbench = saved_plan_backend(saved)
+    if selfbench is not None:
+        selfbench.check_campaign_reader(reader)
+    elif saved["backend"] != "vllm":
         # The comparison reads Dynamo's vLLM measurement and execution evidence, which no other producer writes.
         raise ValueError(
             f"repeatability validation supports only vLLM campaigns; the source has backend {saved['backend']!r}"
@@ -154,6 +170,20 @@ def load_repeatability_source(source_campaign_dir: str | Path, *, saved_plan: di
         max_prefill_cudagraph_size=sampling["max_cudagraph_capture_size"],
         prefill_cudagraph_policy=sampling.get("cudagraph_policy", "explicit"),
     )
+    if selfbench is not None:
+        # What the operator asked of the self-benchmark request is saved under the names of the request's
+        # blocks, and a block is saved only for a field that is set (config.py ``to_dict``).
+        content, state = raw_options.get("content", {}), raw_options.get("state", {})
+        options.update(
+            content_source=content.get("source"),
+            content_seed=content.get("seed"),
+            state_prefill_prefix=state.get("prefill_prefix"),
+            state_decode_context=state.get("decode_context"),
+        )
+        if "engine_options" in raw_options:
+            options["engine_options_json"] = json.dumps(
+                raw_options["engine_options"], sort_keys=True, separators=(",", ":")
+            )
     if points := raw_options.get("benchmark_points"):
         options.update(
             benchmark_points_json=json.dumps(points["payload"], sort_keys=True, separators=(",", ":")),
@@ -243,32 +273,159 @@ def _point_key(point: dict[str, Any]) -> str:
     return _canonical_hash(_coordinates(point))
 
 
-def _regime(measurement: NativePointMeasurement) -> tuple[Any, ...]:
-    point = measurement.point
-    return (
-        measurement.kv_seed_regime,
-        point.get("expected_cudagraph_mode"),
-        point.get("expected_capture_size"),
-        point.get("padding_tokens"),
-    )
+def point_regime(point: dict[str, Any], evidence: dict[str, Any] | None) -> dict[str, Any]:
+    """The graph that a point is expected to run on: its mode, its capture size and the padding up to it.
 
-
-def _gpu_times(prefix: str, measurement: NativePointMeasurement) -> dict[str, Any]:
-    """The GPU time of a point of a GPU-timed collection, the slowest rank as for the wall time; else nothing.
-
-    A point of a host-clock collection gets no key, so the frozen plan and the evidence of such a campaign keep
-    the form they had before GPU timing existed.
+    ``evidence`` is the measurement evidence of the cell. Its ``regime`` of the point is the answer where it
+    holds one: a point of the self-benchmark contract has its coordinates alone, and its backend works the graph
+    out from what the engine recorded. The point itself answers for evidence without a regime.
     """
-    if measurement.rank_gpu_times is None:
-        return {}
+    recorded = (evidence or {}).get("points", {}).get(_point_key(point), {})
+    regime = recorded.get("regime", point)
+    return {key: regime.get(key) for key in _GRAPH_FIELDS}
+
+
+def _regime(measurement: NativePointMeasurement, evidence: dict[str, Any] | None) -> tuple[Any, ...]:
+    return (measurement.kv_seed_regime, *point_regime(measurement.point, evidence).values())
+
+
+def _time_name(metric: str | None) -> str:
+    """The name under which the times of a cell stand in a frozen plan and in a report, from the time that the
+    results of the cell name. The rank artifacts of vLLM name none, and hold the wall time."""
+    return METRIC_GPU_TIME if metric == METRIC_GPU_TIME else METRIC_WALL_TIME
+
+
+def _point_times(prefix: str, measurement: NativePointMeasurement, metric: str | None) -> dict[str, Any]:
+    """The time of a point, the slowest rank's, and that of each rank, under the name of the time."""
+    name = _time_name(metric)
     return {
-        f"{prefix}gpu_time_seconds": max(value for _, value in measurement.rank_gpu_times),
-        f"{prefix}rank_gpu_times": [list(value) for value in measurement.rank_gpu_times],
+        f"{prefix}{name}_seconds": max(value for _, value in measurement.rank_wall_times),
+        f"{prefix}rank_{name}s": [list(value) for value in measurement.rank_wall_times],
     }
 
 
-def _select_points(collection: NativeCollection, limit: int | None, *, cell_id: str) -> list[dict[str, Any]]:
-    """Cover extremes and regime/boundary representatives with a fixed budget."""
+def _validated_collection(plan: FPMCollectionPlan, cell, raw_root: Path, attempt_id: str) -> NativeCollection:
+    """The validated collection of a collected cell of ``plan``.
+
+    The result files of a backend of the self-benchmark registry are held to the backend of the plan, to
+    what the plan says of expert layers, to the source of its points and to whether it measures power. The
+    rank artifacts of any other plan are those of vLLM, which are held to none of the four.
+
+    Power is held in both directions, as the publication holds it (database.py ``aggregate_cell``): the
+    evidence check of the backend refuses a cell without a power window under a plan that measures power,
+    and a collection that carries power under a plan that measures none is refused here. A repeat compares
+    latency only, and its source and its launches are still cells of the plan.
+    """
+    from .selfbench_registry import plan_backend
+
+    held: dict[str, Any] = {}
+    if plan_backend(plan) is not None:
+        held = {
+            "expected_backend": plan.backend,
+            "expected_moe": plan_is_moe(plan),
+            "expected_points": plan_points_source(plan),
+            "expected_power": bool(getattr(plan.options, "measure_power", False)),
+        }
+    collection = validate_native_collection(
+        cell,
+        raw_root,
+        expected_plan_sha256=plan.sha256,
+        expected_attempt_id=attempt_id,
+        deployment=plan.deployment_profile(cell),
+        **held,
+    )
+    if held and collection.powered and not held["expected_power"]:
+        raise ValueError(f"{cell.cell_id} wrote power-window artifacts under a plan without measure_power")
+    return collection
+
+
+def _smoke_campaign(root: Path, checkpoint: dict[str, Any]) -> bool:
+    """Whether a campaign is a smoke, by its own files: the manifest of the last run in the campaign folder
+    says so, and so does the checkpoint of a smoke that passed with the publication on."""
+    if "smoke" in checkpoint:
+        return True
+    path = root / "run-manifest.json"
+    manifest = json.loads(path.read_text()) if path.is_file() else None
+    return isinstance(manifest, dict) and manifest.get("smoke") is True
+
+
+def _execution_evidence(
+    plan: FPMCollectionPlan, cell, raw_root: Path, collection: NativeCollection, evidence_version: int
+) -> dict[str, Any]:
+    """How a validated cell was executed. A backend of the self-benchmark registry says where that evidence
+    comes from (``Backend.execution_evidence``); for any other plan it is the observations of vLLM's workers."""
+    from .selfbench_registry import plan_backend
+
+    selfbench = plan_backend(plan)
+    if selfbench is not None:
+        return selfbench.execution_evidence(plan, cell, raw_root, collection, evidence_version=evidence_version)
+    return inspect_execution_evidence(cell, raw_root, collection, plan=plan, evidence_version=evidence_version)
+
+
+def _measurement_evidence(
+    plan: FPMCollectionPlan, cell, raw_root: Path, collection: NativeCollection, evidence_version: int
+) -> dict[str, Any]:
+    """How the points of a validated cell were measured, from the backend of a plan of the self-benchmark
+    registry (``Backend.measurement_evidence``) and from vLLM's rank artifacts for any other plan."""
+    from .selfbench_registry import plan_backend
+
+    selfbench = plan_backend(plan)
+    if selfbench is not None:
+        return selfbench.measurement_evidence(cell, raw_root, collection, evidence_version=evidence_version)
+    return extract_measurement_evidence(raw_root, collection, evidence_version=evidence_version)
+
+
+def _measurement_comparison(backend: str | None):
+    """The comparison of the measurement evidence of two launches: that of the backend a frozen plan names
+    (``Backend.compare_measurements``), and vLLM's for a frozen plan that names none.
+
+    A frozen plan names a backend only for a campaign that runs through the registry
+    (``freeze_repeatability_plan``), so the name is enough here, whoever else produces points under it."""
+    from .selfbench_registry import BACKENDS
+
+    selfbench = BACKENDS.get(backend)
+    return compare_measurements if selfbench is None else selfbench.compare_measurements
+
+
+def _preview_cell(plan: FPMCollectionPlan, cell, preview_dir: Path, generator_overrides: dict[str, Any]) -> None:
+    """Render ``cell`` into ``preview_dir`` as the cell loop would, without the values of the caller.
+
+    A cell of a backend of the self-benchmark registry is written from its request (selfbench_host.py
+    ``render_cell``), with the entries of the operator read as the cell loop reads them. The request of the
+    preview is that of no attempt.
+    """
+    from .selfbench_registry import plan_backend
+
+    selfbench = plan_backend(plan)
+    if selfbench is None:
+        _render_cell(plan, cell, preview_dir, generator_overrides, resolve_environment=False)
+        return
+    from . import selfbench_host
+
+    with bind_generator_environment(generator_overrides, private_values(generator_overrides)):
+        entries = selfbench_host.operator_entries(selfbench, plan, cell, generator_overrides, smoke=False)
+    values = selfbench_host.request_values(
+        plan, cell, entries.generator_overrides, smoke=False, entries=entries.request_values
+    )
+    request = selfbench_host.build_request(plan, cell, values, attempt_id="placement-preview")[0]
+    selfbench_host.render_cell(
+        plan,
+        cell,
+        preview_dir,
+        request=request,
+        entries=entries,
+        resolve_environment=False,
+        system_spec=plan.system_spec,
+    )
+
+
+def _select_points(
+    collection: NativeCollection, limit: int | None, *, cell_id: str, evidence: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """Cover extremes and regime/boundary representatives with a fixed budget.
+
+    ``evidence`` is the measurement evidence of the cell, which can hold the expected graphs (``point_regime``).
+    """
     points = sorted(
         select_native_measurements(collection, cell_id=cell_id),
         key=lambda item: (
@@ -281,6 +438,7 @@ def _select_points(collection: NativeCollection, limit: int | None, *, cell_id: 
     if len({_point_key(item.point) for item in points}) != len(points):
         raise ValueError("repeatability requires unique native coordinates; duplicate regimes cannot be blended")
     roles: list[set[str]] = [set() for _ in points]
+    graphs = [point_regime(item.point, evidence) for item in points]
     axes = {
         "batch": [item.point["batch_size"] for item in points],
         "kv_per_request": [item.point["total_kv_read_tokens"] / item.point["batch_size"] for item in points],
@@ -292,12 +450,13 @@ def _select_points(collection: NativeCollection, limit: int | None, *, cell_id: 
                 if value == edge:
                     roles[index].add(f"{name}_{label}")
     for index, item in enumerate(points):
-        roles[index].add(f"regime:{item.kv_seed_regime or 'unreported'}:{item.point.get('expected_cudagraph_mode')}")
+        mode = graphs[index]["expected_cudagraph_mode"]
+        roles[index].add(f"regime:{item.kv_seed_regime or 'unreported'}:{mode}")
     # Select the first and last observed capture boundary with neighbours that
     # actually exist in this grid. We do not invent new coordinates or promise
     # every capture size is represented by a bounded subset.
     token_axis = [item.point["total_prefill_tokens"] or item.point["batch_size"] for item in points]
-    captures = sorted({value for item in points if (value := item.point.get("expected_capture_size")) is not None})
+    captures = sorted({value for graph in graphs if (value := graph["expected_capture_size"]) is not None})
     for boundary in sorted(set(captures[:1] + captures[-1:])):
         for label, values in (
             ("below", [value for value in token_axis if value < boundary]),
@@ -334,9 +493,7 @@ def _select_points(collection: NativeCollection, limit: int | None, *, cell_id: 
             "key": _point_key(points[index].point),
             "coordinates": _coordinates(points[index].point),
             "source_point": points[index].point,
-            "source_wall_time_seconds": max(value for _, value in points[index].rank_wall_times),
-            "source_rank_wall_times": [list(value) for value in points[index].rank_wall_times],
-            **_gpu_times("source_", points[index]),
+            **_point_times("source_", points[index], collection.measurement_metric),
             "kv_seed_regime": points[index].kv_seed_regime,
             "selection_reasons": sorted(roles[index]) if limit is not None else ["full_native_sweep"],
         }
@@ -386,6 +543,16 @@ def freeze_repeatability_plan(
     checkpoint = json.loads(checkpoint_path.read_text())
     if checkpoint.get("schema") != CHECKPOINT_SCHEMA or checkpoint.get("plan_sha256") != source_plan.sha256:
         raise ValueError("repeatability source checkpoint does not match its campaign")
+    from .selfbench_registry import plan_backend
+
+    registry = plan_backend(source_plan) is not None
+    if registry and _smoke_campaign(root, checkpoint):
+        # The request of a smoke caps the grid and the limits of the engine of every cell. A launch of a
+        # repeat is no smoke, so its request and its engine would be others than those of the source.
+        raise ValueError(
+            f"repeatability source campaign {root}: a smoke collection ran its cells under the limits of a "
+            "smoke, and no repeatability launch runs under them: use a formal collection of the plan as the source"
+        )
     cells = []
     for cell in source_plan.cells:
         entry = checkpoint.get("cells", {}).get(cell.cell_id, {})
@@ -401,13 +568,7 @@ def freeze_repeatability_plan(
                 "bounded, or a formal collection as the source"
             )
         cell_dir = root / "cells" / cell.cell_id
-        collection = validate_native_collection(
-            cell,
-            cell_dir / "raw",
-            expected_plan_sha256=source_plan.sha256,
-            expected_attempt_id=entry["attempt_id"],
-            deployment=source_plan.deployment_profile(cell),
-        )
+        collection = _validated_collection(source_plan, cell, cell_dir / "raw", entry["attempt_id"])
         _validate_points_receipts(
             source_plan,
             cell,
@@ -415,11 +576,25 @@ def freeze_repeatability_plan(
             entry["attempt_id"],
             smoke=smoke,
         )
+        # The points of a backend of the registry have their expected graphs in the evidence. A rank artifact of
+        # vLLM has them in the point, so what its points are refused for comes before what its evidence is.
+        measurement = (
+            _measurement_evidence(source_plan, cell, cell_dir / "raw", collection, observation_evidence_version)
+            if registry
+            else None
+        )
         selected = _select_points(
-            collection, max_points_per_cell if comparison_mode == "bounded" else None, cell_id=cell.cell_id
+            collection,
+            max_points_per_cell if comparison_mode == "bounded" else None,
+            cell_id=cell.cell_id,
+            evidence=measurement,
         )
         capture_sizes = sorted(
-            {value for item in collection.points if (value := item.point.get("expected_capture_size")) is not None}
+            {
+                value
+                for item in collection.points
+                if (value := point_regime(item.point, measurement)["expected_capture_size"]) is not None
+            }
         )
         selected_boundaries = (
             sorted(set(capture_sizes[:1] + capture_sizes[-1:])) if comparison_mode == "bounded" else capture_sizes
@@ -427,9 +602,7 @@ def freeze_repeatability_plan(
         manifest = {"schema_version": 3, "prefill": [], "decode": []}
         manifest[cell.workload_kind] = [item["coordinates"] for item in selected]
         placement = _freeze_source_placement(source_plan, cell, cell_dir) if bind_source_placement else None
-        execution = inspect_execution_evidence(
-            cell, cell_dir / "raw", collection, plan=source_plan, evidence_version=observation_evidence_version
-        )
+        execution = _execution_evidence(source_plan, cell, cell_dir / "raw", collection, observation_evidence_version)
         if placement is not None and (placement["layout"] is None or placement["manifest"] is None):
             # Archives may omit launch files outside their original evidence
             # scope. Keep their diagnostics readable without qualifying or
@@ -440,15 +613,19 @@ def freeze_repeatability_plan(
             ]
             if execution["status"] == "qualified":
                 execution["status"] = "incomplete"
+        if measurement is None:
+            measurement = _measurement_evidence(
+                source_plan, cell, cell_dir / "raw", collection, observation_evidence_version
+            )
         cells.append(
             {
                 "cell_id": cell.cell_id,
                 "phase": cell.workload_kind,
                 "source_attempt_id": collection.collector_attempt_id,
                 "source_runtime_run_id": collection.runtime_run_id,
-                "source_measurement": extract_measurement_evidence(
-                    cell_dir / "raw", collection, evidence_version=observation_evidence_version
-                ),
+                "source_measurement": measurement,
+                # The time that the values of the points are: the one the results of the cell name.
+                **({"measurement_metric": collection.measurement_metric} if registry else {}),
                 "source_point_count": len(collection.points),
                 "points": selected,
                 "selection_coverage": {
@@ -470,6 +647,9 @@ def freeze_repeatability_plan(
         )
     payload = {
         **({"observation_evidence_version": 2} if observation_evidence_version == 2 else {}),
+        # The backend whose members read and compare the evidence of the samples. A frozen plan without the
+        # name is one of Dynamo's vLLM worker.
+        **({"backend": source_plan.backend} if registry else {}),
         "schema_name": "aisimulate_fpm_repeatability_plan",
         "schema_version": 2,
         "source_plan_sha256": source_plan.sha256,
@@ -522,7 +702,7 @@ def _subset_plan(
         "options": options.to_dict(),
         "capability": plan.capability.to_dict(),
         "dtype_profile": plan.dtype_profile.to_dict(),
-        "point_generation": "dynamo_native_self_benchmark",
+        "point_generation": POINT_SOURCE_DYNAMO,
         "topology_memory_admission": [_hash_stable_admission(item) for item in plan.topology_memory_admission],
         "topologies": [item.to_dict() for item in plan.topologies],
         "policies": [item.to_dict() for item in plan.backend_policies],
@@ -543,7 +723,12 @@ def _subset_plan(
 
 
 def _worker_identity(evidence):
-    return sorted(
+    """What two launches of a cell share: what each worker observed of itself, by rank. A backend whose evidence
+    is not the observations of its workers says it itself (selfbench_api.py ``Backend.execution_evidence``).
+    Evidence that holds both is compared by both, so that an identity never stands in for the workers."""
+    if "observed_workers" not in evidence:
+        return evidence["identity"]
+    workers = sorted(
         [
             {
                 key: worker[key]
@@ -561,6 +746,24 @@ def _worker_identity(evidence):
         ],
         key=lambda worker: (worker["dp_rank"], worker["tp_rank"], worker["pp_rank"]),
     )
+    return [evidence["identity"], workers] if "identity" in evidence else workers
+
+
+def _differing(left: Any, right: Any, path: str = "") -> list[str]:
+    """The places where two values of JSON data differ, each by the keys and the indexes that lead to it."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return [
+            found
+            for key in sorted({*left, *right})
+            for found in _differing(left.get(key), right.get(key), f"{path}.{key}" if path else str(key))
+        ]
+    if isinstance(left, list) and isinstance(right, list) and len(left) == len(right):
+        return [
+            found
+            for index, pair in enumerate(zip(left, right, strict=True))
+            for found in _differing(*pair, f"{path}[{index}]")
+        ]
+    return [] if left == right else [path or "the whole record"]
 
 
 def _sample_evidence(plan: FPMCollectionPlan, selected: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -577,19 +780,22 @@ def _sample_evidence(plan: FPMCollectionPlan, selected: dict[str, Any], director
     rank_payloads = _rank_artifacts(root / "raw")
     if not rank_payloads or len(rank_payloads) < cell.topology.dp:
         raise _IncompleteSample("repeatability sample is missing native rank artifacts")
-    collection = validate_native_collection(
-        cell,
-        root / "raw",
-        expected_plan_sha256=plan.sha256,
-        expected_attempt_id=entry["attempt_id"],
-        deployment=plan.deployment_profile(cell),
-    )
+    collection = _validated_collection(plan, cell, root / "raw", entry["attempt_id"])
     _validate_points_receipts(plan, cell, root / "raw", entry["attempt_id"])
     canonical = select_native_measurements(collection, cell_id=cell.cell_id)
     actual = {_point_key(item.point): item for item in canonical}
     expected = {item["key"]: item for item in selected["points"]}
     if len(actual) != len(canonical) or set(actual) != set(expected):
         raise ValueError("repeatability runtime did not measure exactly the frozen coordinates")
+    registry = "measurement_metric" in selected
+    if registry and collection.measurement_metric != selected["measurement_metric"]:
+        raise ValueError(
+            f"repeatability sample holds the time {collection.measurement_metric!r} of its points, and its source "
+            f"the time {selected['measurement_metric']!r}"
+        )
+    evidence_version = selected["source_measurement"]["schema_version"]
+    # As for the source (``freeze_repeatability_plan``): the regime of a rank artifact of vLLM needs no evidence.
+    measurement = _measurement_evidence(plan, cell, root / "raw", collection, evidence_version) if registry else None
     for key, item in actual.items():
         original = expected[key]
         original_measurement = NativePointMeasurement(
@@ -597,14 +803,24 @@ def _sample_evidence(plan: FPMCollectionPlan, selected: dict[str, Any], director
             rank_wall_times=(),
             kv_seed_regime=original["kv_seed_regime"],
         )
-        if _regime(item) != _regime(original_measurement):
+        if _regime(item, measurement) != _regime(original_measurement, selected["source_measurement"]):
             raise ValueError(f"repeatability execution/seed regime changed for point {key}")
-    evidence_version = selected["source_measurement"]["schema_version"]
-    execution = inspect_execution_evidence(cell, root / "raw", collection, plan=plan, evidence_version=evidence_version)
+    execution = _execution_evidence(plan, cell, root / "raw", collection, evidence_version)
     if selected["execution"]["status"] == execution["status"] == "qualified" and _worker_identity(
         execution
     ) != _worker_identity(selected["execution"]):
-        raise ValueError("repeatability observed attention backend, graph or runtime configuration changed")
+        where = ""
+        places = (
+            _differing(selected["execution"]["identity"], execution["identity"])
+            if "identity" in execution and "identity" in selected["execution"]
+            else []
+        )
+        if places:
+            # The identity a backend gives is its own data: say where the launch differs from the source.
+            where = f": {', '.join(places[:8])}" + (f" and {len(places) - 8} more" if len(places) > 8 else "")
+        raise ValueError(f"repeatability observed attention backend, graph or runtime configuration changed{where}")
+    if measurement is None:
+        measurement = _measurement_evidence(plan, cell, root / "raw", collection, evidence_version)
     return {
         "collector_status": entry["status"],
         "collector_error": {key: entry[key] for key in ("error_type", "error") if key in entry},
@@ -612,15 +828,13 @@ def _sample_evidence(plan: FPMCollectionPlan, selected: dict[str, Any], director
         "attempt_id": collection.collector_attempt_id,
         "runtime_run_id": collection.runtime_run_id,
         "runtime_grid_digest": collection.runtime_grid_digest,
-        "measurement": extract_measurement_evidence(root / "raw", collection, evidence_version=evidence_version),
+        "measurement": measurement,
         # Repeats compare latency only. A plan with measure_power runs each
         # attempt's own power window, but power is never compared or combined
         # across attempts.
         "points": {
             key: {
-                "wall_time_seconds": max(value for _, value in item.rank_wall_times),
-                "rank_wall_times": [list(value) for value in item.rank_wall_times],
-                **_gpu_times("", item),
+                **_point_times("", item, collection.measurement_metric),
                 "point": item.point,
                 "kv_seed_regime": item.kv_seed_regime,
             }
@@ -998,6 +1212,15 @@ def _summarize(frozen: dict[str, Any], report: dict[str, Any]) -> None:
     execution_failed = any(cell["execution"]["status"] == "failed" for cell in frozen["cells"])
     execution_complete = True
     validation_failed = False
+    compare = _measurement_comparison(frozen.get("backend"))
+    # Where the execution evidence comes from and what it states in the place of an observation, for a
+    # backend that says so (selfbench_api.py ``Backend.execution_evidence``).
+    stated = {
+        key: cell["execution"][key]
+        for cell in frozen["cells"][:1]
+        for key in ("source", "warnings")
+        if key in cell["execution"]
+    }
     for cell in frozen["cells"]:
         slots = report["samples"][cell["cell_id"]]
         latest = [sample["attempts"][-1] for sample in slots if sample["attempts"]]
@@ -1010,6 +1233,8 @@ def _summarize(frozen: dict[str, Any], report: dict[str, Any]) -> None:
             item["status"] == "passed" and item["evidence"]["execution"]["status"] == "qualified" for item in measured
         )
         reference = measured[0]["evidence"].get("measurement", {}) if measured else {}
+        # Every time below is the one that the results of the source name.
+        time_name = _time_name(cell.get("measurement_metric"))
         for point in cell["points"]:
             key = point["key"]
             comparisons = []
@@ -1032,7 +1257,7 @@ def _summarize(frozen: dict[str, Any], report: dict[str, Any]) -> None:
                     }
                 )
                 for item in measured[1:]:
-                    comparison = compare_measurements(reference, item["evidence"].get("measurement", {}), point_key=key)
+                    comparison = compare(reference, item["evidence"].get("measurement", {}), point_key=key)
                     if item["evidence"]["execution"]["status"] != "qualified":
                         comparison = {
                             **comparison,
@@ -1054,32 +1279,15 @@ def _summarize(frozen: dict[str, Any], report: dict[str, Any]) -> None:
                         }
                     comparisons.append(comparison)
             comparable = _comparison_status(comparisons)
-            source_comparison = compare_measurements(
-                cell["source_measurement"], reference, point_key=key, same_context=full_grid
-            )
+            source_comparison = compare(cell["source_measurement"], reference, point_key=key, same_context=full_grid)
             if cell["execution"]["status"] != "qualified":
                 source_comparison = {
                     **source_comparison,
                     "status": "mismatch" if cell["execution"]["status"] == "failed" else "unestablished",
                     "reasons": [*source_comparison["reasons"], "source worker execution is not qualified"],
                 }
-            # The judged time is the one the source published: its GPU time when its GPU timing was complete.
-            gpu_timed = "source_gpu_time_seconds" in point
-            metric = "gpu_time_seconds" if gpu_timed else "wall_time_seconds"
-            source_seconds = point[f"source_{metric}"]
-            observed = [item["evidence"]["points"][key] for item in measured]
-            if gpu_timed and any(metric not in sample for sample in observed) and comparable != "mismatch":
-                # compare_measurements reports a differing GPU-timing status of two runs; this covers a
-                # sample whose evidence predates that rule.
-                comparable = "mismatch"
-                comparisons.append(
-                    {
-                        "status": "mismatch",
-                        "reasons": ["a fresh sample has no GPU time for a GPU-timed source"],
-                        "scope": "timing clock of the source and of every fresh sample",
-                    }
-                )
-            raw_values = [sample[metric] for sample in observed if metric in sample]
+            source_seconds = point[f"source_{time_name}_seconds"]
+            raw_values = [item["evidence"]["points"][key][f"{time_name}_seconds"] for item in measured]
             # Raw timings remain visible even when identity cannot be established;
             # they must not be pooled into a qualified numerical population.
             values = raw_values if comparable == "comparable" else []
@@ -1112,9 +1320,7 @@ def _summarize(frozen: dict[str, Any], report: dict[str, Any]) -> None:
                     "phase": cell["phase"],
                     "key": key,
                     "coordinates": point["coordinates"],
-                    "source_wall_time_seconds": point["source_wall_time_seconds"],
-                    # Named only for a GPU-timed source: the samples and statistics below are then GPU times.
-                    **({"timing_metric": "gpu_time", "source_gpu_time_seconds": source_seconds} if gpu_timed else {}),
+                    f"source_{time_name}_seconds": source_seconds,
                     "raw_samples_seconds": raw_values,
                     "samples_seconds": values,
                     "sample_count": len(values),
@@ -1204,10 +1410,9 @@ def _summarize(frozen: dict[str, Any], report: dict[str, Any]) -> None:
         source_qualification={
             "status": source_status,
             "source_agreement_threshold": frozen["policy"]["source_agreement_threshold"],
-            "agreement_metric": (
-                "abs(fresh_median / source_gpu_time - 1)"
-                if points and all(point.get("timing_metric") == "gpu_time" for point in points)
-                else "abs(fresh_median / source_wall_time - 1)"
+            "agreement_metric": "abs(fresh_median / source_{} - 1)".format(
+                # One plan has one clock, so its cells hold one time.
+                _time_name(frozen["cells"][0].get("measurement_metric") if frozen["cells"] else None)
             ),
             "scope": "original_source" if full_grid else "bounded_subset_cannot_qualify_full_source",
         },
@@ -1216,7 +1421,8 @@ def _summarize(frozen: dict[str, Any], report: dict[str, Any]) -> None:
             if execution_failed or validation_failed
             else "qualified"
             if execution_complete
-            else "incomplete"
+            else "incomplete",
+            **stated,
         },
         status=(
             "failed"
@@ -1238,6 +1444,12 @@ def _save_report(root: Path, report: dict[str, Any]) -> None:
         "scope": report["new_population"]["scope"],
         "method": "median_of_independent_launch_max_rank_estimates",
         "formal_source_replaced": False,
+        # Where the execution evidence comes from and what it states, for a backend that says so.
+        **(
+            {"execution": {key: report["execution"][key] for key in ("source", "warnings")}}
+            if "source" in report.get("execution", {})
+            else {}
+        ),
         "points": [
             {
                 key: point[key]
@@ -1294,7 +1506,7 @@ def assess_repeatability(
         return _assess_legacy(frozen_plan, report, cv_threshold=cv_threshold)
     if frozen_plan.get("schema_version") != 2 or report.get("schema_version") != 2:
         raise ValueError("unsupported repeatability evidence schema")
-    source = load_repeatability_source(frozen_plan["source_campaign_dir"])
+    source = load_repeatability_source(frozen_plan["source_campaign_dir"], reader=READER_REPEATABILITY)
     fresh = freeze_repeatability_plan(
         source,
         frozen_plan["source_campaign_dir"],
@@ -1428,6 +1640,37 @@ def _validate_saved_samples(source, frozen, report, root, *, reclaim=False):
                 seen_runs.add(evidence["runtime_run_id"])
 
 
+def _hold_operator_entries(plan: FPMCollectionPlan, generator_overrides: dict[str, Any]) -> None:
+    """Hold the variables an operator sets under the names that a request replaces, as the making of a plan does.
+
+    A repeat runs the cells of a saved plan, so ``planner.build_collection_plan`` does not run and neither does
+    its check (selfbench_host.py ``check_plan_entries``). The deployment inputs are those of the source, whose
+    hash the caller has held, but the environment of this process is not: a cell on Slurm inherits it, so a
+    retired name in it is held here before anything of the repeat is written. A plan outside the registry has
+    no such check. The lines that name the variables without an effect go to stderr, as those of a plan do.
+
+    Raises ``ValueError`` with the refusal of the backend.
+    """
+    from .selfbench_registry import plan_backend
+
+    selfbench = plan_backend(plan)
+    if selfbench is None:
+        return
+    import sys
+
+    from . import selfbench_host
+
+    for line in selfbench_host.check_plan_entries(
+        selfbench,
+        options=plan.options,
+        capability=plan.capability,
+        generator_overrides=generator_overrides,
+        environ=os.environ,
+        smoke=False,
+    ):
+        print(line, file=sys.stderr)
+
+
 def run_repeatability(
     source_plan: FPMCollectionPlan,
     *,
@@ -1454,6 +1697,7 @@ def run_repeatability(
         raise ValueError("repeatability retry_failed requires resume")
     if source_plan.generator_config_sha256 not in _deployment_hashes(generator_overrides):
         raise ValueError("repeatability deployment inputs differ from the original launch")
+    _hold_operator_entries(source_plan, generator_overrides)
     root = Path(output_dir).expanduser().resolve()
     previous = json.loads((root / PLAN_FILENAME).read_text()) if resume and (root / PLAN_FILENAME).exists() else None
     if observation_evidence_version is None:
@@ -1610,7 +1854,7 @@ def run_repeatability(
                     plan = replace(plan, _execution_system_spec_json=json.dumps(hardware))
                 with tempfile.TemporaryDirectory(prefix="aisim-repeatability-placement-") as preview:
                     preview_dir = Path(preview)
-                    _render_cell(plan, plan.cells[0], preview_dir, generator_overrides, resolve_environment=False)
+                    _preview_cell(plan, plan.cells[0], preview_dir, generator_overrides)
                     sample_layout = _rendered_node_layout(
                         plan.cells[0].topology.total_gpus, preview_dir / FPM_MANIFEST_FILENAME
                     )

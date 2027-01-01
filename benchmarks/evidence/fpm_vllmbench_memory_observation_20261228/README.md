@@ -5,6 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # Runtime memory observation in the vLLM launcher
 
+> **History.** These runs of December 2026 used an earlier launcher, which wrote result
+> version 2. The runs of today's launcher are in
+> [the record of January 2027](../fpm_vllmbench_selfbench_api_20270101/README.md), which
+> did not repeat the comparison of synchronous and async scheduling.
+
 AISim's vLLM launcher runs the memory and execution observers of the collector since
 `collector/fpm_forward/runtime/fpm_memory_vllmbench_scheduler.py`. These runs of
 28 December 2026 answer three questions: does a profile with pending memory go from

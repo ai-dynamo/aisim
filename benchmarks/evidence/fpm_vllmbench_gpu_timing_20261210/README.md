@@ -5,6 +5,13 @@ SPDX-License-Identifier: Apache-2.0
 
 # vLLM self-benchmark with GPU iteration timing
 
+> **History.** These runs of December 2026 used an earlier launcher, which wrote result
+> version 2 and had no request file. Its files are at commit
+> [`3562357aa`](https://github.com/ai-dynamo/aisim/tree/3562357aa810c79e658fd74af8e8a35167f5da47/python/aisim/collector/fpm_forward/runtime),
+> and the paths, tests and options named below are those of that commit. The runs of
+> today's launcher are in [the record of January 2027](../fpm_vllmbench_selfbench_api_20270101/README.md).
+> This one still holds the only runs on two GPUs, and the comparison with Dynamo's worker.
+
 AISim's vLLM self-benchmark (`collector/fpm_forward/runtime/vllmbench_*.py`) records
 two times for every measured model step: the host clock of the scheduler
 (`wall_time`, as Dynamo's self-benchmark does) and, on vLLM 0.35.0 and later, the

@@ -1,2403 +1,1773 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# The cases of the flag layer and of the engine arguments, and their expected values, follow the tests of
-# ai-dynamo/dynamo (Apache-2.0, https://github.com/ai-dynamo/dynamo), components/src/dynamo/vllm/tests/
-# test_vllm_backend_args.py (``TestExplicitBenchmarkPoints``) and test_vllm_unit.py (``TestBenchmarkConfig`` and
-# the worker-extension and cudagraph_metrics cases) at 77723136624bbcb3270725443f9026dcd6f45d27. See
+# The cases of the engine arguments and their expected values follow the tests of ai-dynamo/dynamo (Apache-2.0,
+# https://github.com/ai-dynamo/dynamo), components/src/dynamo/vllm/tests/test_vllm_unit.py (``TestBenchmarkConfig``
+# and the worker-extension and cudagraph_metrics cases) at 77723136624bbcb3270725443f9026dcd6f45d27. See
 # THIRD_PARTY_NOTICES.md.
 
 """Tests of ``runtime/vllmbench_launcher.py``. No GPU and no engine are involved.
 
-The launcher and the artifact module are the real ones, loaded flat from the runtime directory as the pod loads
-them. The file has two parts.
+The launcher, the shared driver and every module they import are the real ones, loaded flat from the runtime directory
+as the pod loads them. The file has two parts.
 
 Without vLLM
-    The flag layer, the engine arguments, the refusals, the timing-source decision, the exit codes and ``main``
-    from start to finish. Everything that stands in for vLLM is FAKE and is named so: ``_fake_engine_args`` and
-    ``_fake_vllm_config`` carry the attributes the launcher reads, and ``_FakeEngine`` stands in for vLLM's
-    ``AsyncLLM``. Its FAKE scheduler is one line: when the engine is built it writes the rank files a scheduler
-    would write at the end of its sweep, from FAKE payloads whose times were typed in and never measured. The
-    launcher then waits, validates, merges, probes and writes its files with its real code.
+    A launch from its command line to its result files, against the FAKE vLLM of ``_fake_vllm_engine.py``. Every result
+    is held by the validators of the contract with the real rules of the backend.
 
 With vLLM
-    Guarded with ``require_real_vllm()``; they run in an environment where vLLM is installed (they were run on
-    0.34.0 and 0.35.0). The launcher's flags against vLLM's real engine argument parser, the engine config vLLM
-    builds for the benchmark up to but not including the engine start, the stat loggers vLLM makes for the
-    launcher's engine arguments, and the launcher's class paths against the benchmark's modules. A config test
-    needs the model ``Qwen/Qwen3-0.6B`` in the local Hugging Face cache and is skipped without it.
+    Guarded with ``require_real_vllm()``: the launcher's arguments against vLLM's real parser and the config vLLM
+    builds, up to but not including the start of an engine.
 """
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import dataclasses
+import gc
 import json
 import os
+import pickle
+import re
 import signal
 import subprocess
 import sys
-import threading
 import time
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from tests.unit.collector._fake_vllm_engine import RUNTIME, World, install, worker_answer
 from tests.unit.collector._real_vllm import require_real_vllm
 
-RUNTIME = Path(__file__).resolve().parents[3] / "collector/fpm_forward/runtime"
-MODULE_PATH = RUNTIME / "vllmbench_launcher.py"
-# The pod holds the runtime files flat in one directory and imports them by their plain names. The directory
-# goes to the END of the path so that it shadows nothing.
-if str(RUNTIME) not in sys.path:
-    sys.path.append(str(RUNTIME))
-
-import vllmbench_artifact as artifact
+# isort: split
+import selfbench_artifact
+import selfbench_contract as contract
+import selfbench_driver as driver
+import vllmbench_grid as grid
 import vllmbench_launcher as launcher
+import vllmbench_points as points_module
+import vllmbench_reports as reports
+import vllmbench_rules as rules
 import vllmbench_timing as timing
-from vllmbench_points import get_benchmark_config
 
 pytestmark = pytest.mark.unit
 
+MODULE_PATH = RUNTIME / "vllmbench_launcher.py"
 MODEL = "Qwen/Qwen3-0.6B"
-BENCHMARK_VARIABLES = (
-    *launcher._FLAG_VARIABLES.values(),
-    launcher.ENV_OUTPUT_PATH,
-    launcher.ENV_COLLECT_IMBALANCED_OVERRIDE,
-    launcher.ENV_GC_POLICY,
+ENGINE_VARIABLES = (
+    *rules.MEASUREMENT_ENV,
+    launcher.ENV_NO_USAGE_STATS,
+    launcher.ENV_WORKER_METHOD,
+    launcher.ENV_STARTUP_PLAN,
+    points_module.ENV_GC_POLICY,
+    points_module.ENV_GC_FREEZE_INTERVAL,
 )
+PASSED = contract.DETAIL_TIME_BUDGET_PASSED
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# A launch against the FAKE vLLM
+# ---------------------------------------------------------------------------------------------------------------
 
 
 @pytest.fixture(autouse=True)
-def _clean_benchmark_environment(monkeypatch):
-    """No test reads a benchmark variable of the session it runs in."""
-    for name in BENCHMARK_VARIABLES:
-        monkeypatch.delenv(name, raising=False)
-
-
-@pytest.fixture
-def no_final_wait(monkeypatch):
-    """No gate polls the files of these tests, so the launcher need not stay alive for it."""
-    monkeypatch.setattr(launcher, "FINAL_WAIT_SECONDS", 0.0)
-
-
-@pytest.fixture
-def own_signal_handlers():
-    """Put back the handlers of SIGTERM and SIGINT that ``main`` replaces."""
-    saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+def _clean_process(monkeypatch):
+    """No test reads an engine variable of the session it runs in, and what a launch changes is put back."""
+    for name in (*ENGINE_VARIABLES, *contract.RETIRED_ENV_NAMES):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
     yield
-    for signum, handler in saved.items():
+    for signum, handler in handlers.items():
         signal.signal(signum, handler)
 
 
-def _options(*flags: str, environ: dict | None = None) -> launcher._Options:
-    return launcher._read_options(["--benchmark-mode", "agg", *flags], environ or {})
+def _request(tmp_path: Path, *phases: str, dp: int = 1, tp: int = 1, moe: bool = False, **changes) -> dict:
+    """A request of the collector's form. ``changes`` maps a field, with ``__`` for a dot, to its value."""
+    document = {
+        "schema": contract.REQUEST_SCHEMA,
+        "schema_version": contract.REQUEST_SCHEMA_VERSION,
+        "run": {
+            "cell_id": "cell",
+            "plan_sha256": "a" * 64,
+            "attempt_id": "attempt-0",
+            "output_path": str(tmp_path / "results" / "benchmark.json"),
+            "time_budget_seconds": 600,
+        },
+        "target": {
+            "backend": "vllm",
+            "backend_version": "0.35.0",
+            "model": {"path": "/models/fake", "served_name": "fake", "revision": None, "has_expert_layers": moe},
+            "layout": {
+                "tp": tp,
+                "pp": 1,
+                "dp": dp,
+                "cp": 1,
+                "moe_tp": 1,
+                "moe_ep": tp * dp if moe else 1,
+                "nodes": 1,
+            },
+        },
+        "engine": {"kv_cache_dtype": "bfloat16", "limits": {}, "graphs": {}, "options": {"vllm": {}}},
+        "workload": {
+            "phases": list(phases or ("decode",)),
+            "points": {
+                "caps": {
+                    "prefill_new_token_samples": 2,
+                    "prefill_cached_token_samples": 2,
+                    "prefill_batch_size_samples": 1,
+                    "decode_context_token_samples": 4,
+                    "decode_batch_size_samples": 3,
+                }
+            },
+        },
+        "content": {"dataset": {"uri": str(_dataset(tmp_path))}},
+        "state": {"prefill_prefix": "real"},
+        "measurement": {"clock": "auto"},
+    }
+    for path, value in changes.items():
+        *blocks, key = path.split("__")
+        block = document
+        for name in blocks:
+            block = block.setdefault(name, {})
+        block[key] = value
+    return document
+
+
+def _dataset(tmp_path: Path) -> Path:
+    path = tmp_path / "inputs" / "conversations.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps([{"conversations": [{"value": "FAKE text " * 20}]}]))
+    return path
+
+
+def _command(request: dict) -> list[str]:
+    """vLLM's arguments as the collector writes them for the request."""
+    layout = request["target"]["layout"]
+    argv = ["--model", "/models/fake", "--served-model-name", "fake", "--tensor-parallel-size", str(layout["tp"])]
+    if layout["dp"] > 1:
+        argv += ["--data-parallel-size", str(layout["dp"]), "--data-parallel-backend", "mp"]
+    if layout["moe_ep"] > 1:
+        argv += ["--enable-expert-parallel"]
+    return [*argv, "--kv-cache-dtype", "bfloat16", "--distributed-executor-backend", "mp", "--no-enable-log-requests"]
+
+
+@dataclasses.dataclass
+class Launch:
+    """What a launch left behind."""
+
+    world: World
+    code: int
+    lines: list[str]
+    ranks: list[dict]
+    merged: dict | None
+    folder: Path
+
+    @property
+    def result(self) -> dict:
+        return self.ranks[0]
+
+    @property
+    def error(self) -> tuple[str, str | None]:
+        return self.result["error"]["reason"], self.result["error"]["detail"]
+
+    @property
+    def rows(self) -> int:
+        return len(self.result["results"])
+
+
+@pytest.fixture
+def launch(tmp_path, monkeypatch, capsys):
+    """Run one launch and hold its files with the validators of the contract and the real rules."""
+    step = launcher.VllmSession._step
+
+    def run(
+        request: dict | None = None,
+        *arguments: str,
+        world: World | None = None,
+        argv: list | None = None,
+        beside: set[str] = frozenset(),
+    ):
+        request = _request(tmp_path) if request is None else request
+        world = World() if world is None else world
+        world.experts = world.experts or request["target"]["model"]["has_expert_layers"]
+
+        def counted(session):
+            # The launcher has just read every report that was written so far.
+            world.turns += 1
+            step(session)
+
+        install(monkeypatch, world)
+        monkeypatch.setattr(driver, "FINAL_WAIT_SECONDS", 0.0)
+        monkeypatch.setattr(launcher, "POLL_SECONDS", 0.0005)
+        monkeypatch.setattr(launcher, "GRACE_SECONDS", 0.1)
+        monkeypatch.setattr(launcher.VllmSession, "_step", counted)
+        clock = SimpleNamespace(**{name: getattr(time, name) for name in ("sleep", "strftime", "gmtime")})
+        clock.monotonic = world.monotonic
+        monkeypatch.setattr(driver, "time", clock)
+        path = tmp_path / "inputs" / "request.json"
+        path.write_text(json.dumps(request))
+        command = _command(request) if argv is None else argv
+        code = launcher.main(["--request", str(path), "--", *command, *arguments])
+        return _read(world, code, request, capsys, beside)
+
+    return run
+
+
+def _read(world: World, code: int, request: dict, capsys, beside: set[str]) -> Launch:
+    folder = Path(request["run"]["output_path"]).parent
+    ranks = request["target"]["layout"]["dp"]
+    paths = [Path(selfbench_artifact.rank_output_path(request["run"]["output_path"], rank)) for rank in range(ranks)]
+    results = [json.loads(path.read_text()) for path in paths]
+    for result in results:
+        contract.validate_result(result, rules.RULES)
+        assert result["request"] == request
+        if "grid" in result:
+            again = rules.RULES.grid(result["grid"]["inputs"])
+            assert again["digest"] == result["grid"]["digest"]
+            planned = [{**point, "sample_reasons": None} for point in again["points"]]
+            rows = [{**row["point"], "sample_reasons": None} for row in result["results"]]
+            assert rows == planned[: len(rows)]
+    contract.validate_rank_set(results, rules.RULES)
+    assert code == contract.exit_code(results[0]["status"], (results[0]["error"] or {}).get("reason"))
+    merged_path = Path(selfbench_artifact.merged_output_path(str(paths[0])))
+    merged = None
+    if merged_path.exists():
+        merged = json.loads(merged_path.read_text())
+        files = [contract.file_entry(path.name, path.read_bytes()) for path in paths]
+        contract.validate_merged(merged, results, files, rules.RULES)
+    # The engine was ended, its loop was closed and its socket is gone, however the launch ended.
+    if world.engine is not None:
+        assert len(world.engine.shutdowns) == 1 and world.engine.output_handler.get_loop().is_closed()
+    names = {path.name for path in folder.iterdir()}
+    assert names - {path.name for path in (*paths, merged_path)} <= {reports.REPORTS_FOLDER, *beside}
+    return Launch(world, code, capsys.readouterr().err.splitlines(), results, merged, folder)
+
+
+def _said(launch: Launch, text: str) -> bool:
+    return any(line.startswith("[vllmbench] ") and text in line for line in launch.lines)
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# The flag layer
+# Complete runs
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def test_defaults_are_those_of_dynamos_worker():
-    options = launcher._read_options(["--benchmark-mode", "prefill", "--model", MODEL], {})
+@pytest.mark.parametrize("ranks", [1, 2])
+@pytest.mark.parametrize("phases", [("prefill",), ("decode",), ("prefill", "decode")], ids="+".join)
+def test_a_complete_run_measures_every_point_on_every_rank(tmp_path, launch, phases, ranks):
+    done = launch(_request(tmp_path, *phases, dp=ranks, moe=ranks > 1))
 
-    assert options.mode == "prefill"
-    assert options.points_file is None and options.points is None
-    assert options.sample_caps == {
-        "prefill_max_new_token_samples": 64,
-        "prefill_max_kv_read_token_samples": 16,
-        "decode_max_kv_read_token_samples": 128,
-        "decode_max_batch_size_samples": 128,
-        "prefix_max_batch_size_samples": 3,
+    assert done.code == 0
+    assert done.merged["status"] == "complete"
+    assert done.rows == done.result["grid"]["expected_points"] > 1
+    assert {row["point"]["point_type"] for row in done.result["results"]} == set(phases)
+    for rank, result in enumerate(done.ranks):
+        native = result["engine"]["native"]
+        assert result["engine"]["layout"]["dp_rank"] == rank
+        assert [entry["end"]["timing"]["status"] for entry in native["ranks"]] == ["complete"] * ranks
+        assert native["planning"]["limits"]["max_model_len"] == 512
+        assert [worker["dp_rank"] for worker in native["workers"]] == list(range(ranks))
+        assert native["unobserved_ranks"] == []
+        assert {row["verdict"] for row in result["checks"]} == {"pass"}
+    # Both orders of the driver end the engine before the files of a run that ended by itself.
+    assert done.world.calls[-1] == "shutdown"
+    assert done.world.engine.shutdowns == [15.0]
+    assert _said(done, "complete: wrote ")
+
+
+def test_what_vllm_and_the_scheduler_are_given(tmp_path, launch):
+    request = _request(tmp_path, dp=2, moe=True)
+    done = launch(request)
+
+    args, config, run_id = done.world.engine_args, done.world.config, done.result["run"]["run_id"]
+    assert args.scheduler_cls == config.scheduler_config.scheduler_cls == "vllmbench_scheduler.VllmBenchScheduler"
+    assert args.worker_extension_cls == "vllmbench_worker.FpmBenchmarkWorkerExtension"
+    assert (args.worker_cls, args.distributed_executor_backend) == ("auto", "mp")
+    assert (args.cudagraph_metrics, args.enable_log_requests) == (True, False)
+    assert args.enable_logging_iteration_details is True
+    # vLLM keys its compile cache by the entries, so the settings of the benchmark are none of them.
+    assert config.additional_config == {}
+    folder = done.folder / "vllmbench-reports" / run_id
+    data = Path(request["content"]["dataset"]["uri"])
+    benchmark = done.world.benchmark
+    started = benchmark.pop("deadline") - 600
+    assert abs(started - time.monotonic()) < 120
+    assert benchmark == {
+        "run_id": run_id,
+        "request": contract.read_request(request),
+        "reports": str(folder),
+        "clock": "auto",
+        "clock_reason": None,
+        "dataset": {
+            "path": str(data),
+            "sha256": contract.sha256_hex(data.read_bytes()),
+            "url": None,
+            "downloaded": False,
+            "cache_dir": None,
+        },
+        "dataset_problem": None,
+        "sync_endpoint": f"ipc://{launcher._socket_path(run_id)}",
+        "gc": {"policy": "default", "freeze_interval_seconds": 60.0},
     }
-    assert (options.randomize_kda_state, options.hybrid_live_state, options.collect_imbalanced) == (False, False, False)
-    assert options.warmup_iterations == 5
-    assert options.timeout == 900
-    assert options.max_batch_size is None
-    assert options.timing_source == "auto"
-    assert options.output_path == options.flag_output_path == "/tmp/benchmark_results.json"
-    assert options.vllm_argv == ["--model", MODEL]
-    assert (options.rejection, options.output_problem, options.input_problem, options.notes) == (None, None, None, ())
-
-
-def test_every_flag_has_a_variable_and_the_flag_decides():
-    environ = {
-        "DYN_BENCHMARK_MODE": "decode",
-        "DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES": "12",
-        "DYN_PREFILL_MAX_KV_READ_TOKEN_SAMPLES": "6",
-        "DYN_DECODE_MAX_KV_READ_TOKEN_SAMPLES": "24",
-        "DYN_DECODE_MAX_BATCH_SIZE_SAMPLES": "20",
-        "DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES": "2",
-        "DYN_BENCHMARK_RANDOMIZE_KDA_STATE": " TRUE ",
-        "DYN_BENCHMARK_HYBRID_LIVE_STATE": "0",
-        "DYN_BENCHMARK_COLLECT_IMBALANCED": "on",
-        "DYN_BENCHMARK_WARMUP_ITERATIONS": "2",
-        "DYN_BENCHMARK_OUTPUT_PATH": "/results/benchmark.json",
-        "DYN_BENCHMARK_TIMEOUT": "300",
-        "DYN_BENCHMARK_MAX_BATCH_SIZE": "32",
-        "DYN_BENCHMARK_POWER_WINDOW_S": "0",
-        "DYN_BENCHMARK_TIMING_SOURCE": " Cuda-Event ",
-    }
-
-    from_variables = launcher._read_options(["--model", MODEL], environ)
-
-    assert from_variables.mode == "decode"
-    assert list(from_variables.sample_caps.values()) == [12, 6, 24, 20, 2]
-    assert from_variables.randomize_kda_state is True
-    assert from_variables.hybrid_live_state is False
-    assert from_variables.collect_imbalanced is True
-    assert (from_variables.warmup_iterations, from_variables.timeout, from_variables.max_batch_size) == (2, 300, 32)
-    assert from_variables.output_path == from_variables.flag_output_path == "/results/benchmark.json"
-    assert from_variables.timing_source == "cuda-event"
-    assert from_variables.rejection is None
-
-    from_flags = launcher._read_options(
-        [
-            "--benchmark-mode=agg",
-            "--prefill-max-new-token-samples=30",
-            "--no-benchmark-randomize-kda-state",
-            "--benchmark-hybrid-live-state",
-            "--no-benchmark-collect-imbalanced",
-            "--benchmark-warmup-iterations",
-            "0",
-            "--benchmark-output-path",
-            "/scratch/b.json",
-            "--benchmark-timeout",
-            "60",
-            "--benchmark-max-batch-size",
-            "8",
-            "--benchmark-timing-source",
-            "host",
-        ],
-        environ,
-    )
-
-    assert from_flags.mode == "agg"
-    assert list(from_flags.sample_caps.values()) == [30, 6, 24, 20, 2]
-    assert (from_flags.randomize_kda_state, from_flags.hybrid_live_state, from_flags.collect_imbalanced) == (
-        False,
-        True,
-        False,
-    )
-    assert (from_flags.warmup_iterations, from_flags.timeout, from_flags.max_batch_size) == (0, 60, 8)
-    assert from_flags.output_path == "/scratch/b.json"
-    assert from_flags.timing_source == "host"
-    assert from_flags.rejection is None
-
-
-@pytest.mark.parametrize("word", ["yes", "1", "On", "true"])
-def test_a_boolean_variable_switches_on_with_dynamos_words_only(word):
-    assert _options(environ={"DYN_BENCHMARK_COLLECT_IMBALANCED": word}).collect_imbalanced is True
-    assert _options(environ={"DYN_BENCHMARK_COLLECT_IMBALANCED": f"{word}!"}).collect_imbalanced is False
-
-
-def test_the_variable_names_are_dynamos():
-    assert launcher._FLAG_VARIABLES == {
-        "benchmark_mode": "DYN_BENCHMARK_MODE",
-        "benchmark_points_file": "DYN_BENCHMARK_POINTS_FILE",
-        "prefill_max_new_token_samples": "DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES",
-        "prefill_max_kv_read_token_samples": "DYN_PREFILL_MAX_KV_READ_TOKEN_SAMPLES",
-        "decode_max_kv_read_token_samples": "DYN_DECODE_MAX_KV_READ_TOKEN_SAMPLES",
-        "decode_max_batch_size_samples": "DYN_DECODE_MAX_BATCH_SIZE_SAMPLES",
-        "prefix_max_batch_size_samples": "DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES",
-        "benchmark_prefill_granularity": "DYN_BENCHMARK_PREFILL_GRANULARITY",
-        "benchmark_prefill_kv_read_granularity": "DYN_BENCHMARK_PREFILL_KV_READ_GRANULARITY",
-        "benchmark_prefill_batch_granularity": "DYN_BENCHMARK_PREFILL_BATCH_GRANULARITY",
-        "benchmark_decode_length_granularity": "DYN_BENCHMARK_DECODE_LENGTH_GRANULARITY",
-        "benchmark_decode_batch_granularity": "DYN_BENCHMARK_DECODE_BATCH_GRANULARITY",
-        "benchmark_randomize_kda_state": "DYN_BENCHMARK_RANDOMIZE_KDA_STATE",
-        "benchmark_hybrid_live_state": "DYN_BENCHMARK_HYBRID_LIVE_STATE",
-        "benchmark_warmup_iterations": "DYN_BENCHMARK_WARMUP_ITERATIONS",
-        "benchmark_output_path": "DYN_BENCHMARK_OUTPUT_PATH",
-        "benchmark_collect_imbalanced": "DYN_BENCHMARK_COLLECT_IMBALANCED",
-        "benchmark_timeout": "DYN_BENCHMARK_TIMEOUT",
-        "benchmark_max_batch_size": "DYN_BENCHMARK_MAX_BATCH_SIZE",
-        "benchmark_power_window_s": "DYN_BENCHMARK_POWER_WINDOW_S",
-        "benchmark_timing_source": "DYN_BENCHMARK_TIMING_SOURCE",
-    }
-    # Every flag of the parser has a variable, and every variable a flag.
-    flags = {action.dest for action in launcher._build_parser()._actions if action.dest != "help"}
-    assert flags == set(launcher._FLAG_VARIABLES)
-
-
-def test_flags_of_vllm_pass_through_in_their_order_and_no_prefix_is_taken_for_a_launcher_flag():
-    options = _options(
-        "--model",
-        MODEL,
-        "--benchmark-timeout",
-        "60",
-        "--max-num-seqs",
-        "8",
-        "--benchmark",
-        "x",
-        "--enable-prefix-caching",
-    )
-
-    assert options.timeout == 60
-    assert options.vllm_argv == ["--model", MODEL, "--max-num-seqs", "8", "--benchmark", "x", "--enable-prefix-caching"]
-
-
-def test_a_missing_mode_ends_as_an_argparse_error(capsys):
-    with pytest.raises(SystemExit) as raised:
-        launcher._read_options(["--model", MODEL], {})
-
-    assert raised.value.code == 2
-    assert "--benchmark-mode is required (or DYN_BENCHMARK_MODE): prefill, decode, agg" in capsys.readouterr().err
-
-
-def test_an_unknown_mode_of_the_variable_is_refused_without_an_artifact(capsys):
-    with pytest.raises(SystemExit) as raised:
-        launcher._read_options([], {"DYN_BENCHMARK_MODE": "both"})
-
-    assert raised.value.code == launcher.EXIT_REJECTED
-    error = capsys.readouterr().err
-    assert "[vllmbench] FAILED: rejected: DYN_BENCHMARK_MODE='both': choose from prefill, decode, agg" in error
-    assert "no result file was written" in error
-
-
-@pytest.mark.parametrize(
-    ("flags", "environ", "rejection"),
-    [
-        (["--benchmark-warmup-iterations", "-1"], {}, "--benchmark-warmup-iterations must be non-negative"),
-        (["--benchmark-timeout", "0"], {}, "--benchmark-timeout must be positive"),
-        ([], {"DYN_BENCHMARK_TIMEOUT": "soon"}, "DYN_BENCHMARK_TIMEOUT='soon' is not an integer"),
-        (["--prefill-max-new-token-samples", "1"], {}, "--prefill-max-new-token-samples must be at least 2"),
-        (["--prefill-max-kv-read-token-samples", "1"], {}, "--prefill-max-kv-read-token-samples must be at least 2"),
-        (["--decode-max-kv-read-token-samples", "0"], {}, "--decode-max-kv-read-token-samples must be at least 2"),
-        (["--decode-max-batch-size-samples", "1"], {}, "--decode-max-batch-size-samples must be at least 2"),
-        (["--prefix-max-batch-size-samples", "0"], {}, "--prefix-max-batch-size-samples must be positive"),
-        (["--benchmark-max-batch-size", "0"], {}, "--benchmark-max-batch-size must be positive"),
-        ([], {"DYN_BENCHMARK_MAX_BATCH_SIZE": "-4"}, "--benchmark-max-batch-size must be positive"),
-        (
-            ["--benchmark-hybrid-live-state", "--benchmark-randomize-kda-state"],
-            {},
-            "--benchmark-hybrid-live-state and --benchmark-randomize-kda-state are mutually exclusive",
-        ),
-        (
-            [],
-            {"DYN_BENCHMARK_TIMING_SOURCE": "gpu"},
-            "DYN_BENCHMARK_TIMING_SOURCE='gpu': choose from auto, cuda-event, host",
-        ),
-        (
-            [],
-            {"DYN_FPM_BENCH_COLLECT_IMBALANCED": "maybe"},
-            "DYN_FPM_BENCH_COLLECT_IMBALANCED='maybe' is not a boolean",
-        ),
-    ],
-)
-def test_a_bad_value_is_kept_as_the_rejection(flags, environ, rejection):
-    assert _options(*flags, environ=environ).rejection == rejection
-
-
-@pytest.mark.parametrize("switch", ["--benchmark-randomize-kda-state", "--benchmark-hybrid-live-state"])
-def test_the_recurrent_state_switches_require_a_decode_phase(switch):
-    rejected = launcher._read_options(["--benchmark-mode", "prefill", switch], {})
-
-    assert rejected.rejection == f"{switch} requires --benchmark-mode decode or agg"
-    assert launcher._read_options(["--benchmark-mode", "decode", switch], {}).rejection is None
-
-
-@pytest.mark.parametrize(
-    ("flags", "environ", "source"),
-    [
-        (["--benchmark-power-window-s", "2.5"], {}, "--benchmark-power-window-s"),
-        (["--benchmark-power-window-s=2"], {}, "--benchmark-power-window-s"),
-        ([], {"DYN_BENCHMARK_POWER_WINDOW_S": "2.0"}, "DYN_BENCHMARK_POWER_WINDOW_S"),
-    ],
-)
-def test_the_power_window_is_refused_with_a_message_that_names_the_way_out(flags, environ, source):
-    rejection = _options(*flags, environ=environ).rejection
-
-    assert rejection.startswith(f"{source} is not supported: this producer measures no power.")
-    assert "--fpm-vllm-producer dynamo" in rejection
-
-
-@pytest.mark.parametrize(
-    ("flags", "environ"),
-    [(["--benchmark-power-window-s", "0"], {}), ([], {"DYN_BENCHMARK_POWER_WINDOW_S": "0.0"}), ([], {})],
-)
-def test_a_power_window_of_zero_means_off_and_is_accepted(flags, environ):
-    assert _options(*flags, environ=environ).rejection is None
-
-
-def test_a_power_window_that_is_no_number_is_refused():
-    assert _options(environ={"DYN_BENCHMARK_POWER_WINDOW_S": "long"}).rejection == (
-        "DYN_BENCHMARK_POWER_WINDOW_S='long' is not a number"
-    )
-
-
-@pytest.mark.parametrize(
-    ("legacy_flag", "replacement_name", "legacy_value", "expected"),
-    [
-        ("--benchmark-prefill-granularity", "prefill_max_new_token_samples", 1, 2),
-        ("--benchmark-prefill-kv-read-granularity", "prefill_max_kv_read_token_samples", 6, 6),
-        ("--benchmark-prefill-batch-granularity", "prefix_max_batch_size_samples", 1, 1),
-        ("--benchmark-decode-length-granularity", "decode_max_kv_read_token_samples", 1, 2),
-        ("--benchmark-decode-batch-granularity", "decode_max_batch_size_samples", 7, 7),
-    ],
-)
-def test_legacy_benchmark_sampling_flags_are_mapped(legacy_flag, replacement_name, legacy_value, expected):
-    with pytest.warns(DeprecationWarning):
-        options = _options(legacy_flag, str(legacy_value))
-
-    assert options.rejection is None
-    assert options.sample_caps[replacement_name] == expected
-    (note,) = options.notes
-    assert note.startswith(f"{legacy_flag} is deprecated; use --{replacement_name.replace('_', '-')} instead.")
-
-
-@pytest.mark.parametrize(
-    ("legacy_env", "replacement_name", "expected"),
-    [
-        ("DYN_BENCHMARK_PREFILL_GRANULARITY", "prefill_max_new_token_samples", 2),
-        ("DYN_BENCHMARK_PREFILL_KV_READ_GRANULARITY", "prefill_max_kv_read_token_samples", 5),
-        ("DYN_BENCHMARK_PREFILL_BATCH_GRANULARITY", "prefix_max_batch_size_samples", 1),
-        ("DYN_BENCHMARK_DECODE_LENGTH_GRANULARITY", "decode_max_kv_read_token_samples", 2),
-        ("DYN_BENCHMARK_DECODE_BATCH_GRANULARITY", "decode_max_batch_size_samples", 9),
-    ],
-)
-def test_legacy_benchmark_sampling_env_vars_are_mapped(legacy_env, replacement_name, expected):
-    with pytest.warns(DeprecationWarning):
-        options = _options(environ={legacy_env: str(expected)})
-
-    assert options.sample_caps[replacement_name] == expected
-    assert isinstance(options.sample_caps[replacement_name], int)
-
-
-@pytest.mark.parametrize(
-    ("flags", "environ"),
-    [
-        (["--benchmark-prefill-granularity", "12", "--prefill-max-new-token-samples", "20"], {}),
-        # The new option given with its own default value still counts as given.
-        (["--benchmark-prefill-granularity", "12", "--prefill-max-new-token-samples", "64"], {}),
-        ([], {"DYN_BENCHMARK_PREFILL_GRANULARITY": "12", "DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES": "64"}),
-    ],
-)
-def test_legacy_and_new_benchmark_sampling_conflict(flags, environ):
-    options = launcher._read_options(["--benchmark-mode", "prefill", *flags], environ)
-
-    assert options.rejection == "cannot combine --benchmark-prefill-granularity with --prefill-max-new-token-samples"
-
-
-@pytest.mark.parametrize("value", [0, 1025])
-def test_legacy_benchmark_sampling_range_is_validated(value):
-    options = launcher._read_options(["--benchmark-mode", "prefill", "--benchmark-prefill-granularity", str(value)], {})
-
-    assert options.rejection == "--benchmark-prefill-granularity must be between 1 and 1024"
-
-
-def test_the_output_path_variable_of_the_scheduler_decides_where_the_files_go():
-    options = _options(
-        "--benchmark-output-path",
-        "/tmp/flag.json",
-        environ={"DYN_FPM_BENCHMARK_OUTPUT_PATH": "/results/benchmark.json"},
-    )
-
-    # The flag's value still travels in the benchmark config, as in Dynamo; the scheduler reads the variable too.
-    assert options.flag_output_path == "/tmp/flag.json"
-    assert options.output_path == "/results/benchmark.json"
-
-
-@pytest.mark.parametrize(
-    ("flags", "environ", "problem"),
-    [
-        (["--benchmark-output-path", ""], {}, "--benchmark-output-path '' names no file"),
-        (["--benchmark-output-path", "/results/"], {}, "--benchmark-output-path '/results/' names no file"),
-        ([], {"DYN_FPM_BENCHMARK_OUTPUT_PATH": "out/"}, "DYN_FPM_BENCHMARK_OUTPUT_PATH 'out/' names no file"),
-    ],
-)
-def test_an_output_path_without_a_file_name_is_a_problem_of_its_own(flags, environ, problem):
-    assert _options(*flags, environ=environ).output_problem == problem
-
-
-def test_an_output_path_that_is_a_directory_is_a_problem(tmp_path):
-    assert _options("--benchmark-output-path", str(tmp_path)).output_problem == (
-        f"--benchmark-output-path {str(tmp_path)!r} is a directory"
-    )
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# The points manifest (needs pydantic, as vllmbench_points.py does)
-# ---------------------------------------------------------------------------------------------------------------
-
-
-def write_benchmark_points(tmp_path):
-    path = tmp_path / "points.json"
-    points = {
-        "schema_version": 1,
-        "prefill": [
-            {
-                "total_prefill_tokens": 8,
-                "total_kv_read_tokens": 0,
-                "batch_size": 1,
-            }
-        ],
-        "decode": [{"total_kv_read_tokens": 32, "batch_size": 2}],
-    }
-    path.write_text(json.dumps(points), encoding="utf-8")
-    return path, points
-
-
-class TestExplicitBenchmarkPoints:
-    @pytest.fixture(autouse=True)
-    def _needs_pydantic(self):
-        pytest.importorskip("pydantic")
-
-    def test_file_is_loaded_before_workers_start(self, tmp_path):
-        path, points = write_benchmark_points(tmp_path)
-
-        options = _options("--benchmark-points-file", str(path), "--benchmark-output-path", str(tmp_path / "b.json"))
-
-        assert options.rejection is None
-        # exclude_none: the v3 optional fields (partition, rows) are absent
-        # from a v1 file and must not appear in what it round-trips to.
-        assert options.points == points
-        assert options.points_file == str(path)
-        assert len(options.points_sha256) == 64
-
-    def test_file_comes_from_the_variable_too(self, tmp_path):
-        path, points = write_benchmark_points(tmp_path)
-
-        assert _options(environ={"DYN_BENCHMARK_POINTS_FILE": str(path)}).points == points
-
-    def test_file_overrides_grid_controls(self, tmp_path):
-        path, points = write_benchmark_points(tmp_path)
-
-        options = _options(
-            "--benchmark-points-file",
-            str(path),
-            "--prefill-max-new-token-samples",
-            "1",
-            "--benchmark-decode-length-granularity",
-            "0",
-        )
-
-        assert options.rejection is None
-        assert options.points == points
-        assert options.notes == ()
-
-    @pytest.mark.parametrize(
-        ("content", "fragment"),
-        [
-            ("{", "--benchmark-points-file"),
-            (json.dumps({"schema_version": 1, "prefill": [], "decode": [], "extra": 1}), "extra"),
-            (json.dumps({"schema_version": 9, "prefill": [], "decode": []}), "schema_version"),
-        ],
-    )
-    def test_a_manifest_that_does_not_validate_is_the_rejection(self, tmp_path, content, fragment):
-        path = tmp_path / "points.json"
-        path.write_text(content)
-
-        rejection = _options("--benchmark-points-file", str(path)).rejection
-
-        assert rejection.startswith(f"--benchmark-points-file {str(path)!r}: ")
-        assert fragment in rejection
-        assert "\n" not in rejection
-
-    def test_a_missing_file_is_the_rejection(self, tmp_path):
-        rejection = _options("--benchmark-points-file", str(tmp_path / "nowhere.json")).rejection
-
-        assert rejection.startswith("--benchmark-points-file ")
-        assert "nowhere.json" in rejection
-
-    @pytest.mark.parametrize(
-        "name",
-        ["benchmark.json", "benchmark_dp3.json", "benchmark_merged.json", "benchmark_dp2_merged_worker_probe.json"],
-    )
-    def test_a_points_file_that_is_a_result_file_of_the_run_is_an_input_problem(self, tmp_path, name):
-        path, _ = write_benchmark_points(tmp_path)
-        path.rename(tmp_path / name)
-
-        options = _options(
-            "--benchmark-points-file", str(tmp_path / name), "--benchmark-output-path", str(tmp_path / "benchmark.json")
-        )
-
-        assert options.input_problem == (
-            f"--benchmark-points-file {str(tmp_path / name)!r} is one of the result files of the run"
-        )
-
-    @pytest.mark.parametrize(
-        "name", ["benchmark-points.json", "benchmark_dp0.json", "benchmark_dpx.json", "points.json"]
-    )
-    def test_a_points_file_beside_the_result_files_is_no_problem(self, tmp_path, name):
-        path, _ = write_benchmark_points(tmp_path)
-        path.rename(tmp_path / name)
-
-        options = _options(
-            "--benchmark-points-file", str(tmp_path / name), "--benchmark-output-path", str(tmp_path / "benchmark.json")
-        )
-
-        assert (options.input_problem, options.rejection) == (None, None)
-
-    def test_a_link_to_the_output_file_is_an_input_problem(self, tmp_path):
-        path, _ = write_benchmark_points(tmp_path)
-        output = tmp_path / "results" / "benchmark.json"
-        output.parent.mkdir()
-        path.rename(output)
-        (tmp_path / "points.json").symlink_to(output)
-
-        options = _options(
-            "--benchmark-points-file", str(tmp_path / "points.json"), "--benchmark-output-path", str(output)
-        )
-
-        assert options.input_problem is not None
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# vLLM's engine arguments (FAKE objects with the attributes the launcher reads)
-# ---------------------------------------------------------------------------------------------------------------
-
-
-def _fake_engine_args(**overrides) -> SimpleNamespace:
-    """A FAKE of vLLM's ``AsyncEngineArgs`` as its parser leaves it for a command without the fields below."""
-    fields = {
-        "scheduler_cls": None,
-        "worker_cls": "auto",
-        "worker_extension_cls": "",
-        "cudagraph_metrics": False,
-        "distributed_executor_backend": None,
-        "enable_logging_iteration_details": False,
-        "enable_log_requests": True,
-        "disable_log_stats": False,
-    }
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
-
-
-def _timing(requested: str = "auto", enabled: bool = True, reason: str | None = None) -> launcher._Timing:
-    return launcher._Timing(requested, enabled, reason, None)
-
-
-def _apply(options: launcher._Options, engine_args: SimpleNamespace, environ: dict | None = None, **timing_fields):
-    facts: dict = {}
-    config = launcher._apply_benchmark_engine_args(options, engine_args, environ or {}, _timing(**timing_fields), facts)
-    return config, facts
-
-
-def test_benchmark_operational_controls_reach_scheduler_config(tmp_path):
-    output = tmp_path / "benchmark.json"
-    options = launcher._read_options(
-        [
-            "--model",
-            MODEL,
-            "--benchmark-mode",
-            "prefill",
-            "--benchmark-warmup-iterations",
-            "2",
-            "--benchmark-output-path",
-            str(output),
-        ],
-        {},
-    )
-    engine_args = _fake_engine_args()
-
-    config, facts = _apply(options, engine_args)
-
-    # The keys Dynamo's worker passes, without power_window_s and with timing_source.
-    assert config == {
-        "mode": "prefill",
-        "randomize_kda_state": False,
-        "hybrid_live_state": False,
-        "warmup_iterations": 2,
-        "output_path": str(output),
-        "timeout": 900,
-        "max_batch_size": None,
-        "prefill_max_new_token_samples": 64,
-        "prefill_max_kv_read_token_samples": 16,
-        "decode_max_kv_read_token_samples": 128,
-        "decode_max_batch_size_samples": 128,
-        "prefix_max_batch_size_samples": 3,
-        "collect_imbalanced": False,
-        "timing_source": "auto",
-        "worker_extension_installed": True,
-        "cudagraph_metrics_auto_enabled": True,
-    }
-    assert engine_args.scheduler_cls == "vllmbench_scheduler.VllmBenchScheduler"
-    assert engine_args.worker_extension_cls == "vllmbench_worker.FpmBenchmarkWorkerExtension"
-    assert engine_args.worker_cls == "auto"
-    assert engine_args.cudagraph_metrics is True
-    assert engine_args.distributed_executor_backend == "mp"
-    assert engine_args.enable_logging_iteration_details is True
-    assert engine_args.enable_log_requests is False
-    assert facts["engine"] == {
+    assert json.loads((folder / "go.json").read_text()) == {"run_id": run_id, "digest": done.result["grid"]["digest"]}
+    assert sorted(path.name for path in folder.iterdir()) == ["go.json", "rank0.jsonl", "rank1.jsonl"]
+    assert done.world.kwargs["enable_log_requests"] is False
+    assert ("collective_rpc", ("fpm_engine_probe", None, (), None)) in done.world.calls
+    assert done.result["producer"] == {"name": "aisim_vllmbench", "version": 2, "backend": "vllm", "variant": None}
+    assert done.result["engine"]["argv"] == _command(request)
+    assert done.result["engine"]["native"]["launcher"] == {
         "scheduler_cls": "vllmbench_scheduler.VllmBenchScheduler",
         "worker_cls": "auto",
         "worker_extension_cls": "vllmbench_worker.FpmBenchmarkWorkerExtension",
+        "distributed_executor_backend": "mp",
         "cudagraph_metrics_auto_enabled": True,
         "iteration_details": True,
-        "distributed_executor_backend": "mp",
-        "distributed_executor_backend_defaulted": True,
+        "shutdown_window_seconds": 15.0,
+        "tested_releases": list(rules.TESTED_RELEASES),
+        "release_tested": "0.35.0" in rules.TESTED_RELEASES,
     }
-    json.dumps(config)
 
 
-def test_benchmark_sampling_controls_reach_scheduler_config():
-    options = _options(
-        "--prefill-max-new-token-samples",
-        "12",
-        "--prefill-max-kv-read-token-samples",
-        "6",
-        "--decode-max-kv-read-token-samples",
-        "24",
-        "--decode-max-batch-size-samples",
-        "20",
-        "--prefix-max-batch-size-samples",
-        "2",
+def test_the_variables_of_the_processes_vllm_starts(tmp_path, launch, monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "1")
+    monkeypatch.setenv("PYTHONPATH", "/first")
+    environment = {"VLLM_BATCH_INVARIANT": "1"}
+    request = _request(
+        tmp_path,
+        engine__environment=environment,
+        measurement__gc_policy="freeze",
+        engine__options={"vllm": {"gc_freeze_interval_seconds": 7}},
+    )
+    done = launch(request)
+
+    assert done.code == 0
+    assert {name: os.environ.get(name) for name in ENGINE_VARIABLES if name in os.environ} == {
+        "VLLM_BATCH_INVARIANT": "1",
+        "VLLM_NO_USAGE_STATS": "1",
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "VLLM_ENABLE_STARTUP_PLAN": "0",
+        "VLLMBENCH_GC_POLICY": "freeze",
+        "VLLMBENCH_GC_FREEZE_INTERVAL_S": "7.0",
+    }
+    assert os.environ["PYTHONPATH"] == os.pathsep.join(["/first", str(RUNTIME)])
+    assert done.world.engine_args.worker_extension_cls == "vllmbench_worker.FpmBenchmarkWorkerExtension"
+    assert done.world.benchmark["gc"] == {"policy": "freeze", "freeze_interval_seconds": 7.0}
+    assert done.result["checks"][0] == {
+        "rule": "environment.VLLM_BATCH_INVARIANT",
+        "verdict": "pass",
+        "requested": "1",
+        # What the pod was given: the launcher sets the declared value afterwards.
+        "resolved": None,
+    }
+
+
+PROTOCOL_CASES = {
+    # phases, ranks, experts, changes -> source, prefix (resolved, method), context (resolved, method, reason)
+    "prefill": (("prefill",), False, {}, "seeded_token_ids", ("real", "real_prefix"), (None, None, None)),
+    "prefill_moe": (("prefill",), True, {}, "dataset_text", ("real", "real_prefix"), (None, None, None)),
+    "prefill_synthetic": (
+        ("prefill",),
+        False,
+        {"state__prefill_prefix": "synthetic"},
+        "seeded_token_ids",
+        ("synthetic", "fake_prefix"),
+        (None, None, None),
+    ),
+    "decode_dense": (
+        ("decode",),
+        False,
+        {},
+        "seeded_token_ids",
+        (None, None),
+        ("synthetic", None, "dense_model_content_insensitive"),
+    ),
+    "decode_warmed": (("decode",), True, {}, "dataset_text", (None, None), ("real", "shared_chains", None)),
+    "decode_flag_off": (
+        ("decode",),
+        False,
+        {"state__decode_context": "synthetic"},
+        "seeded_token_ids",
+        (None, None),
+        ("synthetic", None, "flag_off"),
+    ),
+    "decode_dataset_text": (
+        ("decode",),
+        False,
+        {"content__source": "dataset_text"},
+        "dataset_text",
+        (None, None),
+        ("synthetic", None, "dense_model_content_insensitive"),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", PROTOCOL_CASES)
+def test_the_protocol_of_a_run(tmp_path, launch, case):
+    phases, moe, changes, source, prefix, context = PROTOCOL_CASES[case]
+    done = launch(_request(tmp_path, *phases, moe=moe, **changes))
+
+    assert done.code == 0, done.lines
+    protocol = done.result["protocol"]
+    assert protocol["content"] == {
+        "source": source,
+        "seed": done.world.benchmark["request"]["content"]["seed"],
+        "identity": "coordinate_rank_slot_v1",
+        "token_range": {"vocab_size": 1000},
+        "dataset": {
+            **done.world.benchmark["dataset"],
+            "collection_pool": "conversation_sha256_even",
+            "conversations": 3,
+        }
+        if source == "dataset_text"
+        else None,
+    }
+    state = protocol["state"]
+    assert (state["prefill_prefix"]["resolved"], state["prefill_prefix"]["method"]) == prefix
+    assert tuple(state["decode_context"][key] for key in ("resolved", "method", "reason")) == context
+    assert protocol["warmup"] == {"iterations": 5, "prompt_tokens": 256}
+    assert protocol["ranks"] == {"alignment": None}
+    assert protocol.get("prefill") == (
+        {"samples": 1, "basis": "schedule_to_output"} if phases == ("prefill",) else None
+    )
+    assert protocol.get("decode") == (
+        {"raw_steps": 4, "kept_steps": [1, 2, 3], "reduction": "upper_median", "basis": "inter_output"}
+        if phases == ("decode",)
+        else None
     )
 
-    config, _ = _apply(options, _fake_engine_args())
 
-    assert config["prefill_max_new_token_samples"] == 12
-    assert config["prefill_max_kv_read_token_samples"] == 6
-    assert config["decode_max_kv_read_token_samples"] == 24
-    assert config["decode_max_batch_size_samples"] == 20
-    assert config["prefix_max_batch_size_samples"] == 2
+def test_a_run_without_warm_up_iterations_has_no_prompt_length(tmp_path, launch):
+    done = launch(_request(tmp_path, dp=2, moe=True, measurement__warmup_iterations=0, measurement__decode_repeats=2))
 
-
-def test_benchmark_points_file_is_embedded_in_benchmark_config(tmp_path):
-    pytest.importorskip("pydantic")
-    path, points = write_benchmark_points(tmp_path)
-
-    config, _ = _apply(_options("--benchmark-points-file", str(path)), _fake_engine_args())
-
-    assert config["points"] == points
-    assert "benchmark_points_file" not in config
-    assert not any(key.endswith("_samples") for key in config)
+    assert done.result["protocol"]["warmup"] == {"iterations": 0, "prompt_tokens": None}
+    assert done.result["protocol"]["decode"]["kept_steps"] == [1, 2]
+    assert done.result["protocol"]["ranks"] == {"alignment": "barrier"}
 
 
-@pytest.mark.parametrize("requested", ["auto", "cuda-event", "host"])
-def test_the_requested_timing_source_travels_to_the_scheduler_unchanged(requested):
-    options = _options("--benchmark-timing-source", requested)
+def test_a_points_file_is_planned_as_it_is_written(tmp_path, launch):
+    manifest = {"schema_version": 1, "prefill": [], "decode": [{"batch_size": 2, "total_kv_read_tokens": 64}]}
+    text = json.dumps(manifest)
+    request = _request(tmp_path)
+    request["workload"]["points"] = {
+        "source": "manifest",
+        "manifest": text,
+        "sha256": contract.sha256_hex(text.encode()),
+    }
+    done = launch(request)
 
-    # Whatever the launcher decided for the engine flags: the scheduler decides for itself from the request.
-    for enabled in (True, False):
-        config, _ = _apply(options, _fake_engine_args(), requested=requested, enabled=enabled, reason=None)
-        assert config["timing_source"] == requested
-
-
-def test_random_kda_config_selects_worker_and_reaches_scheduler():
-    options = launcher._read_options(["--benchmark-mode", "decode", "--benchmark-randomize-kda-state"], {})
-    engine_args = _fake_engine_args()
-
-    config, _ = _apply(options, engine_args)
-
-    assert engine_args.worker_cls == "vllmbench_worker.BenchmarkWorker"
-    assert config["randomize_kda_state"] is True
+    assert done.code == 0
+    assert [row["point"]["total_kv_read_tokens"] for row in done.result["results"]] == [64]
+    assert done.result["grid"]["source"] == "manifest"
 
 
-def test_random_kda_rejects_custom_worker():
-    options = launcher._read_options(["--benchmark-mode", "decode", "--benchmark-randomize-kda-state"], {})
+def test_two_workers_of_one_rank_are_asked_and_a_missing_one_is_named(tmp_path, launch):
+    def one_silent(_core):
+        return [[worker_answer(0, 1)]]
 
-    with pytest.raises(ValueError, match="standard --worker-cls"):
-        _apply(options, _fake_engine_args(worker_cls="custom.Worker"))
+    assert launch(_request(tmp_path, tp=2)).result["engine"]["host"]["gpu_count"] == 2
+    silent = launch(_request(tmp_path, tp=2), world=World(probe=one_silent)).result["engine"]
+    assert [worker["worker_rank"] for worker in silent["native"]["workers"]] == [1]
+    assert silent["native"]["unobserved_ranks"] == [0]
+
+
+def test_points_that_cannot_be_warmed_are_said_once(tmp_path, launch):
+    def small_pool(_rank, payload):
+        payload["planning"]["limits"]["usable_blocks_with_watermark"] = 40
+        payload["planning"]["limits"]["usable_blocks_without_watermark"] = 40
+        planned = grid.plan(grid.grid_inputs(contract.read_request(request), payload["planning"]))
+        payload.update(digest=planned.digest, expected_points=len(planned.points))
+        core.plan = planned
+
+    world = World(experts=True, change={"plan": small_pool})
+    request = _request(tmp_path, dp=2, moe=True)
+    core = SimpleNamespace(plan=None)
+    world.at["planned"] = lambda engine: setattr(engine, "plan", core.plan)
+    done = launch(request, world=world)
+
+    assert done.code == 0, done.lines
+    assert done.result["grid"]["excluded"]
+    lines = [line for line in done.lines if "left out" in line]
+    assert len(lines) == 1 and "state_preparation_unavailable" in lines[0]
+    assert sum("planned " in line for line in done.lines) == 1
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The clock
+# ---------------------------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("scheduler_cls", "accepted"),
+    ("clock", "world", "requested", "reason"),
     [
-        (None, True),
-        ("vllmbench_scheduler.VllmBenchScheduler", True),
-        ("adapter.DeepseekVllmBenchScheduler", True),
-        ("vllm.v1.core.sched.scheduler.Scheduler", False),
-        ("dynamo.vllm.instrumented_scheduler.InstrumentedScheduler", False),
+        ("auto", {}, "auto", None),
+        ("gpu", {}, "cuda-event", None),
+        ("host", {}, "host", "disabled_by_flag"),
+        ("auto", {"version": "0.34.0"}, "host", "vllm_version_below_0.35.0"),
+        ("auto", {"gate": False}, "host", "gate:gpu_iteration_timing"),
+        ("auto", {"batches": 3}, "host", "record_order_hazard"),
     ],
 )
-def test_the_scheduler_is_the_benchmarks_or_a_subclass_by_its_name(scheduler_cls, accepted):
-    engine_args = _fake_engine_args(scheduler_cls=scheduler_cls)
+def test_the_clock_is_settled_before_the_engine_is_built(tmp_path, launch, clock, world, requested, reason):
+    world = World(**world)
+    request = _request(tmp_path, dp=2, moe=True, measurement__clock=clock, target__backend_version=world.version)
+    done = launch(request, world=world)
 
-    if not accepted:
-        with pytest.raises(ValueError, match="--benchmark-mode requires VllmBenchScheduler but --scheduler-cls is set"):
-            _apply(_options(), engine_args)
-        return
-    _apply(_options(), engine_args)
-    assert engine_args.scheduler_cls == (scheduler_cls or "vllmbench_scheduler.VllmBenchScheduler")
+    assert done.code == 0, done.lines
+    gpu = reason is None
+    assert (done.world.benchmark["clock"], done.world.benchmark["clock_reason"]) == (requested, reason)
+    assert done.world.config.observability_config.enable_logging_iteration_details is gpu
+    assert done.world.kwargs["disable_log_stats"] is gpu
+    assert [logger.__name__ for logger in done.world.kwargs["stat_loggers"]] == ["QuietStatLogger"] * gpu
+    assert done.result["protocol"]["timing"] == {
+        "metric": "gpu_time" if gpu else "wall_time",
+        "clock": "gpu" if gpu else "host",
+        "requested": clock,
+        "status": "complete" if gpu else "unavailable",
+        "reason": reason,
+    }
+    assert done.result["engine"]["native"]["timing"]["reason"] == reason
+    assert all(("gpu_time" in row["fpms"][0]) is gpu for row in done.result["results"])
 
 
-@pytest.mark.parametrize("initial_metrics", [False, True])
-def test_cuda_graph_dispatch_metrics_are_enabled_and_the_launchers_part_is_recorded(initial_metrics):
-    engine_args = _fake_engine_args(cudagraph_metrics=initial_metrics)
+def test_iteration_details_of_the_command_are_switched_off_on_the_host_clock(tmp_path, launch):
+    done = launch(_request(tmp_path, measurement__clock="host"), "--enable-logging-iteration-details")
 
-    config, facts = _apply(_options(), engine_args)
-
-    assert engine_args.cudagraph_metrics is True
-    assert config.get("cudagraph_metrics_auto_enabled") is (None if initial_metrics else True)
-    assert facts["engine"]["cudagraph_metrics_auto_enabled"] is not initial_metrics
-
-
-def test_benchmark_cudagraph_metrics_absent_option_is_not_recorded():
-    """A vLLM without the option: nothing is enabled."""
-    engine_args = _fake_engine_args()
-    del engine_args.cudagraph_metrics
-
-    config, _ = _apply(_options(), engine_args)
-
-    assert not hasattr(engine_args, "cudagraph_metrics")
-    assert "cudagraph_metrics_auto_enabled" not in config
+    assert done.code == 0
+    assert done.world.engine_args.enable_logging_iteration_details is False
 
 
 @pytest.mark.parametrize(
-    "gc_policy, configured, expected, installed, user_class",
+    ("world", "text"),
     [
-        pytest.param(
-            None, "", "vllmbench_worker.FpmBenchmarkWorkerExtension", True, None, id="benchmark-extension-injected"
-        ),
-        pytest.param("freeze", "", "vllmbench_worker.FpmGcWorkerExtension", True, None, id="gc-extension-injected"),
-        pytest.param(" Freeze ", "", "vllmbench_worker.FpmGcWorkerExtension", True, None, id="gc-policy-is-normalized"),
-        pytest.param(None, "user.Extension", "user.Extension", False, "user.Extension", id="users-own-class"),
-        pytest.param(
-            None,
-            "vllmbench_worker.FpmBenchmarkWorkerExtension",
-            "vllmbench_worker.FpmBenchmarkWorkerExtension",
-            True,
-            None,
-            id="benchmark-extension-named-by-the-user",
-        ),
-        pytest.param(
-            "freeze",
-            "vllmbench_worker.FpmGcWorkerExtension",
-            "vllmbench_worker.FpmGcWorkerExtension",
-            True,
-            None,
-            id="gc-extension-named-by-the-user",
-        ),
+        ({"gate": False}, "vLLM gives no GPU time for this run: gate:gpu_iteration_timing"),
+        ({"batches": 3}, "is not supported with --data-parallel-size 2 with 3 concurrent batches"),
     ],
 )
-def test_the_worker_extension_is_chosen_and_whether_the_launcher_can_call_it_is_recorded(
-    gc_policy, configured, expected, installed, user_class
-):
-    """The launcher calls the model workers by name only when the class they load is one of the benchmark's;
-    for a user's own class it records which one."""
-    environ = {} if gc_policy is None else {"DYN_FPM_GC_POLICY": gc_policy}
-    engine_args = _fake_engine_args(worker_extension_cls=configured)
+def test_a_required_gpu_clock_that_cannot_be_had_is_refused_before_the_engine(tmp_path, launch, world, text):
+    done = launch(_request(tmp_path, dp=2, moe=True, measurement__clock="gpu"), world=World(**world))
 
-    config, _ = _apply(_options(), engine_args, environ)
-
-    assert engine_args.worker_extension_cls == expected
-    assert config["worker_extension_installed"] is installed
-    assert config.get("user_worker_extension_cls") == user_class
+    assert done.code == 64 and done.world.engine is None
+    assert done.error[0] == "rejected" and text in done.error[1]
 
 
-def test_the_gc_policy_refuses_a_users_worker_extension():
-    with pytest.raises(ValueError, match="DYN_FPM_GC_POLICY requires worker_extension_cls="):
-        _apply(_options(), _fake_engine_args(worker_extension_cls="user.Extension"), {"DYN_FPM_GC_POLICY": "freeze"})
+def test_a_rank_without_gpu_timing_puts_the_group_on_the_host_clock_or_fails_it(tmp_path, launch):
+    def no_timing(rank, payload):
+        if rank == 1:
+            payload["timing"] = {"enabled": False, "reason": "gate:collect_stats"}
 
-
-@pytest.mark.parametrize(
-    ("set_by_command", "enabled", "expected", "said"),
-    [(False, True, True, False), (True, True, True, False), (False, False, False, False), (True, False, False, True)],
-)
-def test_iteration_details_are_asked_for_exactly_when_the_timing_source_may_be_the_gpu(
-    capsys, set_by_command, enabled, expected, said
-):
-    engine_args = _fake_engine_args(enable_logging_iteration_details=set_by_command)
-
-    _, facts = _apply(
-        _options(), engine_args, requested="auto", enabled=enabled, reason=None if enabled else "gate:device_type"
+    required = launch(
+        _request(tmp_path, dp=2, moe=True, measurement__clock="gpu"), world=World(change={"facts": no_timing})
     )
+    assert required.code == 64
+    assert required.error[0] == "resolved_facts_mismatch"
+    assert "measurement.clock: vLLM gives no GPU time for this run: rank 1: gpu_timing" in required.error[1]
 
-    assert engine_args.enable_logging_iteration_details is expected
-    assert facts["engine"]["iteration_details"] is expected
-    line = "--enable-logging-iteration-details is switched off: the benchmark runs on the host clock (gate:device_type)"
-    assert (line in capsys.readouterr().err) is said
-
-
-def test_a_vllm_without_iteration_details_is_left_alone():
-    engine_args = _fake_engine_args()
-    del engine_args.enable_logging_iteration_details
-
-    _, facts = _apply(_options(), engine_args, requested="auto", enabled=False, reason="vllm_version_below_0.35.0")
-
-    assert not hasattr(engine_args, "enable_logging_iteration_details")
-    assert facts["engine"]["iteration_details"] is False
+    # The plan of a rank must not say another clock than the group settled on.
+    changed = launch(_request(tmp_path, dp=2, moe=True), world=World(change={"facts": no_timing}))
+    assert changed.code == 65
+    assert changed.error == ("vllm:gpu_timing_invalid", "rank 0 changed its clock after it reported its facts: None")
 
 
-@pytest.mark.parametrize(
-    ("named", "expected", "defaulted"),
-    [
-        pytest.param(None, "mp", True, id="no-backend-on-the-command"),
-        pytest.param("mp", "mp", False, id="mp-on-the-command"),
-        pytest.param("uni", "uni", False, id="uni-on-the-command"),
-        pytest.param("ray", "ray", False, id="ray-on-the-command"),
-        pytest.param("external_launcher", "external_launcher", False, id="external-launcher-on-the-command"),
-    ],
-)
-def test_a_command_without_an_executor_backend_gets_mp_and_a_named_backend_is_kept(named, expected, defaulted):
-    """``named`` is what vLLM's parser leaves on its engine arguments: None for a command without the flag."""
-    engine_args = _fake_engine_args(distributed_executor_backend=named)
+def test_gpu_timing_that_ends_invalid_fails_the_run_and_keeps_its_rows(tmp_path, launch):
+    def invalid(rank, payload):
+        payload["timing"].update(status="invalid", reason="FAKE reason")
 
-    config, facts = _apply(_options(), engine_args)
+    done = launch(world=World(change={"end": invalid}))
 
-    assert engine_args.distributed_executor_backend == expected
-    assert facts["engine"]["distributed_executor_backend"] == expected
-    assert facts["engine"]["distributed_executor_backend_defaulted"] is defaulted
-    # The backend is the engine's business: the scheduler's benchmark config does not carry it.
-    assert not any("executor" in key for key in config)
+    assert (done.code, done.error) == (65, ("vllm:gpu_timing_invalid", "rank 0: invalid: FAKE reason"))
+    assert done.rows == done.result["grid"]["expected_points"]
+    assert done.result["engine"]["native"]["ranks"][0]["end"]["timing"]["status"] == "invalid"
 
 
-def test_a_vllm_without_the_executor_backend_argument_is_left_alone():
-    engine_args = _fake_engine_args()
-    del engine_args.distributed_executor_backend
-
-    _, facts = _apply(_options(), engine_args)
-
-    assert not hasattr(engine_args, "distributed_executor_backend")
-    assert facts["engine"]["distributed_executor_backend"] is None
-    assert facts["engine"]["distributed_executor_backend_defaulted"] is False
+# ---------------------------------------------------------------------------------------------------------------
+# Refusals before the engine
+# ---------------------------------------------------------------------------------------------------------------
 
 
-def test_the_help_says_what_a_scheduler_class_that_is_no_subclass_ends_in(capsys):
-    """``--scheduler-cls`` is vLLM's flag, so it has no line among the launcher's own; the launcher admits a
-    class by its name alone and cannot tell a class that is no subclass of the benchmark's scheduler."""
-    with pytest.raises(SystemExit) as stop:
-        launcher._read_options(["--help"], {})
+REFUSED_ARGUMENTS = {
+    "mode": (
+        ["--benchmark-mode", "decode"],
+        "--benchmark-mode is no argument of a run: workload.phases of the request",
+    ),
+    "underscores": (["--benchmark_timeout=5"], "--benchmark-timeout is no argument of a run: run.time_budget_seconds"),
+    "abbreviated": (["--benchmark-ti", "5"], "--benchmark-ti is no argument of a run: the request decides"),
+    "prefill_cap": (["--prefill-max-new-token-samples", "4"], "workload.points.caps.prefill_new_token_samples"),
+    "prefix_cap": (["--prefix-max-batch-size-samples", "4"], "workload.points.caps.prefill_batch_size_samples"),
+    "decode_cap": (["--decode-max-batch-size-samples", "4"], "workload.points.caps.decode_batch_size_samples"),
+    "config": (["--config", "file.yaml"], "--config is not supported"),
+    "config_equals": (["--config=file.yaml"], "--config is not supported"),
+    "extension": (["--worker-extension-cls", "own.Extension"], "--worker-extension-cls own.Extension is not supported"),
+    "scheduler": (["--scheduler-cls", "own.Scheduler"], "--scheduler-cls own.Scheduler is not supported"),
+    "executor": (["--distributed-executor-backend", "uni"], "--distributed-executor-backend uni is not supported"),
+    "ray": (["--distributed-executor-backend", "ray"], "--distributed-executor-backend ray is not supported"),
+    "external_lb": (["--data-parallel-external-lb"], "external and hybrid load balancing are not supported"),
+    "hybrid_lb": (["--data-parallel-hybrid-lb"], "external and hybrid load balancing are not supported"),
+    "dp_rank": (["--data-parallel-rank", "0"], "--data-parallel-rank is not supported"),
+    "dp_start_rank": (["--data-parallel-start-rank", "0"], "--data-parallel-start-rank is not supported"),
+    "local_ranks": (["--data-parallel-size-local", "3"], "more than one node is not supported"),
+    "nodes": (["--nnodes", "2"], "more than one node is not supported"),
+    "speculation": (["--speculative-config", "{}"], "speculative decoding is not supported in a run with a decode"),
+}
 
-    assert stop.value.code == 0
-    # argparse wraps the text, also after the hyphens of a flag.
-    text = " ".join(capsys.readouterr().out.split()).replace("- ", "-")
-    assert "--scheduler-cls is a flag of vLLM; leave it out" in text
-    assert "vllmbench_scheduler.VllmBenchScheduler" in text
-    assert "A value that does not name VllmBenchScheduler is refused." in text
+
+@pytest.mark.parametrize("case", REFUSED_ARGUMENTS)
+def test_an_argument_the_benchmark_cannot_run_with_is_rejected(launch, case):
+    arguments, text = REFUSED_ARGUMENTS[case]
+    done = launch(None, *arguments)
+
+    assert done.code == 64 and done.world.engine is None
+    assert done.error[0] == "rejected" and text in done.error[1]
+    assert not {"engine", "protocol", "grid"} & set(done.result)
+
+
+def test_every_replaced_flag_names_a_field_of_the_request(tmp_path):
+    document = contract.read_request(_request(tmp_path))
+    for flag, field in launcher._REPLACED_FLAGS.items():
+        assert flag.startswith(launcher._REPLACED_FLAG_PREFIXES)
+        block = document
+        names = field.split(".")
+        for name in names[:2] if field.startswith("engine.options.") else names:
+            block = block[name]
+        assert field in launcher._argument_problem([flag])
+    assert launcher._REPLACED_FLAGS["--benchmark-hybrid-live-state"].rpartition(".")[2] in rules.OPTIONS
+    # The value of a flag is no flag, and a flag of vLLM that only looks alike goes through.
     assert (
-        "a class that is no subclass runs no benchmark and writes no rank file, and the run ends with "
-        "benchmark_timeout (exit code 65) once --benchmark-timeout and the 90 s of grace after it have passed."
-    ) in text
-    # No flag of the launcher's own parser: the value still goes to vLLM's parser.
-    assert "--scheduler-cls" not in {
-        option for action in launcher._build_parser()._actions for option in action.option_strings
+        launcher._argument_problem(["--model", "benchmark-mode", "--config-format", "auto", "--max-num-seqs"]) is None
+    )
+
+
+def test_speculative_decoding_is_no_matter_of_a_prefill_run(tmp_path, launch):
+    assert launch(_request(tmp_path, "prefill"), "--speculative-config", "{}").code == 0
+
+
+def test_a_scheduler_that_names_the_benchmarks_and_a_worker_class_are_kept(tmp_path, launch):
+    worker_cls, scheduler_cls = rules.OBSERVERS["execution"]
+    request = _request(tmp_path, engine__options={"vllm": {"observer": "execution"}})
+    done = launch(request, "--worker-cls", worker_cls, "--scheduler-cls", scheduler_cls)
+
+    native = done.result["engine"]["native"]["launcher"]
+    assert (native["worker_cls"], native["scheduler_cls"]) == (worker_cls, scheduler_cls)
+
+
+def test_random_recurrent_state_needs_its_own_worker_class(tmp_path, launch):
+    request = _request(tmp_path, engine__options={"vllm": {"recurrent_state": "random"}})
+    done = launch(request, world=World(at={"build": lambda core: core.die()}))
+    assert done.world.engine_args.worker_cls == "vllmbench_worker.BenchmarkWorker"
+
+    refused = launch(request, "--worker-cls", "own.Worker")
+    assert refused.error[0] == "rejected" and "--worker-cls own.Worker is not supported" in refused.error[1]
+
+
+def test_a_command_without_an_executor_gets_mp(tmp_path, launch):
+    done = launch(argv=["--model", "/models/fake", "--kv-cache-dtype", "bfloat16"])
+
+    assert done.code == 0
+    assert done.world.engine_args.distributed_executor_backend == "mp"
+
+
+def test_data_parallel_ranks_of_a_model_vllm_calls_dense_are_rejected(tmp_path, launch):
+    def dense(config):
+        config.model_config.is_moe = False
+
+    done = launch(_request(tmp_path, dp=2, moe=True), world=World(edit_config=dense))
+    assert done.code == 64
+    assert "--data-parallel-size 2 is not supported for a model without expert layers" in done.error[1]
+
+
+@pytest.mark.parametrize(
+    ("changes", "arguments", "row"),
+    [
+        ({}, ["--tensor-parallel-size", "2"], "layout: "),
+        (
+            {"target__model": {"path": "/m", "served_name": "m", "revision": None, "has_expert_layers": True}},
+            [],
+            "expert",
+        ),
+        ({"engine__kv_cache_dtype": "fp8"}, [], "kv_cache.argument: "),
+        ({"engine__prefix_cache": True}, ["--no-enable-prefix-caching"], "kv_cache.prefix_cache: "),
+        ({"engine__limits": {"max_num_seqs": 4}}, [], "limits.max_num_seqs: "),
+        ({"engine__options": {"vllm": {"async_scheduling": False}}}, [], "scheduler.async_scheduling: "),
+        ({"engine__graphs": {"policy": "explicit", "decode_batch_sizes": [1, 4]}}, [], "graphs.decode_batch_sizes: "),
+        ({"target__backend_version": "0.35.1"}, [], "release: "),
+    ],
+    ids=["layout", "experts", "kv_dtype", "prefix_cache", "limit", "async", "graphs", "release"],
+)
+def test_a_config_that_is_not_the_requested_one_fails_before_the_engine(tmp_path, launch, changes, arguments, row):
+    world = World()
+    request = _request(tmp_path, **changes)
+    if request["target"]["model"]["has_expert_layers"]:
+        world.arguments, world.edit_config = {}, lambda config: vars(config.model_config.hf_config).pop("num_experts")
+    done = launch(request, *arguments, world=world)
+
+    assert done.code == 64 and done.world.engine is None
+    assert done.error[0] == "resolved_facts_mismatch" and row in done.error[1]
+    # Every row is recorded when one of them fails, although there is no engine block.
+    assert "fail" in {check["verdict"] for check in done.result["checks"]}
+    assert len(done.result["checks"]) > 1 and "engine" not in done.result
+
+
+def test_a_vllm_that_lost_a_part_of_its_config_is_found_before_the_engine(launch):
+    world = World(edit_config=lambda config: delattr(config.attention_config, "use_trtllm_attention"))
+    done = launch(world=world)
+
+    assert (done.code, done.error[0]) == (65, "vllm:engine_facts_unreadable")
+    assert "use_trtllm_attention" in done.error[1] and done.world.engine is None
+
+
+def test_a_limit_vllm_lowers_is_recorded_and_the_run_goes_on(tmp_path, launch):
+    done = launch(_request(tmp_path, engine__limits={"max_num_seqs": 12}))
+
+    assert done.code == 0
+    assert {row["rule"]: row["verdict"] for row in done.result["checks"]}["limits.max_num_seqs"] == "adjusted"
+
+
+@pytest.mark.parametrize(
+    ("changes", "moe", "text"),
+    [
+        ({"engine__options": {"vllm": {"gc_freeze_interval_seconds": 5}}}, False, "gc_freeze_interval_seconds"),
+        ({"state__decode_context": "real"}, False, "state.decode_context = real is not supported for a model without"),
+        (
+            {"content__source": "seeded_token_ids"},
+            True,
+            "content.source = seeded_token_ids cannot give the real decode context",
+        ),
+        ({"measurement__power_window_seconds": 1.0}, False, "a vLLM run has no power window"),
+    ],
+    ids=["joined_option", "real_dense", "seeded_moe", "capability"],
+)
+def test_a_request_the_backend_cannot_run_is_rejected(tmp_path, launch, changes, moe, text):
+    done = launch(_request(tmp_path, moe=moe, **changes))
+
+    assert done.code == 64 and done.world.engine is None
+    assert done.error[0] == "rejected" and text in done.error[1]
+
+
+@pytest.mark.parametrize(
+    ("manifest", "text"),
+    [
+        ({"schema_version": 1, "prefill": [], "decode": []}, "holds no point for this phase"),
+        ({"schema_version": 1, "prefill": [], "decode": [{"batch_size": 0, "total_kv_read_tokens": 4}]}, "decode[0]"),
+    ],
+)
+def test_a_points_file_that_cannot_run_is_rejected_before_vllm_is_asked(tmp_path, launch, manifest, text):
+    request = _request(tmp_path)
+    written = json.dumps(manifest)
+    request["workload"]["points"] = {
+        "source": "manifest",
+        "manifest": written,
+        "sha256": contract.sha256_hex(written.encode()),
     }
-    assert launcher._read_options(["--benchmark-mode", "decode", "--scheduler-cls", "x.Y"], {}).vllm_argv == [
-        "--scheduler-cls",
-        "x.Y",
+    done = launch(request)
+
+    assert done.code == 64 and done.world.calls == []
+    assert "--fpm-benchmark-points-file cannot run on vLLM" in done.error[1] and text in done.error[1]
+
+
+@pytest.mark.parametrize(
+    ("version", "text"),
+    [("0.32.1", "vLLM 0.32.1 is not supported: "), ("dev", "vLLM dev is no release: ")],
+)
+def test_an_installed_release_below_the_floor_is_rejected(tmp_path, launch, version, text):
+    done = launch(world=World(version=version))
+    assert done.code == 64 and done.error[0] == "rejected" and done.error[1].startswith(text)
+
+
+def test_an_untested_release_is_said_and_runs(tmp_path, launch, monkeypatch):
+    monkeypatch.setattr(rules, "TESTED_RELEASES", ("0.35.0",))
+    done = launch(_request(tmp_path, target__backend_version="0.36.0"), world=World(version="0.36.0"))
+    assert done.code == 0
+    assert _said(done, "vLLM 0.36.0 is not a tested release (tested: 0.35.0); the run goes on")
+    assert done.result["engine"]["native"]["launcher"]["release_tested"] is False
+    assert not _said(launch(), "not a tested release")
+
+
+def test_an_undeclared_engine_variable_ends_the_run_with_its_row(launch, monkeypatch):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    done = launch()
+
+    assert (done.code, done.error[0], done.world.calls) == (64, "undeclared_engine_environment", [])
+    assert [(row["rule"], row["verdict"]) for row in done.result["checks"]] == [
+        ("environment.VLLM_BATCH_INVARIANT", "fail")
     ]
 
 
-def test_the_default_executor_backend_is_the_one_every_collector_cell_passes():
-    # The runner is read, not imported: it imports AISim, which a pod does not have.
-    tree = ast.parse((RUNTIME.parent / "runner.py").read_text(encoding="utf-8"))
-    values = [
-        node.value
-        for node in tree.body
-        if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "_FPM_VLLM_RUNTIME_ARGS" for target in node.targets)
-    ]
-    assert len(values) == 1, "runner.py no longer assigns _FPM_VLLM_RUNTIME_ARGS once at module level"
-    try:
-        runtime_args = list(ast.literal_eval(values[0]))
-    except ValueError as error:
-        raise AssertionError("_FPM_VLLM_RUNTIME_ARGS of runner.py is no longer a literal of plain texts") from error
+def test_a_retired_name_in_the_pod_changes_nothing_and_is_recorded(launch, monkeypatch):
+    monkeypatch.setenv("DYN_BENCHMARK_MODE", "prefill")
+    monkeypatch.setenv("DYN_FPM_GC_POLICY", "freeze")
+    done = launch()
 
-    assert launcher.DEFAULT_EXECUTOR_BACKEND == "mp"
-    assert runtime_args.count("--distributed-executor-backend") == 1
-    following = runtime_args[runtime_args.index("--distributed-executor-backend") + 1]
-    assert following == launcher.DEFAULT_EXECUTOR_BACKEND
-    assert launcher.DEFAULT_EXECUTOR_BACKEND not in launcher.IN_PROCESS_EXECUTOR_BACKENDS
+    assert done.code == 0
+    assert {row["point"]["point_type"] for row in done.result["results"]} == {"decode"}
+    assert done.world.benchmark["gc"]["policy"] == "default"
+    assert [entry["name"] for entry in done.result["diagnostics"]] == ["DYN_BENCHMARK_MODE", "DYN_FPM_GC_POLICY"]
 
 
-class _FakeExecutor:
-    """A FAKE executor class, for a backend that is a class and no word."""
+def _raises(error):
+    def function(_core):
+        raise error
+
+    return function
 
 
 @pytest.mark.parametrize(
-    ("backend", "recorded", "warned"),
+    ("moment", "error", "code", "reason", "message"),
     [
-        ("mp", "mp", False),
-        ("ray", "ray", False),
-        ("uni", "uni", True),
-        ("external_launcher", "external_launcher", True),
-        (_FakeExecutor, f"{__name__}._FakeExecutor", False),
-        (None, None, False),
+        ("parse", ValueError("FAKE bad value"), 64, "engine_refused", "ValueError: FAKE bad value"),
+        ("config", OSError("FAKE no model"), 64, "engine_refused", "OSError: FAKE no model"),
+        ("config", RuntimeError("FAKE no device"), 64, "engine_refused", "RuntimeError: FAKE no device"),
+        ("build", ValueError("FAKE bad limit"), 64, "engine_refused", "ValueError: FAKE bad limit"),
+        ("build", RuntimeError("FAKE core died"), 65, "engine_call_failed", None),
+        ("config", KeyError("FAKE"), 70, "internal_error", None),
     ],
 )
-def test_the_executor_backend_of_the_built_config_is_recorded_and_an_in_process_one_is_warned_of_once(
-    capsys, backend, recorded, warned
-):
-    config = _fake_vllm_config()
-    config.parallel_config.distributed_executor_backend = backend
-    # What ``_apply_benchmark_engine_args`` left: the backend the engine arguments ask for.
-    facts = {"engine": {"distributed_executor_backend": "as the arguments asked", "iteration_details": True}}
+def test_what_vllm_raises_before_the_engine_stands(launch, moment, error, code, reason, message):
+    done = launch(world=World(at={moment: _raises(error)}))
 
-    launcher._record_executor_backend(config, facts)
+    assert (done.code, done.result["error"]["reason"]) == (code, reason)
+    assert done.result["error"]["engine_message"] == message
+    if reason == "engine_call_failed":
+        assert done.error[1] == "the engine build raised RuntimeError: FAKE core died"
 
-    assert facts["engine"] == {"distributed_executor_backend": recorded, "iteration_details": True}
-    json.dumps(facts)
-    lines = [line for line in capsys.readouterr().err.splitlines() if "WARNING" in line]
-    assert len(lines) == (1 if warned else 0)
-    if warned:
-        assert lines[0].startswith(
-            f"[vllmbench] WARNING: --distributed-executor-backend {backend} runs the model worker inside EngineCore."
-        )
-        # What is short, and what is not.
-        assert "The host-clock wall_time of the last step of a decode point" in lines[0]
-        assert "can read short" in lines[0]
-        # Whether the run has a gpu_time is not decided yet, so the line promises none.
-        assert "gpu_time, where the run has it, is not affected" in lines[0]
-        assert "Without the flag the launcher uses mp" in lines[0]
+
+def test_a_flag_vllm_does_not_know_is_refused_with_the_message_of_its_parser(launch):
+    done = launch(None, "--no-such-flag")
+
+    assert (done.code, done.result["error"]["reason"]) == (64, "engine_refused")
+    assert done.result["error"]["engine_message"] == "unrecognized arguments: --no-such-flag"
+    # The usage text stays in the log of the pod.
+    assert any("unrecognized arguments: --no-such-flag" in line for line in done.lines)
+
+
+def test_an_image_without_vllm_is_an_internal_error(launch, monkeypatch):
+    monkeypatch.setattr(launcher, "_vllm_version", _raises_import_error)
+    done = launch()
+    assert (done.code, done.error) == (70, ("internal_error", "ImportError: No module named 'vllm'"))
+
+
+def _raises_import_error():
+    raise ImportError("No module named 'vllm'")
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# vLLM's engine config: refusals, the timing-source decision, the version
+# The dataset
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def _fake_vllm_config(
-    *,
-    gate: bool = True,
-    device_type: str = "cuda",
-    is_moe: bool = False,
-    data_parallel_size: int = 1,
-    pipeline_parallel_size: int = 1,
-    speculative_config: object = None,
-    details: bool = True,
-) -> SimpleNamespace:
-    """A FAKE of vLLM's ``VllmConfig`` with the attributes the launcher, the artifact module and
-    ``vllmbench_timing.gate_facts`` read. ``gpu_iteration_timing`` is a plain attribute here; in vLLM it is a
-    property over the other fields."""
-    return SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            data_parallel_size=data_parallel_size,
-            data_parallel_size_local=data_parallel_size,
-            data_parallel_rank=0,
-            data_parallel_external_lb=False,
-            data_parallel_hybrid_lb=False,
-            pipeline_parallel_size=pipeline_parallel_size,
-            distributed_executor_backend="mp",
-            _api_process_count=1,
-        ),
-        model_config=SimpleNamespace(is_moe=is_moe, runner_type="generate"),
-        observability_config=SimpleNamespace(enable_logging_iteration_details=details),
-        device_config=SimpleNamespace(device_type=device_type),
-        is_mm_encoder_only=False,
-        speculative_config=speculative_config,
-        gpu_iteration_timing=gate,
-        additional_config={},
-        shutdown_timeout=0,
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_a_run_that_must_have_a_dataset_ends_without_one_before_the_engine(tmp_path, launch, phase):
+    missing = str(tmp_path / "inputs" / "none.json")
+    error = ("dataset_unavailable", f"the dataset path {missing} is not an existing file")
+
+    experts = launch(_request(tmp_path, phase, moe=True, content__dataset={"uri": missing}))
+    asked = launch(
+        _request(tmp_path, phase, content__dataset={"uri": missing}, content__source="dataset_text"),
     )
 
-
-@pytest.mark.parametrize("mode", ["decode", "agg"])
-def test_speculative_decoding_is_refused_for_a_decode_phase(mode):
-    config = _fake_vllm_config(speculative_config=SimpleNamespace(num_speculative_tokens=3))
-
-    with pytest.raises(launcher._Failed) as raised:
-        launcher._refuse_unsupported(config, mode)
-
-    assert raised.value.reason == (
-        "rejected: decode self-benchmarking does not yet support speculative decoding because its CUDA graph key "
-        "also depends on the decode query length"
-    )
-    launcher._refuse_unsupported(config, "prefill")
+    for done in (experts, asked):
+        assert (done.code, done.error) == (65, error)
+        assert done.world.engine is None and "build" not in done.world.calls
 
 
-@pytest.mark.parametrize("mode", ["decode", "agg"])
-def test_pipeline_parallelism_is_refused_for_a_decode_phase(mode):
-    config = _fake_vllm_config(pipeline_parallel_size=2)
+def test_a_dataset_that_cannot_be_had_is_handed_on_where_the_engine_settles_the_content(tmp_path, launch):
+    missing = str(tmp_path / "inputs" / "none.json")
+    request = _request(tmp_path, content__dataset={"uri": missing})
 
-    with pytest.raises(launcher._Failed) as raised:
-        launcher._refuse_unsupported(config, mode)
+    def needs_it(core):
+        problem = core.benchmark["dataset_problem"]
+        core.fail(problem["reason"], problem["text"])
+        core.die()
 
-    assert raised.value.reason.startswith(
-        "rejected: decode self-benchmarking does not yet support pipeline parallelism: "
-    )
-    launcher._refuse_unsupported(config, "prefill")
+    # Recurrent state without expert layers: whether a context is warmed depends on the cache layout.
+    done = launch(request, world=World(hybrid=True, at={"planning": needs_it}))
+    assert done.code == 65
+    assert done.error == ("dataset_unavailable", f"the dataset path {missing} is not an existing file")
+    assert _said(done, "the dataset cannot be had: dataset_unavailable")
+
+    # A model with neither uses no dataset, so nothing is looked for.
+    dense = launch(request)
+    assert dense.code == 0
+    assert dense.world.benchmark["dataset"] is dense.world.benchmark["dataset_problem"] is None
 
 
-@pytest.mark.parametrize("mode", ["prefill", "decode", "agg"])
-def test_data_parallelism_is_refused_on_a_model_without_expert_layers(mode):
-    with pytest.raises(launcher._Failed) as raised:
-        launcher._refuse_unsupported(_fake_vllm_config(data_parallel_size=2), mode)
+def test_a_dataset_that_is_fetched(tmp_path, launch, monkeypatch):
+    data = _dataset(tmp_path).read_bytes()
 
-    assert raised.value.reason.startswith(
-        "rejected: --benchmark-mode cannot be combined with --data-parallel-size 2 on a dense (non-MoE) model."
-    )
-    launcher._refuse_unsupported(_fake_vllm_config(data_parallel_size=2, is_moe=True), mode)
-    launcher._refuse_unsupported(_fake_vllm_config(), mode)
+    def serve(announced):
+        class Response:
+            def __init__(self):
+                self.headers = {"Content-Length": str(announced)}
+                self.pieces = [data[:10], data[10:], b""]
+
+            def read(self, _size):
+                return self.pieces.pop(0)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_error):
+                return False
+
+        def urlopen(url, timeout):
+            assert (url, timeout) == ("https://example.com/data.json", 60)
+            return Response()
+
+        monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    dataset = {"uri": "https://example.com/data.json", "cache_dir": str(tmp_path / "cache")}
+    serve(len(data) + 1)
+    short = launch(_request(tmp_path, moe=True, content__dataset=dataset))
+    assert short.error[0] == "dataset_unavailable" and "the transfer ended after" in short.error[1]
+    serve(len(data))
+    done = launch(_request(tmp_path, moe=True, content__dataset=dataset))
+    assert done.code == 0
+    assert done.result["protocol"]["content"]["dataset"]["downloaded"] is True
+    assert (tmp_path / "cache" / "data.json").read_bytes() == data
+
+
+def test_a_dataset_among_the_result_files_is_rejected(tmp_path, launch):
+    place = tmp_path / "results" / "data" / "conversations.json"
+    place.parent.mkdir(parents=True)
+    place.write_text("[]")
+    done = launch(_request(tmp_path, moe=True, content__dataset={"uri": str(place)}), beside={"data"})
+
+    assert done.code == 64 and done.error[0] == "rejected"
+    assert "lies in the folder of the result files" in done.error[1]
+
+
+def test_a_dataset_that_was_fetched_into_the_result_files_is_rejected(tmp_path, launch, monkeypatch):
+    """Without a cache folder it goes below the folder for temporary files, which here lies among the results."""
+
+    def fetch(_url, target):
+        Path(target).write_bytes(_dataset(tmp_path).read_bytes())
+
+    monkeypatch.setattr(launcher, "_fetch_dataset", fetch)
+    monkeypatch.setenv("HF_HOME", "/proc/none/hub")
+    folder = tmp_path / "results" / "temporary"
+    folder.mkdir(parents=True)
+    monkeypatch.setenv("TMPDIR", str(folder))
+    request = _request(tmp_path, moe=True, content__dataset={"uri": "https://example.com/data.json"})
+
+    done = launch(request, beside={"temporary"})
+
+    assert done.code == 64 and done.error[0] == "rejected"
+    assert "lies in the folder of the result files" in done.error[1]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# What the engine reports
+# ---------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ranks", [1, 2])
+@pytest.mark.parametrize(
+    ("reason", "code"),
+    [
+        ("vllm:gpu_timing_unavailable", 65),
+        ("vllm:engine_facts_unreadable", 65),
+        ("engine_refused", 64),
+    ],
+)
+def test_a_scheduler_that_refuses_to_start_is_the_cause_of_the_failed_build(tmp_path, launch, reason, code, ranks):
+    def refuse(core):
+        core.write("refused", ranks - 1, reason=reason, text="ValueError: FAKE\n  cause")
+        raise RuntimeError("FAKE: Engine core initialization failed")
+
+    done = launch(_request(tmp_path, dp=ranks, moe=ranks > 1), world=World(at={"build": refuse}))
+
+    text = "ValueError: FAKE cause" if ranks == 1 else "rank 1: ValueError: FAKE cause"
+    assert (done.code, done.result["error"]["reason"]) == (code, reason)
+    if reason == "engine_refused":
+        assert done.result["error"]["engine_message"] == text
+    else:
+        assert done.result["error"]["detail"] == text
+
+
+REPORTED_REASONS = {
+    **{reason: 65 for reason in contract.POINT_FAILURE_REASONS if reason != "samples_disagree"},
+    "rejected": 64,
+    "dataset_unavailable": 65,
+    "dataset_digest_mismatch": 65,
+    "dataset_empty": 65,
+    "tokenizer_unavailable": 65,
+    "content_too_shallow": 65,
+    "vllm:gpu_timing_invalid": 65,
+    "vllm:injection_failed": 65,
+    "vllm:benchmark_aborted": 65,
+}
+
+
+@pytest.mark.parametrize("reason", REPORTED_REASONS)
+def test_a_reported_failure_keeps_its_word_in_every_phase(launch, reason):
+    def in_the_plan(core):
+        core.fail(reason)
+        core.die()
+
+    planning = launch(world=World(at={"planning": in_the_plan}))
+    assert (planning.code, planning.error) == (REPORTED_REASONS[reason], (reason, "FAKE detail"))
+    assert "grid" not in planning.result
+    if reason == "rejected":
+        # The word of a run that ends before its first point: no row can stand beside it.
+        return
+
+    def at_the_point(core):
+        core.fail(reason, benchmark_id=2, end=True)
+        core.die()
+
+    sweep = launch(world=World(at={"point:2": at_the_point}))
+    assert (sweep.code, sweep.rows) == (REPORTED_REASONS[reason], 1)
+    assert sweep.error == (reason, "benchmark_id=2: FAKE detail")
+    # What the failed rank said of its run is in the result, as in the rank files of a run that ended well.
+    assert sweep.result["engine"]["native"]["ranks"][0]["end"]["elapsed_seconds"] == 0.5
 
 
 @pytest.mark.parametrize(
-    ("requested", "version", "config", "expected"),
+    ("benchmark_id", "detail"),
     [
-        ("auto", "0.35.0", None, (True, None, None)),
-        ("cuda-event", "0.35.1.dev7+g1a2b3c4", None, (True, None, None)),
-        ("host", "0.35.0", None, (False, "disabled_by_flag", None)),
-        ("auto", "0.34.0", None, (False, "vllm_version_below_0.35.0", None)),
-        ("auto", "0.35.0rc1", None, (False, "vllm_version_below_0.35.0", None)),
-        ("auto", "dev", None, (False, "vllm_version_unparsed", None)),
-        (
-            "cuda-event",
-            "0.34.0",
-            None,
-            (False, "vllm_version_below_0.35.0", "gpu_timing_unavailable:vllm_version_below_0.35.0"),
-        ),
-        ("auto", "0.35.0", _fake_vllm_config(), (True, None, None)),
-        ("auto", "0.35.0", _fake_vllm_config(gate=False, device_type="cpu"), (False, "gate:device_type", None)),
-        (
-            "cuda-event",
-            "0.35.0",
-            _fake_vllm_config(gate=False, device_type="cpu"),
-            (False, "gate:device_type", "gpu_timing_unavailable:gate:device_type"),
-        ),
-        (
-            "auto",
-            "0.35.0",
-            _fake_vllm_config(gate=False, details=False),
-            (False, "gate:enable_logging_iteration_details", None),
-        ),
+        (None, "rank 1: FAKE detail"),
+        (99, "rank 1: benchmark_id=99: FAKE detail"),
+        (1, "rank 1: benchmark_id=1: FAKE detail"),
     ],
+    ids=["no_point", "no_planned_point", "row_handed_over"],
 )
-def test_the_timing_source_is_decided_as_the_scheduler_decides_it(requested, version, config, expected):
-    decision = launcher._decide_timing(requested, version, config)
+def test_a_failure_without_an_open_point_names_none_and_keeps_the_rows(tmp_path, launch, benchmark_id, detail):
+    def follower_fails(core):
+        core.fail("vllm:benchmark_aborted", rank=1, benchmark_id=benchmark_id)
+        core.die()
 
-    assert (decision.enabled, decision.reason, decision.failure) == expected
-    assert decision.requested == requested
-    # The same function with the same facts, which is what the scheduler calls in EngineCore.
-    facts = {} if config is None else {"collect_stats": True, **timing.gate_facts(config)}
-    theirs = timing.decide_timing_source(requested, version, **facts)
-    assert (decision.enabled, decision.reason) == (theirs.enabled, theirs.reason)
+    done = launch(_request(tmp_path, dp=2, moe=True), world=World(at={"row:1": follower_fails}))
 
-
-def test_the_version_constants_have_one_home():
-    # The timing module decides for the launcher and the scheduler; the launcher keeps no copy of its rule.
-    assert launcher.timing_module is timing
-    assert launcher.MIN_GPU_TIMING_VERSION is timing.MIN_GPU_TIMING_VERSION
-    assert launcher.TESTED_VERSIONS is artifact.TESTED_VERSIONS
-    assert not hasattr(launcher, "_timing_module")
+    assert (done.code, done.rows, done.error) == (65, 1, ("vllm:benchmark_aborted", detail))
 
 
-@pytest.mark.parametrize(
-    ("data_parallel_size", "batches", "hazard"),
-    [
-        (1, 2, False),
-        (1, 4, False),
-        (2, 2, False),
-        (2, 3, True),
-        (4, 5, True),
-    ],
-)
-def test_record_order_hazard_needs_data_parallel_ranks_and_a_batch_queue_deeper_than_two(
-    data_parallel_size, batches, hazard
-):
-    config = _fake_vllm_config(data_parallel_size=data_parallel_size, is_moe=True)
-    config.max_concurrent_batches = batches
+@pytest.mark.parametrize(("detail", "shown"), [(None, None), ("FAKE: one\n  two\n", "FAKE: one two")])
+def test_the_detail_of_a_failure_is_one_line_or_absent(launch, detail, shown):
+    def fail(core):
+        core.fail("vllm:benchmark_aborted", detail)
 
-    reason = launcher._record_order_hazard(config)
-
-    assert (reason is not None) is hazard
-    if hazard:
-        assert f"--data-parallel-size {data_parallel_size} with {batches} concurrent batches" in reason
+    done = launch(world=World(at={"warmup": fail}))
+    assert done.error == ("vllm:benchmark_aborted", shown)
+    assert _said(done, "FAILED: vllm:benchmark_aborted" + (f": {shown}" if shown else ""))
 
 
-def test_record_order_hazard_is_unknown_without_the_batch_count():
-    # A vLLM whose config has no such property: nothing is said.
-    assert launcher._record_order_hazard(_fake_vllm_config(data_parallel_size=2, is_moe=True)) is None
+def test_the_rank_that_failed_itself_wins_over_the_ranks_that_passed_it_on(tmp_path, launch):
+    def peer_first(core):
+        core.fail("vllm:benchmark_aborted", "peer: FAKE", rank=0, benchmark_id=2, origin="peer")
+        # The report of the rank itself comes a few polls later.
+        loop = core.world.engine.output_handler.get_loop()
+        loop.call_later(0.01, lambda: core.fail("cached_state_unavailable", rank=1, benchmark_id=2))
+        core.die()
+
+    request = _request(tmp_path, dp=2, moe=True)
+    done = launch(request, world=World(at={"point:2": peer_first}))
+    assert done.error == ("cached_state_unavailable", "benchmark_id=2: rank 1: FAKE detail")
+
+    def peer_alone(core):
+        core.fail("vllm:benchmark_aborted", "peer: FAKE", rank=0, benchmark_id=2, origin="peer")
+        core.abort()
+        core.die()
+
+    done = launch(request, world=World(at={"point:2": peer_alone}))
+    assert done.error == ("vllm:benchmark_aborted", "benchmark_id=2: rank 0: peer: FAKE")
 
 
-@pytest.mark.parametrize(
-    ("version", "tested", "refused", "said"),
-    [
-        ("0.35.0", True, False, False),
-        ("0.34.0", True, False, False),
-        ("0.35.1", False, False, True),
-        ("0.34.1", False, False, True),
-        ("0.36.0", False, False, True),
-        # The floor: admitted, and not a release the benchmark was run on.
-        ("0.33.0", False, False, True),
-        ("0.33.0rc2", False, False, True),
-        ("dev", False, False, True),
-        ("0.32.9", False, True, False),
-        ("0.9", False, True, False),
-    ],
-)
-def test_the_version_is_recorded_an_untested_one_is_said_and_one_below_the_floor_is_refused(
-    capsys, version, tested, refused, said
-):
-    facts: dict = {}
+@pytest.mark.parametrize("moment", ["planning", "hold", "warmup", "point:2", "cleanup"])
+def test_an_engine_that_was_told_to_end_or_died_ends_the_run_early(tmp_path, launch, moment):
+    def aborted(core):
+        core.abort()
+        core.die()
 
-    if refused:
-        with pytest.raises(launcher._Failed) as raised:
-            launcher._check_version(version, facts)
-        assert raised.value.reason == (
-            f"rejected: vLLM {version} is older than 0.33.0, the oldest release the benchmark supports"
+    told = launch(world=World(at={moment: aborted}))
+    assert (told.code, told.error) == (65, ("vllm:engine_ended_early", "FAKE: every request was finished"))
+
+    dead = launch(world=World(at={moment: lambda core: core.die()}))
+    assert (dead.code, dead.error[0]) == (65, "vllm:engine_ended_early")
+    cause, *more = dead.error[1].split("; ", 1)
+    assert cause.endswith("vLLM's output handler ended with CoreDied: FAKE: EngineCore died")
+    planned = dead.result.get("grid", {}).get("expected_points")
+    rows = {"point:2": 1, "cleanup": planned}.get(moment, 0)
+    assert told.rows == dead.rows == rows
+    # A model step that fails ends the engine like this. The point it may have been for is named and not blamed.
+    if moment in ("hold", "warmup", "point:2"):
+        point = rules.RULES.grid(dead.result["grid"]["inputs"])["points"][rows]
+        assert more[0].startswith(
+            f"{rows} of {planned} points were measured, the next one is benchmark_id={rows + 1} (decode, "
+            f"batch_size {point['batch_size']}, total_prefill_tokens 0, "
+            f"total_kv_read_tokens {point['total_kv_read_tokens']}); the log of the run holds"
         )
     else:
-        launcher._check_version(version, facts)
-
-    assert facts == {"vllm_version": version, "tested_versions": ["0.34.0", "0.35.0"], "vllm_version_tested": tested}
-    line = f"[vllmbench] vLLM {version} is not a tested version (tested: 0.34.0, 0.35.0); the run goes on"
-    assert (line in capsys.readouterr().err) is said
+        assert more == []
 
 
-def test_the_tested_versions_are_the_two_releases_the_benchmark_ran_on_and_the_floor_is_not_one_of_them():
-    assert launcher.TESTED_VERSIONS == ("0.34.0", "0.35.0")
-    assert launcher.MIN_SUPPORTED_VERSION == (0, 33, 0)
-    tested = [launcher.release_numbers(version) for version in launcher.TESTED_VERSIONS]
-    assert all(numbers > launcher.MIN_SUPPORTED_VERSION for numbers in tested)
-    # One tested release for each clock: the first with GPU iteration timing, and one before it.
-    assert [numbers >= launcher.MIN_GPU_TIMING_VERSION for numbers in tested] == [False, True]
+def test_rows_an_engine_wrote_before_it_died_are_kept_and_a_cut_line_is_named(launch):
+    def cut(core):
+        with open(Path(core.benchmark["reports"]) / "rank0.jsonl", "a") as handle:
+            handle.write('{"kind": "measured", "run_id"')
+        core.die()
+
+    done = launch(world=World(at={"row:2": cut}))
+
+    assert (done.code, done.rows) == (65, 2)
+    assert done.error[0] == "vllm:engine_ended_early"
+    assert done.error[1].endswith("; the last report is cut off for rank 0")
+
+
+def test_a_report_that_is_none_is_an_internal_error_after_the_rows_before_it(launch):
+    def garbage(core):
+        with open(Path(core.benchmark["reports"]) / "rank0.jsonl", "a") as handle:
+            handle.write("no report\n")
+
+    done = launch(world=World(at={"row:1": garbage}))
+    assert (done.code, done.rows, done.error[0]) == (70, 1, "internal_error")
+    assert "rank0.jsonl, report 3: is no JSON" in done.error[1]
+
+
+def test_an_engine_that_ends_its_sweep_too_early(launch):
+    def forget(core):
+        core.plan = dataclasses.replace(core.plan, points=core.plan.points[:1])
+
+    done = launch(world=World(at={"warmup": forget}))
+    left = done.result["grid"]["expected_points"] - 1
+    assert done.error == (
+        "vllm:engine_ended_early",
+        f"the engine ended its sweep with {left} of {left + 1} points left",
+    )
 
 
 @pytest.mark.parametrize(
-    ("text", "numbers"),
+    ("kind", "edit", "text"),
     [
-        ("0.35.0", (0, 35, 0)),
-        ("v0.35", (0, 35, 0)),
-        ("0.35.1.dev7+g1a2", (0, 35, 1)),
-        ("1.2.3.4", (1, 2, 3, 4)),
-        ("dev", None),
+        (
+            "facts",
+            lambda payload: payload.update(vocab_size=7),
+            "rank 1 resolved another engine than rank 0: vocab_size",
+        ),
+        ("plan", lambda payload: payload.update(digest="0" * 64), "rank 1 planned with another digest than rank 0"),
+        ("plan", lambda payload: payload.update(dataset=None), "rank 1 planned with another dataset than rank 0"),
+        (
+            "plan",
+            lambda payload: payload["planning"]["limits"].update(max_model_len=300),
+            "rank 1 planned with another planning than rank 0",
+        ),
     ],
 )
-def test_release_numbers(text, numbers):
-    assert launcher.release_numbers(text) == numbers
+def test_ranks_that_differ_fail_the_run(tmp_path, launch, kind, edit, text):
+    def change(rank, payload):
+        if rank == 1:
+            edit(payload)
+
+    done = launch(_request(tmp_path, dp=2, moe=True), world=World(change={kind: change}))
+    assert (done.code, done.error) == (65, ("vllm:rank_grid_mismatch", text))
+
+
+@pytest.mark.parametrize(
+    ("edit", "text"),
+    [
+        (lambda payload: payload.update(digest="0" * 64), "the digests of the plans differ"),
+        (lambda payload: payload.update(expected_points=1), "the engine planned 1 points, its inputs give"),
+        (lambda payload: payload["planning"]["limits"].update(max_model_len=0), "the reported planning gives no plan"),
+    ],
+)
+def test_a_plan_the_launcher_cannot_repeat_fails_the_run(launch, edit, text):
+    done = launch(world=World(change={"plan": lambda _rank, payload: edit(payload)}))
+    assert (done.code, done.error[0]) == (65, "vllm:rank_grid_mismatch") and text in done.error[1]
+
+
+def test_a_plan_from_other_facts_than_those_of_the_engine_fails_the_run(tmp_path, launch):
+    """Its grid is smaller and consistent in itself, so the host would take the result for a complete one."""
+    request = _request(tmp_path, "prefill")
+
+    def without_the_cache(_rank, payload):
+        payload["planning"]["cache"]["prefix_caching"] = False
+        planned = grid.plan(grid.grid_inputs(contract.read_request(request), payload["planning"]))
+        payload.update(digest=planned.digest, expected_points=len(planned.points))
+
+    done = launch(request, world=World(change={"plan": without_the_cache}))
+
+    assert (done.code, done.rows, done.error[0]) == (65, 0, "vllm:rank_grid_mismatch")
+    assert "engine.native.planning.cache.prefix_caching is false and engine.native.kv_cache" in done.error[1]
+
+
+def test_a_real_context_the_engine_cannot_warm_is_rejected(tmp_path, launch):
+    def no_warm_up(_rank, payload):
+        payload["planning"]["warmup"] = {"strategy": "none", "skip_reason": "prefix_caching_disabled"}
+        request = contract.read_request(_request(tmp_path, moe=True, state__decode_context="real"))
+        planned = grid.plan(grid.grid_inputs(request, payload["planning"]))
+        payload.update(digest=planned.digest, expected_points=len(planned.points))
+
+    done = launch(_request(tmp_path, moe=True, state__decode_context="real"), world=World(change={"plan": no_warm_up}))
+    assert done.code == 64 and done.error[0] == "rejected"
+    assert "prefix_caching_disabled" in done.error[1] or "no feasible benchmark points" in done.error[1]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The rows
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _step(payload: dict, rank: int = 0) -> dict:
+    return payload["rank_fpms"][rank]
+
+
+BAD_ROWS = {
+    "another_point": (lambda p: p["point"].update(batch_size=77), "the row is for the point"),
+    "another_id": (lambda p: p["point"].update(benchmark_id=3), "the row is for the point"),
+    "unknown_reason": (lambda p: p["point"]["sample_reasons"].append("own"), "the row is for the point"),
+    "two_stamps": (lambda p: p["point"]["sample_reasons"].append("kvwarm_fake_fallback"), "the row is for the point"),
+    "state": (lambda p: p.update(state="synthetic"), "its point says"),
+    "state_method": (lambda p: p.update(state_method="fake_fallback"), "its point says"),
+    "wall_time": (lambda p: _step(p).update(wall_time=1.0), "wall_time is 1.0"),
+    "forward_index": (lambda p: _step(p)["vllm"].update(forward_index=[0] * 4), "does not rise"),
+    "iterations": (lambda p: _step(p)["vllm"].update(iteration_index=None), "iteration_index"),
+    "position": (
+        lambda p: _step(p)["vllm"]["preparation"].update(completed_points_before=5),
+        "completed_points_before",
+    ),
+    "missing_key": (lambda p: _step(p).pop("samples"), "a step record must have"),
+}
+
+
+@pytest.mark.parametrize("case", BAD_ROWS)
+def test_a_row_that_does_not_hold_fails_at_its_point_and_the_rows_before_it_stay(tmp_path, launch, case):
+    edit, text = BAD_ROWS[case]
+
+    def second_row(_rank, payload):
+        if payload["point"]["benchmark_id"] == 2:
+            edit(payload)
+
+    done = launch(_request(tmp_path, dp=2, moe=True), world=World(change={"measured": second_row}))
+
+    assert (done.code, done.rows, done.error[0]) == (65, 1, "vllm:step_record_invalid")
+    assert done.error[1].startswith("benchmark_id=2: ") and text in done.error[1]
+
+
+def test_a_real_context_is_refused_for_a_point_the_plan_does_not_warm(tmp_path, launch):
+    def small_pool(_rank, payload):
+        payload["planning"]["limits"].update(usable_blocks_without_watermark=40, usable_blocks_with_watermark=40)
+        planned = grid.plan(grid.grid_inputs(contract.read_request(request), payload["planning"]))
+        payload.update(digest=planned.digest, expected_points=len(planned.points))
+        plans.append(planned)
+
+    def all_real(_rank, payload):
+        reasons = payload["point"]["sample_reasons"]
+        if reasons[-1] == "kvwarm_fake_fallback":
+            reasons[-1] = "kvwarm_real_kv"
+            payload.update(state="real", state_method="real_kv")
+
+    request, plans = _request(tmp_path, moe=True), []
+
+    def take_the_plan(core):
+        core.plan = plans[0]
+
+    world = World(change={"plan": small_pool, "measured": all_real}, at={"planned": take_the_plan})
+    done = launch(request, world=world)
+
+    covered = [plans[0].covers(p["batch_size"], p["total_kv_read_tokens"]) for p in plans[0].points]
+    assert 0 < sum(covered) < len(covered)
+    assert (done.rows, done.error[0]) == (sum(covered), "vllm:step_record_invalid")
+    assert "the plan warms none for its point" in done.error[1]
+
+
+def test_a_step_at_another_coordinate_fails_with_the_word_of_the_contract(tmp_path, launch):
+    def one_token_less(_rank, payload):
+        for step in payload["rank_fpms"].values():
+            for scheduled in step["vllm"]["scheduled"]:
+                scheduled["sum_decode_kv_tokens"] -= 1
+            step["scheduled_requests"]["sum_decode_kv_tokens"] -= 1
+
+    done = launch(_request(tmp_path, dp=2, moe=True), world=World(change={"measured": one_token_less}))
+    assert (done.code, done.rows, done.error[0]) == (65, 0, "measured_decode_context_mismatch")
+    assert done.error[1].startswith("benchmark_id=1: rank 0 ran {")
+
+
+def test_more_rows_than_points(launch):
+    def again(core):
+        core.report_row(core.plan.points[-1])
+
+    done = launch(world=World(at={"cleanup": again}))
+    assert done.error == ("vllm:step_record_invalid", "the engine reported more rows than points")
+    assert done.rows == done.result["grid"]["expected_points"]
+
+
+def test_the_adapter_holds_the_rows_once_the_clock_is_settled():
+    adapter = launcher.VllmAdapter()
+    adapter.check_rows([{"point": None}], 1, None)
+    adapter._session = SimpleNamespace(settled=None)
+    adapter.check_rows([{"point": None}], 1, None)
+    adapter._session.settled = {"gpu_time": True, "repeats": 3}
+    adapter.check_rows([], 1, None)
+    with pytest.raises(ValueError, match="benchmark_id=1: must hold one step record for each of the 2 ranks"):
+        adapter.check_rows([{"point": {"benchmark_id": 1}, "rank_fpms": {}}], 2, None)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The call of the model workers
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def test_the_answers_of_the_workers_may_come_after_the_plan(tmp_path, launch):
+    async def after_the_plan(core):
+        while "planned" not in core.world.calls:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
+        core.world.calls.append("answered")
+        return [[worker_answer(rank)] for rank in range(core.ranks)]
+
+    done = launch(_request(tmp_path, dp=2, moe=True), world=World(probe=after_the_plan))
+
+    assert done.code == 0
+    assert done.world.calls.index("planned") < done.world.calls.index("answered") < done.world.calls.index("warmup")
+
+
+def test_a_failure_in_the_first_pass_wins_over_the_call_it_breaks(launch):
+    def fail_later(core):
+        loop = core.world.engine.output_handler.get_loop()
+        loop.call_later(0.01, lambda: core.fail("tokenizer_unavailable"))
+        raise RuntimeError("FAKE: the call was lost")
+
+    done = launch(world=World(probe=fail_later, at={"planning": lambda core: core.die()}))
+    assert (done.code, done.error) == (65, ("tokenizer_unavailable", "FAKE detail"))
+    # The facts were never read, so the result holds no block of the engine.
+    assert "engine" not in done.result
+
+
+def test_an_engine_that_was_told_to_end_wins_over_the_call_as_well(launch):
+    def told(core):
+        loop = core.world.engine.output_handler.get_loop()
+        loop.call_later(0.01, core.abort)
+        raise RuntimeError("FAKE: the call was lost")
+
+    done = launch(world=World(probe=told))
+    assert done.error == ("vllm:engine_ended_early", "FAKE: every request was finished")
+
+
+def test_a_refusal_that_arrives_after_the_build(launch):
+    done = launch(world=World(at={"planning": lambda core: core.write("refused", reason="engine_refused", text="")}))
+    assert (done.code, done.error) == (64, ("engine_refused", "vLLM refused to start the engine"))
+    assert done.result["error"]["engine_message"] == "vLLM gave no message"
+
+
+def test_a_call_that_fails_by_itself_fails_the_run(launch):
+    done = launch(world=World(probe=_raises(RuntimeError("FAKE: no such method"))))
+    assert (done.code, done.error) == (
+        65,
+        ("engine_call_failed", "the call fpm_engine_probe of the model workers: RuntimeError: FAKE: no such method"),
+    )
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The time budget
+# ---------------------------------------------------------------------------------------------------------------
+
+
+BUDGET_CASES = {
+    # The moment at which the budget passes -> how many points have a row.
+    "planned": 0,
+    "hold": 0,
+    "warmup": 0,
+    "point:1": 1,
+    "row:1": 1,
+    "point:2": 2,
+}
+
+
+@pytest.mark.parametrize("ranks", [1, 2])
+@pytest.mark.parametrize("moment", BUDGET_CASES)
+def test_a_budget_that_ends_the_run_leaves_a_partial_result(tmp_path, launch, moment, ranks):
+    world = World(at={moment: lambda core: core.pass_the_budget()})
+    done = launch(_request(tmp_path, dp=ranks, moe=ranks > 1), world=world)
+
+    rows, expected = BUDGET_CASES[moment], done.result["grid"]["expected_points"]
+    assert (done.code, done.result["status"], done.result["stop_reason"]) == (66, "partial", "timeout")
+    assert done.result["errors"] == [f"the time budget ended the run after {rows} of {expected} points"]
+    assert done.rows == rows
+    assert (done.merged["status"], len(done.merged["results"])) == ("partial", rows)
+    # A budget that ends before the driver accepted the plan never releases the engine.
+    folder = done.folder / reports.REPORTS_FOLDER / done.result["run"]["run_id"]
+    assert (folder / "go.json").exists() is ("warmup" in done.world.calls)
+    ends = [entry["end"] for entry in done.result["engine"]["native"]["ranks"]]
+    assert all((end is not None) or moment in ("planned", "hold") for end in ends)
+
+
+def test_a_budget_that_a_long_engine_build_took_still_plans_the_points(launch):
+    """The engine gets its time to answer although the limit behind the budget has passed as well."""
+    late = 600 + launcher.OVERTIME_SECONDS + 1
+    done = launch(world=World(at={"build": lambda core: core.world.skip(late)}))
+    assert (done.code, done.result["status"], done.rows) == (66, "partial", 0)
+    assert done.result["grid"]["expected_points"] > 0
+
+
+def test_a_budget_that_passes_in_the_last_point_leaves_a_complete_result(launch):
+    def last(core):
+        core.world.at[f"point:{len(core.plan.points)}"] = lambda engine: engine.pass_the_budget()
+
+    done = launch(world=World(at={"warmup": last}))
+    assert (done.code, done.result["status"]) == (0, "complete")
+
+
+@pytest.mark.parametrize("moment", ["planning", "hold", "point:2"])
+def test_an_engine_that_stays_silent_ends_the_run_after_its_budget(tmp_path, launch, moment):
+    def silent(core):
+        core.hung = True
+        core.world.skip(600 + launcher.OVERTIME_SECONDS)
+
+    done = launch(world=World(at={moment: silent}))
+
+    if moment == "hold":
+        # The driver asks for the time before it releases the engine.
+        assert (done.code, done.rows) == (66, 0)
+        return
+    assert (done.code, done.error[0]) == (65, "vllm:no_report_before_limit")
+    assert "within 90 s after the time budget of 600 s" in done.error[1]
+    assert (PASSED in done.error[1]) is (moment == "point:2")
+    assert done.rows == (1 if moment == "point:2" else 0)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Stops
+# ---------------------------------------------------------------------------------------------------------------
+
+
+# What a stopped launch leaves behind, state by state in the order of a launch. The rows name nothing of the engine, so
+# the same table can be held against the launcher of another backend.
+#
+# ``code``       the exit code
+# ``status``     of every rank file
+# ``error``      reason and detail of the failure, None for a result without one
+# ``stop``       ``stop_reason`` of every rank file
+# ``blocks``     the blocks of the result: "engine", "protocol", "grid"
+# ``rows``       how many rows the result holds, or "every"
+ALL_BLOCKS = {"engine", "protocol", "grid"}
+SIGNAL = ("stopped", "signal {signal}")
+STOP_OUTCOMES = {
+    "before_the_build": {"code": 65, "status": "failed", "error": SIGNAL, "stop": "signal", "blocks": set(), "rows": 0},
+    "in_the_build": {"code": 65, "status": "failed", "error": SIGNAL, "stop": "signal", "blocks": set(), "rows": 0},
+    # The scheduler encodes the texts in its first pass, before it answers the workers' call.
+    "while_the_texts_are_encoded": {
+        "code": 65,
+        "status": "failed",
+        "error": SIGNAL,
+        "stop": "signal",
+        "blocks": None,
+        "rows": 0,
+    },
+    "in_the_self_test": {
+        "code": 65,
+        "status": "failed",
+        "error": SIGNAL,
+        "stop": "signal",
+        "blocks": ALL_BLOCKS,
+        "rows": 0,
+    },
+    "in_the_sweep": {
+        "code": 65,
+        "status": "failed",
+        "error": SIGNAL,
+        "stop": "signal",
+        "blocks": ALL_BLOCKS,
+        "rows": 1,
+    },
+    "at_the_time_budget": {
+        "code": 66,
+        "status": "partial",
+        "error": None,
+        "stop": "timeout",
+        "blocks": ALL_BLOCKS,
+        "rows": 2,
+    },
+    "during_the_shutdown": {
+        "code": 65,
+        "status": "failed",
+        "error": ("stopped", "signal {signal} before the result files were written"),
+        "stop": "signal",
+        "blocks": ALL_BLOCKS,
+        "rows": "every",
+    },
+    "during_the_shutdown_after_the_time_budget": {
+        "code": 65,
+        "status": "failed",
+        "error": ("stopped", f"signal {{signal}} before the result files were written; {PASSED}"),
+        "stop": "signal",
+        "blocks": ALL_BLOCKS,
+        "rows": 2,
+    },
+    "a_failure_after_the_time_budget": {
+        "code": 65,
+        "status": "failed",
+        "error": ("vllm:gpu_timing_invalid", f"{{rank}}FAKE detail; {PASSED}"),
+        "stop": None,
+        "blocks": ALL_BLOCKS,
+        "rows": 2,
+    },
+}
+
+
+def _signal(name: str = "SIGTERM"):
+    return lambda _core: signal.raise_signal(getattr(signal, name))
+
+
+def _budget(core) -> None:
+    core.pass_the_budget()
+
+
+def _fail_late(core) -> None:
+    core.fail("vllm:gpu_timing_invalid")
+    core.die()
+
+
+def _deliveries(signal_name: str) -> dict[str, dict]:
+    """How the FAKE vLLM brings each state about: what happens at which moment."""
+    stop = _signal(signal_name)
+    return {
+        "before_the_build": {"config": stop},
+        "in_the_build": {"build": stop},
+        "while_the_texts_are_encoded": {"planning": stop},
+        "in_the_self_test": {"warmup": stop},
+        "in_the_sweep": {"point:2": stop},
+        "at_the_time_budget": {"point:2": _budget},
+        "during_the_shutdown": {"shutdown": stop},
+        "during_the_shutdown_after_the_time_budget": {"point:2": _budget, "shutdown": stop},
+        "a_failure_after_the_time_budget": {"point:2": _budget, "cleanup": _fail_late},
+    }
+
+
+@pytest.mark.parametrize("ranks", [1, 2])
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGINT"])
+@pytest.mark.parametrize("state", STOP_OUTCOMES)
+def test_the_outcome_of_a_stop_in_every_state(tmp_path, launch, state, signal_name, ranks):
+    assert list(_deliveries("SIGTERM")) == list(STOP_OUTCOMES)
+    outcome = STOP_OUTCOMES[state]
+    done = launch(_request(tmp_path, dp=ranks, moe=ranks > 1), world=World(at=_deliveries(signal_name)[state]))
+
+    assert done.code == outcome["code"]
+    assert (done.merged is not None) is (outcome["status"] == "partial")
+    for result in done.ranks:
+        assert (result["status"], result["stop_reason"]) == (outcome["status"], outcome["stop"])
+        if outcome["blocks"] is not None:
+            assert ALL_BLOCKS & set(result) == outcome["blocks"]
+        expected = result["grid"]["expected_points"] if "grid" in result else 0
+        rows = expected if outcome["rows"] == "every" else outcome["rows"]
+        assert len(result["results"]) == rows
+        assert result["coverage"] == {"expected_points": expected, "completed_points": rows, "skipped_points": 0}
+        if outcome["error"] is None:
+            assert result["error"] is None
+            continue
+        reason, detail = outcome["error"]
+        assert result["error"] == {
+            "reason": reason,
+            "detail": detail.format(signal=signal_name, rank="rank 0: " if ranks > 1 else ""),
+            "engine_message": None,
+        }
+
+
+@pytest.mark.parametrize("moment", ["parse", "facts", "planned", "hold", "row:1", "cleanup"])
+def test_a_signal_between_the_states_of_the_table_stops_the_run(launch, moment):
+    done = launch(world=World(at={moment: _signal()}))
+    assert (done.code, done.error) == (65, ("stopped", "signal SIGTERM"))
+    # The files of a run that was told to stop are written before the engine is ended, or there was none.
+    assert done.lines[-1].startswith(("[vllmbench] wrote the failed result", "[vllmbench] the engine"))
+
+
+def test_a_signal_raised_inside_a_task_of_vllm_leaves_no_traceback(launch, caplog):
+    """asyncio reports a task whose error nobody asked for. The stop signal is no error of the task it interrupts."""
+    done = launch(world=World(at={"point:2": _signal()}))
+    assert done.error == ("stopped", "signal SIGTERM")
+    done.world.engine = None
+    gc.collect()
+    # An engine of an earlier test can be collected here as well, so the message is known by the signal in it.
+    assert "SIGTERM" not in caplog.text
+
+
+def test_any_other_error_that_nobody_asked_for_is_still_reported(caplog):
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(launcher._report_unhandled)
+    loop.call_soon(lambda: 1 // 0)
+    loop.run_until_complete(asyncio.sleep(0))
+    loop.close()
+    assert "ZeroDivisionError" in caplog.text
+
+
+def test_a_signal_that_the_engine_answers_first_is_still_a_stop(launch):
+    """The gate signals the whole process group, so EngineCore can report its end before the launcher is reached."""
+
+    def engine_first(core):
+        core.abort()
+        loop = core.world.engine.output_handler.get_loop()
+        loop.call_later(0.01, lambda: signal.raise_signal(signal.SIGTERM))
+        core.die()
+
+    done = launch(world=World(at={"point:2": engine_first}))
+    assert (done.code, done.error, done.rows) == (65, ("stopped", "signal SIGTERM"), 1)
+
+
+def test_rows_that_come_while_the_run_waits_for_the_signal_are_kept(launch):
+    def late_row(core):
+        loop = core.world.engine.output_handler.get_loop()
+        loop.call_later(0.01, lambda: core.report_row(core.plan.points[1]))
+        core.abort()
+        core.die()
+
+    done = launch(world=World(at={"point:2": late_row}))
+    assert (done.error[0], done.rows) == ("vllm:engine_ended_early", 2)
+
+
+def test_the_last_words_of_the_ranks_are_in_a_failed_result(tmp_path, launch):
+    """A rank that did not fail itself reports ``aborted`` only when the engine is shut down."""
+
+    def fail(core):
+        core.fail("cached_state_unavailable", rank=1, benchmark_id=1)
+
+    done = launch(_request(tmp_path, dp=2, moe=True), world=World(at={"point:1": fail}))
+    ends = [entry["end"] for entry in done.result["engine"]["native"]["ranks"]]
+    assert [end["elapsed_seconds"] for end in ends] == [0.5, 0.5]
+
+
+def test_a_shutdown_that_fails_is_a_diagnostic_of_a_complete_run(launch):
+    done = launch(world=World(at={"shutdown": _raises(RuntimeError("FAKE: still there"))}))
+    assert done.code == 0
+    assert done.result["diagnostics"] == [{"kind": "engine_shutdown_error", "error": "RuntimeError: FAKE: still there"}]
+
+
+@pytest.mark.parametrize(("arguments", "window"), [([], 15.0), (["--shutdown-timeout", "42"], 42.0)])
+def test_the_engine_aborts_at_a_shutdown_and_gets_the_seconds_of_the_command(launch, arguments, window):
+    done = launch(None, *arguments)
+    assert done.world.config.shutdown_timeout == 0
+    assert done.world.engine.shutdowns == [window]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Small parts
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def test_the_socket_lies_in_the_folder_for_temporary_files_and_is_removed(tmp_path, launch, monkeypatch):
+    monkeypatch.setattr(launcher.tempfile, "gettempdir", lambda: "/tmp")
+    seen = {}
+
+    def bind(core):
+        path = Path(core.benchmark["sync_endpoint"].removeprefix("ipc://"))
+        path.write_text("")
+        seen["path"] = path
+
+    done = launch(_request(tmp_path, dp=2, moe=True), world=World(at={"build": bind}))
+    assert done.code == 0
+    assert seen["path"].name == f"vllmbench-{done.result['run']['run_id'][:12]}.sock" and not seen["path"].exists()
+
+    def bind_and_fail(core):
+        bind(core)
+        raise RuntimeError("FAKE")
+
+    launch(_request(tmp_path, dp=2, moe=True), world=World(at={"build": bind_and_fail}))
+    assert not seen["path"].exists()
+
+    folder = "/" + "x" * 78
+    monkeypatch.setattr(launcher.tempfile, "gettempdir", lambda: folder)
+    # 107 bytes: the slash, 78 characters, the slash and the 27 of the name.
+    assert len(launcher._socket_path("0" * 32)) == 107
+    folder += "x"
+    refused = launch(_request(tmp_path, dp=2, moe=True))
+    assert refused.code == 64 and "longer path than the 107 bytes" in refused.error[1]
+    assert launch(_request(tmp_path)).code == 0
+
+
+def test_a_run_whose_gpus_the_command_picks_has_an_entry_of_its_own(tmp_path, launch):
+    done = launch(None, "--device-ids", "1")
+    output = str(tmp_path / "results" / "benchmark.json")
+    assert done.world.config.additional_config == {"benchmark_output_path": output}
+
+
+def test_a_standard_error_that_takes_nothing_does_not_break_the_parse(monkeypatch):
+    class Broken:
+        encoding = "utf-8"
+
+        def write(self, _text):
+            raise BrokenPipeError
+
+        flush = write
+
+    kept = launcher._KeptStderr(Broken())
+    print("kept", file=kept, flush=True)
+    assert kept.encoding == "utf-8"
+    assert kept.take() == "kept\n"
+    print("not kept", file=kept)
+    assert kept.take() == ""
+    with pytest.raises(BrokenPipeError):
+        kept._stream.flush("")
+
+
+@pytest.mark.parametrize(
+    ("written", "message"),
+    [
+        ("usage: x [-h]\nx: error: bad flag\n", "bad flag\n"),
+        ("only words\n", "only words\n"),
+        ("", ""),
+    ],
+)
+def test_the_message_of_a_parser_is_what_follows_its_usage(written, message):
+    assert launcher._parser_message(written) == message
+    assert launcher._engine_refused("x", message).engine_message == (message.strip() or "vLLM gave no message")
 
 
 def test_make_importable_puts_the_directory_last_on_both_paths_once(monkeypatch):
     monkeypatch.setattr(sys, "path", ["/first"])
     environ = {"PYTHONPATH": os.pathsep.join(["/opt/a", "/opt/b"])}
-
-    directory = launcher._make_importable(environ)
+    launcher._make_importable(environ)
     launcher._make_importable(environ)
 
-    assert directory == str(RUNTIME)
     assert sys.path == ["/first", str(RUNTIME)]
     assert environ["PYTHONPATH"] == os.pathsep.join(["/opt/a", "/opt/b", str(RUNTIME)])
-    assert launcher._make_importable({}) == str(RUNTIME)
 
 
-def test_a_process_with_that_python_path_imports_the_benchmarks_modules(tmp_path):
-    environ = {"PATH": os.environ.get("PATH", "")}
-    if "LD_LIBRARY_PATH" in os.environ:
-        environ["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
-    launcher._make_importable(environ)
-
-    done = subprocess.run(
-        [sys.executable, "-S", "-c", "import vllmbench_artifact, vllmbench_launcher, vllmbench_timing; print('ok')"],
-        cwd=tmp_path,
-        env=environ,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
+@pytest.mark.parametrize("spawned", [False, True])
+def test_nothing_runs_at_import_and_the_import_needs_the_standard_library_only(tmp_path, spawned):
+    """vLLM's processes import the launcher again as ``__mp_main__``. ``-I -S`` leaves out site-packages."""
+    load = (
+        "import multiprocessing.spawn as spawn; spawn.import_main_path(sys.argv[1]); "
+        "assert callable(sys.modules['__mp_main__'].main)"
+        if spawned
+        else "import vllmbench_launcher"
     )
-
-    assert (done.returncode, done.stdout.strip(), done.stderr) == (0, "ok", "")
-
-
-def test_nothing_runs_at_import_and_the_import_needs_no_vllm(tmp_path):
-    """EngineCore and every worker import the launcher again as ``__mp_main__``. ``-I -S`` leaves the
-    interpreter without site-packages, so neither vLLM nor pydantic is there."""
     program = (
-        "import sys; sys.path.append(sys.argv[1]); import signal; before = signal.getsignal(signal.SIGTERM); "
-        "import vllmbench_launcher; assert signal.getsignal(signal.SIGTERM) is before; "
-        "assert 'vllm' not in sys.modules and 'vllmbench_points' not in sys.modules; print('imported')"
+        "import signal, sys; sys.path.append(sys.argv[2]); before = signal.getsignal(signal.SIGTERM); "
+        f"{load}; assert signal.getsignal(signal.SIGTERM) is before; "
+        "assert not {'vllm', 'torch', 'vllmbench_scheduler', 'vllmbench_worker'} & set(sys.modules); print('imported')"
     )
-
-    done = subprocess.run(
-        [sys.executable, "-I", "-S", "-B", "-c", program, str(RUNTIME)],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-
+    command = [sys.executable, "-I", "-S", "-B", "-c", program, str(MODULE_PATH), str(RUNTIME)]
+    done = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=120, check=False)
     assert (done.returncode, done.stdout.strip(), done.stderr) == (0, "imported", "")
     assert list(tmp_path.iterdir()) == []
 
 
-def test_a_spawned_process_imports_the_launcher_again_and_nothing_runs(tmp_path):
-    """``multiprocessing`` imports the main module of the parent in every process it spawns, under the name
-    ``__mp_main__`` (``multiprocessing.spawn.import_main_path``). This is that import, in a bare interpreter."""
-    program = (
-        "import signal, sys; sys.path.append(sys.argv[2]); before = signal.getsignal(signal.SIGTERM); "
-        "import multiprocessing.spawn as spawn; spawn.import_main_path(sys.argv[1]); "
-        "main = sys.modules['__mp_main__']; assert main.__file__ == sys.argv[1] and callable(main.main); "
-        "assert signal.getsignal(signal.SIGTERM) is before; assert 'vllm' not in sys.modules; print('spawned')"
-    )
-
-    done = subprocess.run(
-        [sys.executable, "-I", "-S", "-B", "-c", program, str(MODULE_PATH), str(RUNTIME)],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-
-    assert (done.returncode, done.stdout.strip(), done.stderr) == (0, "spawned", "")
+def test_started_by_path_without_a_request_it_exits_64(tmp_path):
+    command = [sys.executable, "-S", "-B", str(MODULE_PATH), "--model", MODEL]
+    done = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=120, check=False)
+    assert done.returncode == 64
+    assert launcher.USAGE in done.stderr
     assert list(tmp_path.iterdir()) == []
 
 
-def test_started_by_path_the_launcher_finds_its_siblings_and_argparse_exits_2_without_a_mode(tmp_path):
-    done = subprocess.run(
-        [sys.executable, "-S", "-B", str(MODULE_PATH), "--model", MODEL],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-
-    assert done.returncode == 2
-    assert "--benchmark-mode is required" in done.stderr
-    assert list(tmp_path.iterdir()) == []
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# The exit code
-# ---------------------------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("status", "reason", "code"),
-    [
-        ("complete", None, 0),
-        ("partial", None, 66),
-        (None, "rejected: --benchmark-timeout must be positive", 64),
-        (None, "internal_error: KeyError: 'x'", 70),
-        (None, "engine_failed: the engine build raised RuntimeError: died", 65),
-        (None, "benchmark_failed: Self-benchmark produced incomplete results", 65),
-        (None, "benchmark_timeout: Self-benchmark did not publish results", 65),
-        (None, "stopped: signal SIGTERM", 65),
-        (None, "rejected", 65),
-        (None, None, 65),
-    ],
-)
-def test_exit_code(status, reason, code):
-    assert launcher._exit_code(status, reason) == code
-
-
-def test_the_exit_codes_stay_apart_from_those_of_the_gate_and_of_argparse():
-    codes = [
-        launcher.EXIT_COMPLETE,
-        launcher.EXIT_REJECTED,
-        launcher.EXIT_FAILED,
-        launcher.EXIT_PARTIAL,
-        launcher.EXIT_INTERNAL,
-    ]
-    assert codes == [0, 64, 65, 66, 70]
-    assert not set(codes) & {1, 2, 124, 130, 143}
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# main, from start to finish, with a FAKE engine
-# ---------------------------------------------------------------------------------------------------------------
-
-
-def _fake_rank_payload(dp_rank: int, dp_size: int, *, mode: str = "decode", status: str = "complete") -> dict:
-    """A FAKE rank artifact as a scheduler writes it at the end of a sweep of one point. The times were typed in."""
-    point = {"benchmark_id": 1, "point_type": "decode", "batch_size": 2, "total_kv_read_tokens": 64}
-    rank_results = [
-        {"dp_rank": rank, "fpms": [{"counter_id": 1, "dp_rank": rank, "wall_time": 0.01 * (rank + 1)}]}
-        for rank in range(dp_size)
-    ]
-    wall_time = 0.01 * dp_size
-    partial = status == "partial"
-    payload = {
-        "schema_version": 2,
-        "artifact_type": "rank",
-        "status": status,
-        "valid": status == "complete",
-        "usable": status != "failed",
-        "stop_reason": "timeout" if partial else None,
-        "run_id": "scheduler-run",
-        "grid_digest": "grid-1",
-        "timing": {
-            "started_at": "2026-01-01T00:00:00Z",
-            "completed_at": "2026-01-01T00:00:10Z",
-            "benchmark_elapsed_seconds": 10.0,
-            "measured_iteration_seconds": wall_time,
-        },
-        "dp": {"rank": dp_rank, "size": dp_size},
-        "coverage": {"expected_points": 2 if partial else 1, "completed_points": 1, "skipped_points": 0},
-        "config": {"mode": mode, "timing_source": "auto"},
-        "engine": {
-            "attention": {"backend_requested": None, "backend_resolved": None, "resolution": "pending_worker_probe"},
-            "parallel": {
-                "data_parallel_rank": dp_rank,
-                "tensor_parallel_size": 1,
-                "pipeline_parallel_size": 1,
-                "prefill_context_parallel_size": 1,
-            },
-            "versions": {"vllm": "0.35.0"},
-            "resolved": None,
-            "resolution": "pending_worker_probe",
-        },
-        "producer": {"name": "aisim_vllmbench", "artifact_format": 1, "written_by": "scheduler"},
-        "results": [{"point": point, "kv_seed_regime": "real_kv", "fpms": rank_results[dp_rank]["fpms"]}],
-        "iteration_groups": [
-            {
-                "benchmark_id": 1,
-                "point": point,
-                "expected_dp_ranks": list(range(dp_size)),
-                "complete": True,
-                "wall_time": wall_time,
-                "rank_results": rank_results,
-            }
-        ],
-        "skipped_points": [],
-        "missing_phases": [],
-        "error": None,
-    }
-    if status == "failed":
-        payload.update(
-            usable=False,
-            error="benchmark_id=1: benchmark point failed: measured_decode_context_mismatch",
-            results=[],
-            iteration_groups=[],
-        )
-        payload["coverage"] = {"expected_points": 1, "completed_points": 0, "skipped_points": 0}
-    return payload
-
-
-def _probe_reply(dp_rank: int) -> dict:
-    """A FAKE answer of one model worker to the engine probe."""
-    return {
-        "tp_rank": 0,
-        "pp_rank": 0,
-        "pcp_rank": 0,
-        "worker_rank": 0,
-        "dp_rank": dp_rank,
-        "attention_backends": {"model.layers.0.self_attn.attn": "FLASH_ATTN"},
-        "mla_prefill_backend": None,
-        "cudagraph_mode_resolved": "FULL_AND_PIECEWISE",
-        "cudagraph_capture_sizes_resolved": [1, 2, 4],
-        "capture_errors": {},
-    }
-
-
-@dataclasses.dataclass
-class _FakeWorld:
-    """What the FAKE vLLM of one ``main`` call is and does, and what it was asked."""
-
-    version: str = "0.35.0"
-    config: SimpleNamespace = dataclasses.field(default_factory=lambda: _fake_vllm_config())
-    engine_args: SimpleNamespace = dataclasses.field(default_factory=_fake_engine_args)
-    # What the FAKE scheduler leaves when the engine is built: "complete", "partial", "failed" or None (nothing).
-    scheduler: str | None = "complete"
-    # In the place of the above, one entry for every rank: a payload, a text to write as it is, or None for a
-    # rank that leaves no file.
-    scheduler_payloads: list | None = None
-    build_error: BaseException | None = None
-    # The engine reports itself dead from the first question on.
-    engine_dead: bool = False
-    # Sent to this process once, from a timer, while the launcher waits for the rank files.
-    signal_during_wait: int | None = None
-    calls: list = dataclasses.field(default_factory=list)
-    engine: object = None
-    benchmark_config: dict | None = None
-    timing_at_build: object = None
-    output_handler_started: bool = False
-
-
-class _FakeEngine:
-    """A FAKE of vLLM's ``AsyncLLM``: ``collective_rpc``, ``errored`` and ``shutdown``, and nothing else."""
-
-    def __init__(self, world: _FakeWorld) -> None:
-        self._world = world
-        self.shutdown_calls: list = []
-        self.rpc_calls: list = []
-
-    @property
-    def errored(self) -> bool:
-        return self._world.engine_dead
-
-    async def collective_rpc(self, method: str, timeout: float | None = None) -> list:
-        self.rpc_calls.append((method, timeout))
-        size = self._world.config.parallel_config.data_parallel_size
-        return [_probe_reply(rank) for rank in range(size)]
-
-    def shutdown(self, timeout: float | None = None) -> None:
-        self.shutdown_calls.append(timeout)
-        self._world.calls.append("shutdown")
-
-
-def _install_fake_vllm(monkeypatch, world: _FakeWorld) -> None:
-    """Put FAKE functions in the place of the four that reach vLLM."""
-
-    def fake_parse(vllm_argv):
-        world.calls.append(("parse", list(vllm_argv)))
-        return world.engine_args
-
-    def fake_create(engine_args):
-        world.calls.append("create_engine_config")
-        assert engine_args is world.engine_args
-        return world.config
-
-    def fake_build(vllm_config, decided):
-        world.calls.append("build_engine")
-        world.timing_at_build = decided
-        world.benchmark_config = get_benchmark_config(vllm_config.additional_config)
-        # vLLM's AsyncLLM starts its output handler only inside a running event loop.
-        world.output_handler_started = asyncio.get_running_loop().is_running()
-        if world.build_error is not None:
-            raise world.build_error
-        _, rank_paths, _ = artifact.benchmark_output_paths(world.benchmark_config, vllm_config)
-        size = vllm_config.parallel_config.data_parallel_size
-        payloads = world.scheduler_payloads
-        if payloads is None and world.scheduler is not None:
-            mode = world.benchmark_config["mode"]
-            payloads = [_fake_rank_payload(rank, size, mode=mode, status=world.scheduler) for rank in range(size)]
-        for path, payload in zip(rank_paths, payloads or [], strict=False):
-            # None: this rank leaves no file. A text is written as it is, for a file that is no rank artifact.
-            if payload is not None:
-                path.write_text(payload if isinstance(payload, str) else json.dumps(payload))
-        if world.signal_during_wait is not None:
-            threading.Timer(0.3, signal.raise_signal, [world.signal_during_wait]).start()
-        world.engine = _FakeEngine(world)
-        return world.engine
-
-    monkeypatch.setattr(launcher, "_vllm_version", lambda: world.version)
-    monkeypatch.setattr(launcher, "_parse_engine_args", fake_parse)
-    monkeypatch.setattr(launcher, "_create_engine_config", fake_create)
-    monkeypatch.setattr(launcher, "_build_engine", fake_build)
-
-
-@pytest.fixture
-def world(monkeypatch, no_final_wait, own_signal_handlers):
-    """A FAKE vLLM for ``main``. ``os.environ`` is put back after the test: ``main`` sets variables in it."""
-    fake = _FakeWorld()
-    _install_fake_vllm(monkeypatch, fake)
-    for name in ("VLLM_NO_USAGE_STATS", "VLLM_WORKER_MULTIPROC_METHOD", "PYTHONPATH"):
-        if name in os.environ:
-            monkeypatch.setenv(name, os.environ[name])
-        else:
-            monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    return fake
-
-
-def _main(tmp_path, *flags: str, mode: str = "decode") -> tuple[int, Path]:
-    output = tmp_path / "results" / "benchmark.json"
-    code = launcher.main(["--benchmark-mode", mode, "--benchmark-output-path", str(output), "--model", MODEL, *flags])
-    return code, output
-
-
-def _names(directory: Path) -> list[str]:
-    return sorted(path.name for path in directory.iterdir()) if directory.exists() else []
-
-
-def test_a_complete_run_leaves_rank_file_merged_file_and_sidecar_and_exits_0(tmp_path, world, capsys):
-    code, output = _main(tmp_path, "--max-num-seqs", "8")
-
-    assert code == 0
-    assert _names(output.parent) == ["benchmark.json", "benchmark_merged.json", "benchmark_merged_worker_probe.json"]
-    merged = json.loads((output.parent / "benchmark_merged.json").read_text())
-    assert (merged["artifact_type"], merged["status"], merged["valid"]) == ("merged", "complete", True)
-    assert merged["run_id"] == "scheduler-run"
-    assert merged["rank_files"] == [str(output)]
-    assert merged["worker_probe_path"] == str(output.parent / "benchmark_merged_worker_probe.json")
-    assert merged["producer"] == {"name": "aisim_vllmbench", "artifact_format": 1, "written_by": "scheduler"}
-    assert merged["launcher"] == {
-        "vllm_version": "0.35.0",
-        "tested_versions": ["0.34.0", "0.35.0"],
-        "vllm_version_tested": True,
-        "engine": {
-            "scheduler_cls": "vllmbench_scheduler.VllmBenchScheduler",
-            "worker_cls": "auto",
-            "worker_extension_cls": "vllmbench_worker.FpmBenchmarkWorkerExtension",
-            "cudagraph_metrics_auto_enabled": True,
-            "iteration_details": True,
-            "distributed_executor_backend": "mp",
-            "distributed_executor_backend_defaulted": True,
-        },
-        "timing": {"requested": "auto", "enabled": True, "reason": None},
-        "points_file": None,
-    }
-    sidecar = json.loads((output.parent / "benchmark_merged_worker_probe.json").read_text())
-    assert sidecar["schema"] == "dynamo.fpm.benchmark_worker_probe"
-    assert sidecar["run_id"] == "scheduler-run"
-    assert sidecar["merged"]["resolution"] == "worker_probe"
-    # The rank file is the scheduler's with the launcher's entry added, and nothing else in it was touched.
-    assert json.loads(output.read_text()) == {**_fake_rank_payload(0, 1), "launcher": merged["launcher"]}
-    # The command named no executor backend: the engine arguments got mp, and nothing warned of it.
-    assert world.engine_args.distributed_executor_backend == "mp"
-
-    # What vLLM was asked, and in which order.
-    assert world.calls == [
-        ("parse", ["--model", MODEL, "--max-num-seqs", "8"]),
-        "create_engine_config",
-        "build_engine",
-        "shutdown",
-    ]
-    assert world.output_handler_started is True
-    assert world.engine.rpc_calls == [("fpm_engine_probe", artifact.ENGINE_PROBE_TIMEOUT_SECONDS)]
-    assert world.engine.shutdown_calls == [15.0]
-    # vLLM keys its compile cache by the entries, so the benchmark config is none of them.
-    assert world.config.additional_config == {}
-    assert world.benchmark_config["mode"] == "decode"
-    assert world.benchmark_config["timing_source"] == "auto"
-    assert world.benchmark_config["output_path"] == str(output)
-    assert world.timing_at_build == launcher._Timing("auto", True, None, None)
-    assert os.environ["VLLM_NO_USAGE_STATS"] == "1"
-    assert os.environ["VLLM_WORKER_MULTIPROC_METHOD"] == "spawn"
-    assert os.environ["PYTHONPATH"].split(os.pathsep)[-1] == str(RUNTIME)
-
-    lines = capsys.readouterr().err.splitlines()
-    assert lines[-1] == f"[vllmbench] complete: wrote {output.parent / 'benchmark_merged.json'}"
-    assert any(line.startswith("[vllmbench] Waiting for benchmark to complete") for line in lines)
-    assert (
-        "[vllmbench] timing source: vLLM's GPU iteration timing (CUDA events); the host clock is recorded beside it"
-        in lines
-    )
-    assert not any("WARNING" in line for line in lines)
-
-
-def test_a_run_on_the_in_process_executor_is_warned_of_once_and_recorded_in_every_file(tmp_path, world, capsys):
-    """The command names ``uni``: vLLM's parser leaves it on the engine arguments and builds the config with it."""
-    world.engine_args = _fake_engine_args(distributed_executor_backend="uni")
-    world.config = _fake_vllm_config(data_parallel_size=2, is_moe=True)
-    world.config.parallel_config.distributed_executor_backend = "uni"
-
-    code, output = _main(tmp_path, "--distributed-executor-backend", "uni", "--benchmark-timing-source", "host")
-
-    assert code == 0
-    assert world.engine_args.distributed_executor_backend == "uni"
-    lines = capsys.readouterr().err.splitlines()
-    warnings = [line for line in lines if "WARNING" in line]
-    assert len(warnings) == 1
-    assert warnings[0].startswith(
-        "[vllmbench] WARNING: --distributed-executor-backend uni runs the model worker inside EngineCore."
-    )
-    assert "gpu_time, where the run has it, is not affected" in warnings[0]
-    # Said before the engine is built.
-    assert lines.index(warnings[0]) < next(index for index, line in enumerate(lines) if "building the engine" in line)
-    merged = json.loads((output.parent / "benchmark_merged.json").read_text())
-    for name in ("benchmark.json", "benchmark_dp1.json", "benchmark_merged.json"):
-        entry = json.loads((output.parent / name).read_text())["launcher"]
-        assert entry == merged["launcher"]
-        assert entry["engine"]["distributed_executor_backend"] == "uni"
-        assert entry["engine"]["distributed_executor_backend_defaulted"] is False
-    for rank, name in enumerate(["benchmark.json", "benchmark_dp1.json"]):
-        on_disk = json.loads((output.parent / name).read_text())
-        del on_disk["launcher"]
-        assert on_disk == _fake_rank_payload(rank, 2)
-
-
-def test_a_setup_that_is_refused_is_not_warned_of_its_executor_backend(tmp_path, world, capsys):
-    world.config = _fake_vllm_config(data_parallel_size=2)
-    world.config.parallel_config.distributed_executor_backend = "uni"
-
-    code, _ = _main(tmp_path)
-
-    assert code == 64
-    assert "WARNING" not in capsys.readouterr().err
-
-
-def test_cuda_event_timing_is_refused_where_dummy_batch_records_can_overtake(tmp_path, world, capsys):
-    world.config = _fake_vllm_config(data_parallel_size=2, is_moe=True)
-    world.config.max_concurrent_batches = 3
-
-    code, output = _main(tmp_path, "--benchmark-timing-source", "cuda-event")
-
-    assert code == launcher.EXIT_REJECTED
-    assert "build_engine" not in world.calls
-    lines = capsys.readouterr().err.splitlines()
-    assert any(
-        line.startswith(
-            "[vllmbench] FAILED: rejected: cuda-event timing cannot be kept with --data-parallel-size 2 with 3 "
-            "concurrent batches"
-        )
-        for line in lines
-    )
-    failed = json.loads(output.read_text())
-    assert (failed["status"], failed["producer"]["written_by"]) == ("failed", "launcher")
-
-
-def test_auto_timing_goes_on_with_a_warning_where_dummy_batch_records_can_overtake(tmp_path, world, capsys):
-    world.config = _fake_vllm_config(data_parallel_size=2, is_moe=True)
-    world.config.max_concurrent_batches = 3
-
-    code, _ = _main(tmp_path)
-
-    assert code == 0
-    assert world.timing_at_build == launcher._Timing("auto", True, None, None)
-    lines = capsys.readouterr().err.splitlines()
-    assert any(
-        line.startswith("[vllmbench] WARNING: --data-parallel-size 2 with 3 concurrent batches") for line in lines
-    )
-
-
-def test_a_run_of_several_ranks_merges_every_rank_file(tmp_path, world):
-    world.config = _fake_vllm_config(data_parallel_size=2, is_moe=True)
-
-    code, output = _main(tmp_path)
-
-    assert code == 0
-    assert _names(output.parent) == [
-        "benchmark.json",
-        "benchmark_dp1.json",
-        "benchmark_merged.json",
-        "benchmark_merged_worker_probe.json",
-    ]
-    merged = json.loads((output.parent / "benchmark_merged.json").read_text())
-    assert merged["dp"] == {"ranks": [0, 1], "source_ranks": [0, 1], "managed_size": 2, "global_size": 2}
-    assert merged["rank_files"] == [str(output), str(output.parent / "benchmark_dp1.json")]
-    assert [row["point"]["dp_rank"] for row in merged["results"]] == [0, 1]
-    assert merged["iteration_groups"][0]["wall_time"] == 0.02
-    sidecar = json.loads((output.parent / "benchmark_merged_worker_probe.json").read_text())
-    assert sorted(sidecar["ranks"]) == ["0", "1"]
-
-
-def _fake_gpu_timing_block(status: str, reason: str) -> dict:
-    """A FAKE ``gpu_timing`` block of a rank file whose run did not end GPU-timed."""
-    return {
-        "requested": "auto",
-        "status": status,
-        "reason": reason,
-        "source": "vllm_iteration_record",
-        "timing_scope": "model_step_cuda",
-        "clock": "cuda_event",
-        "span": "execute_model_start_to_sample_tokens_return",
-    }
-
-
-@pytest.mark.parametrize("gave_up", [0, 1], ids=["rank0_gave_gpu_timing_up", "rank1_gave_gpu_timing_up"])
-def test_ranks_that_have_no_gpu_timing_for_different_reasons_are_merged_and_the_run_exits_0(
-    tmp_path, world, capsys, gave_up
-):
-    """One rank of the launcher's group had no GPU timing, and the other gave its own up before its first step:
-    both files say ``unavailable``, each with its own reason. The launcher asked the engine for GPU timing."""
-    world.config = _fake_vllm_config(data_parallel_size=2, is_moe=True)
-    reasons = ["gate:device_type", "gate:device_type"]
-    reasons[gave_up] = f"rank {1 - gave_up}: gpu_timing_unavailable"
-    world.scheduler_payloads = [
-        {**_fake_rank_payload(rank, 2), "gpu_timing": _fake_gpu_timing_block("unavailable", reasons[rank])}
-        for rank in range(2)
-    ]
-
-    code, output = _main(tmp_path)
-
-    assert code == 0
-    assert _names(output.parent) == [
-        "benchmark.json",
-        "benchmark_dp1.json",
-        "benchmark_merged.json",
-        "benchmark_merged_worker_probe.json",
-    ]
-    merged_text = (output.parent / "benchmark_merged.json").read_text()
-    merged = json.loads(merged_text)
-    assert (merged["status"], merged["valid"]) == ("complete", True)
-    assert merged["dp"]["source_ranks"] == [0, 1]
-    # The block of the first rank; every rank file keeps its own.
-    assert merged["gpu_timing"] == _fake_gpu_timing_block("unavailable", reasons[0])
-    for rank, name in enumerate(["benchmark.json", "benchmark_dp1.json"]):
-        on_disk = json.loads((output.parent / name).read_text())
-        assert on_disk["gpu_timing"] == _fake_gpu_timing_block("unavailable", reasons[rank])
-    # The merged file is on the host clock.
-    assert '"gpu_time"' not in merged_text
-    assert "measured_gpu_iteration_seconds" not in merged["timing"]
-    assert merged["iteration_groups"][0]["wall_time"] == 0.02
-    # What the launcher decided before the engine was built stands beside what the run did.
-    assert merged["launcher"]["timing"] == {"requested": "auto", "enabled": True, "reason": None}
-    assert capsys.readouterr().err.splitlines()[-1] == (
-        f"[vllmbench] complete: wrote {output.parent / 'benchmark_merged.json'}"
-    )
-
-
-def _docstring_section(title: str) -> str:
-    """The section of the launcher's module docstring under ``title``, as one line."""
-    lines = launcher.__doc__.splitlines()
-    body = []
-    for line in lines[lines.index(title) + 1 :]:
-        if line and not line.startswith(" "):
-            break
-        body.append(line.strip())
-    return " ".join(part for part in body if part)
-
-
-@pytest.mark.parametrize("gave_up", [0, 1], ids=["rank0_gave_gpu_timing_up", "rank1_gave_gpu_timing_up"])
-def test_the_docstring_names_the_fields_of_the_launchers_decision_and_of_what_a_rank_did(tmp_path, world, gave_up):
-    """The section "Timing source" of the module docstring sends a reader to ``timing`` of the ``launcher``
-    entry for what the launcher decided and to ``gpu_timing`` for what a rank did, and says where the two part:
-    at a rank that gave GPU timing up for its group. The section is held to those names, not to its wording,
-    and the files of such a run are held to the section: each carries both fields, and they say different
-    things."""
-    section = _docstring_section("Timing source")
-    for name in (
-        f"``timing`` of the ``{artifact.LAUNCHER_KEY}`` entry",
-        f"``{artifact.GPU_TIMING_KEY}``",
-        f"``{artifact.GPU_TIMING_UNAVAILABLE}``",
-    ):
-        assert name in section, name
-
-    world.config = _fake_vllm_config(data_parallel_size=2, is_moe=True)
-    reasons = ["gate:collect_stats", "gate:collect_stats"]
-    reasons[gave_up] = f"rank {1 - gave_up}: gpu_timing_unavailable"
-    world.scheduler_payloads = [
-        {**_fake_rank_payload(rank, 2), "gpu_timing": _fake_gpu_timing_block("unavailable", reasons[rank])}
-        for rank in range(2)
-    ]
-
-    code, output = _main(tmp_path)
-
-    assert code == 0
-    # The launcher asked the engine for GPU timing, and its entry says so in every file of the run.
-    assert world.timing_at_build == launcher._Timing("auto", True, None, None)
-    files = ["benchmark.json", "benchmark_dp1.json", "benchmark_merged.json"]
-    for name in files:
-        data = json.loads((output.parent / name).read_text())
-        assert data[artifact.LAUNCHER_KEY]["timing"] == {"requested": "auto", "enabled": True, "reason": None}, name
-        assert data[artifact.GPU_TIMING_KEY]["status"] == artifact.GPU_TIMING_UNAVAILABLE, name
-    # The file of the rank that gave GPU timing up names its peer.
-    gave_up_file = json.loads((output.parent / files[gave_up]).read_text())
-    assert gave_up_file[artifact.GPU_TIMING_KEY]["reason"] == f"rank {1 - gave_up}: gpu_timing_unavailable"
-
-
-@pytest.mark.parametrize("invalid_rank", [0, 1])
-def test_rank_files_that_differ_in_their_gpu_timing_status_fail_the_run(tmp_path, world, capsys, invalid_rank):
-    """One clock for the ranks of a merge: ``invalid`` beside ``unavailable`` is refused, and no merged file is
-    written."""
-    world.config = _fake_vllm_config(data_parallel_size=2, is_moe=True)
-    blocks = [_fake_gpu_timing_block("unavailable", "gate:device_type") for _ in range(2)]
-    blocks[invalid_rank] = _fake_gpu_timing_block("invalid", f"rank {1 - invalid_rank}: gpu_timing_unavailable")
-    world.scheduler_payloads = [{**_fake_rank_payload(rank, 2), "gpu_timing": blocks[rank]} for rank in range(2)]
-
-    code, output = _main(tmp_path)
-
-    assert code == 65
-    assert _names(output.parent) == ["benchmark.json", "benchmark_dp1.json"]
-    for rank, name in enumerate(["benchmark.json", "benchmark_dp1.json"]):
-        assert json.loads((output.parent / name).read_text()) == world.scheduler_payloads[rank]
-    error = capsys.readouterr().err
-    assert "[vllmbench] FAILED: benchmark_failed: Self-benchmark GPU timing status mismatch at" in error
-
-
-def test_the_host_clock_run_asks_the_engine_for_no_iteration_details(tmp_path, world, capsys):
-    world.engine_args = _fake_engine_args(enable_logging_iteration_details=True)
-
-    code, output = _main(tmp_path, "--benchmark-timing-source", "host")
-
-    assert code == 0
-    assert world.engine_args.enable_logging_iteration_details is False
-    assert world.benchmark_config["timing_source"] == "host"
-    assert world.timing_at_build == launcher._Timing("host", False, "disabled_by_flag", None)
-    merged = json.loads((output.parent / "benchmark_merged.json").read_text())
-    assert merged["launcher"]["timing"] == {"requested": "host", "enabled": False, "reason": "disabled_by_flag"}
-    assert merged["launcher"]["engine"]["iteration_details"] is False
-    assert "[vllmbench] timing source: the host clock (disabled_by_flag)" in capsys.readouterr().err
-
-
-def test_an_older_vllm_runs_on_the_host_clock_and_the_reason_is_recorded(tmp_path, world, capsys):
-    world.version = "0.34.0"
-
-    code, output = _main(tmp_path)
-
-    assert code == 0
-    assert world.engine_args.enable_logging_iteration_details is False
-    assert world.benchmark_config["timing_source"] == "auto"
-    merged = json.loads((output.parent / "benchmark_merged.json").read_text())
-    assert merged["launcher"]["timing"] == {
-        "requested": "auto",
-        "enabled": False,
-        "reason": "vllm_version_below_0.35.0",
-    }
-    # 0.34.0 is a release the benchmark ran on, on this clock.
-    assert merged["launcher"]["vllm_version_tested"] is True
-    error = capsys.readouterr().err
-    assert "is not a tested version" not in error
-    assert "[vllmbench] timing source: the host clock (vllm_version_below_0.35.0)" in error
-
-
-@pytest.mark.parametrize("version", ["0.33.0", "0.36.0"])
-def test_a_release_the_benchmark_was_not_run_on_goes_on_with_a_line_and_is_recorded_in_every_file(
-    tmp_path, world, capsys, version
-):
-    world.version = version
-
-    code, output = _main(tmp_path)
-
-    assert code == 0
-    for name in ("benchmark.json", "benchmark_merged.json"):
-        entry = json.loads((output.parent / name).read_text())["launcher"]
-        assert (entry["vllm_version"], entry["vllm_version_tested"]) == (version, False)
-        assert entry["tested_versions"] == ["0.34.0", "0.35.0"]
-    line = f"[vllmbench] vLLM {version} is not a tested version (tested: 0.34.0, 0.35.0); the run goes on"
-    assert capsys.readouterr().err.splitlines().count(line) == 1
-
-
-def test_a_config_whose_gate_is_off_runs_on_the_host_clock_and_the_engine_flag_is_taken_back(tmp_path, world, capsys):
-    world.config = _fake_vllm_config(gate=False, device_type="cpu")
-
-    code, output = _main(tmp_path)
-
-    assert code == 0
-    # Asked for on the engine arguments, before the config existed, and switched off on the config vLLM built.
-    assert world.engine_args.enable_logging_iteration_details is True
-    assert world.config.observability_config.enable_logging_iteration_details is False
-    assert world.timing_at_build == launcher._Timing("auto", False, "gate:device_type", None)
-    merged = json.loads((output.parent / "benchmark_merged.json").read_text())
-    assert merged["launcher"]["timing"] == {"requested": "auto", "enabled": False, "reason": "gate:device_type"}
-    assert merged["launcher"]["engine"]["iteration_details"] is False
-    assert "[vllmbench] timing source: the host clock (gate:device_type)" in capsys.readouterr().err
-    # The scheduler decides again in EngineCore, on the config the launcher handed over, and writes its reason
-    # into the rank file as ``gpu_timing.reason``: it names the condition the launcher named, not the option
-    # the launcher switched off.
-    schedulers = timing.decide_timing_source(
-        "auto", world.version, collect_stats=True, **timing.gate_facts(world.config)
-    )
-    assert timing.gpu_timing_block(schedulers)["reason"] == merged["launcher"]["timing"]["reason"]
-
-
-@pytest.mark.parametrize(
-    ("version", "config", "reason"),
-    [
-        ("0.34.0", _fake_vllm_config(), "rejected: gpu_timing_unavailable:vllm_version_below_0.35.0"),
-        (
-            "0.35.0",
-            _fake_vllm_config(gate=False, device_type="cpu"),
-            "rejected: gpu_timing_unavailable:gate:device_type",
-        ),
-    ],
-)
-def test_required_gpu_timing_that_cannot_be_had_is_refused_before_the_engine_is_built(
-    tmp_path, world, capsys, version, config, reason
-):
-    world.version, world.config = version, config
-
-    code, output = _main(tmp_path, "--benchmark-timing-source", "cuda-event")
-
-    assert code == 64
-    assert "build_engine" not in world.calls
-    assert _names(output.parent) == ["benchmark.json"]
-    failed = json.loads(output.read_text())
-    assert (failed["status"], failed["error"]) == ("failed", reason)
-    assert f"[vllmbench] FAILED: {reason}" in capsys.readouterr().err
-
-
-def test_required_gpu_timing_fails_the_run_when_the_rank_files_have_none(tmp_path, world, capsys):
-    """The FAKE scheduler's files carry no ``gpu_timing`` block although the launcher asked for CUDA events."""
-    code, output = _main(tmp_path, "--benchmark-timing-source", "cuda-event")
-
-    assert code == 65
-    assert _names(output.parent) == ["benchmark.json"]
-    assert json.loads(output.read_text()) == _fake_rank_payload(0, 1)
-    error = capsys.readouterr().err
-    assert "[vllmbench] FAILED: benchmark_failed: Self-benchmark results at" in error
-    assert "carry no complete GPU timing although CUDA-event timing was required" in error
-    assert world.engine.shutdown_calls == [15.0]
-
-
-def test_a_partial_run_writes_the_merged_file_and_exits_66(tmp_path, world, capsys):
-    world.scheduler = "partial"
-
-    code, output = _main(tmp_path)
-
-    assert code == 66
-    assert _names(output.parent) == ["benchmark.json", "benchmark_merged.json", "benchmark_merged_worker_probe.json"]
-    merged = json.loads((output.parent / "benchmark_merged.json").read_text())
-    assert (merged["status"], merged["valid"], merged["stop_reason"]) == ("partial", False, "timeout")
-    last = capsys.readouterr().err.splitlines()[-1]
-    assert last.startswith("[vllmbench] PARTIAL: the soft deadline ended the run (coverage ")
-
-
-def test_the_schedulers_failed_artifact_is_kept_and_the_run_exits_65(tmp_path, world, capsys):
-    world.scheduler = "failed"
-
-    code, output = _main(tmp_path)
-
-    assert code == 65
-    assert _names(output.parent) == ["benchmark.json"]
-    assert json.loads(output.read_text()) == _fake_rank_payload(0, 1, status="failed")
-    lines = capsys.readouterr().err.splitlines()
-    assert any(
-        line.startswith("[vllmbench] FAILED: benchmark_failed: Self-benchmark produced incomplete results at")
-        and "status='failed'" in line
-        # The scheduler's own reason is in the launcher's line.
-        and "error='benchmark_id=1: benchmark point failed: measured_decode_context_mismatch'" in line
-        for line in lines
-    )
-    assert f"[vllmbench] kept, not replaced by a failed artifact of the launcher: {output}" in lines
-    assert world.engine.rpc_calls == []
-    assert world.engine.shutdown_calls == [15.0]
-
-
-def test_an_engine_that_dies_leaves_the_launchers_failed_artifact_for_every_rank(tmp_path, world, capsys):
-    world.config = _fake_vllm_config(data_parallel_size=2, is_moe=True)
-    world.scheduler = None
-    world.engine_dead = True
-
-    code, output = _main(tmp_path)
-
-    assert code == 65
-    assert _names(output.parent) == ["benchmark.json", "benchmark_dp1.json"]
-    for rank, name in enumerate(["benchmark.json", "benchmark_dp1.json"]):
-        failed = json.loads((output.parent / name).read_text())
-        assert (failed["status"], failed["valid"]) == ("failed", False)
-        assert failed["dp"] == {"rank": rank, "size": 2}
-        assert failed["config"]["mode"] == "decode"
-        assert failed["error"].startswith(
-            "engine_failed: The engine ended before the self-benchmark published its results: vLLM reports the "
-            "engine as dead. Missing: "
-        )
-        assert failed["producer"]["written_by"] == "launcher"
-        assert failed["producer"]["vllm_version"] == "0.35.0"
-        assert failed["producer"]["timing"] == {"requested": "auto", "enabled": True, "reason": None}
-        # The launch has its own run id: the scheduler's never reached a file.
-        assert failed["run_id"] != "scheduler-run" and len(failed["run_id"]) == 32
-    lines = capsys.readouterr().err.splitlines()
-    assert sum(line.startswith("[vllmbench] FAILED: engine_failed: ") for line in lines) == 1
-    assert world.engine.shutdown_calls == [15.0]
-
-
-def test_a_rank_file_that_is_missing_for_one_rank_only_is_written_and_the_other_is_kept(tmp_path, world):
-    world.config = _fake_vllm_config(data_parallel_size=2, is_moe=True)
-    world.scheduler_payloads = [_fake_rank_payload(0, 2)]
-    world.engine_dead = True
-
-    code, output = _main(tmp_path)
-
-    assert code == 65
-    assert json.loads(output.read_text()) == _fake_rank_payload(0, 2)
-    assert json.loads((output.parent / "benchmark_dp1.json").read_text())["producer"]["written_by"] == "launcher"
-
-
-def test_the_reason_of_a_rank_that_failed_is_in_the_launchers_line_when_the_engine_ended(tmp_path, world, capsys):
-    """Data-parallel ranks: the scheduler of rank 1 aborted and wrote its failed file, and vLLM ended the engine
-    before rank 0 wrote one. The launcher's line and its failed artifact for rank 0 name what rank 1 recorded."""
-    world.config = _fake_vllm_config(data_parallel_size=2, is_moe=True)
-    failed_rank = _fake_rank_payload(1, 2, status="failed")
-    failed_rank["error"] = "gpu_timing_invalid:flush_steps_exhausted"
-    world.scheduler_payloads = [None, failed_rank]
-    world.engine_dead = True
-
-    code, output = _main(tmp_path)
-
-    assert code == 65
-    reason = (
-        "engine_failed: The engine ended before the self-benchmark published its results: vLLM reports the engine "
-        f"as dead. Missing: [PosixPath('{output}')]. Failed rank files: benchmark_dp1.json: "
-        "gpu_timing_invalid:flush_steps_exhausted"
-    )
-    assert f"[vllmbench] FAILED: {reason}" in capsys.readouterr().err.splitlines()
-    written = json.loads(output.read_text())
-    assert (written["producer"]["written_by"], written["error"]) == ("launcher", reason)
-    # The scheduler's own file is kept as it is.
-    assert json.loads((output.parent / "benchmark_dp1.json").read_text()) == failed_rank
-
-
-@pytest.mark.parametrize(
-    "text",
-    ["[]", "null"],
-    ids=["a-list", "null"],
-)
-def test_a_rank_file_that_is_no_json_object_is_a_failed_run_not_an_internal_error(tmp_path, world, capsys, text):
-    world.scheduler_payloads = [text]
-
-    code, output = _main(tmp_path)
-
-    assert code == 65
-    assert _names(output.parent) == ["benchmark.json"]
-    assert output.read_text() == text
-    error = capsys.readouterr().err
-    assert "[vllmbench] FAILED: benchmark_failed: Self-benchmark results at " in error
-    # The launcher's own check found it: there is no cause to show.
-    assert "Traceback (most recent call last)" not in error
-    assert f"[vllmbench] kept, not replaced by a failed artifact of the launcher: {output}" in error.splitlines()
-    assert world.engine.shutdown_calls == [15.0]
-
-
-def test_a_write_error_at_the_merged_file_leaves_the_rank_file_with_the_entry_and_exits_65(tmp_path, world, capsys):
-    """The run was accepted, and the merged file cannot be written: its temporary path is a directory. The rank
-    file was written back with the launcher's entry before that, so the launcher says that it kept the file,
-    not that the file is as the scheduler left it."""
-    output = tmp_path / "results" / "benchmark.json"
-    (output.parent / "benchmark_merged.json.tmp").mkdir(parents=True)
-
-    code, _ = _main(tmp_path)
-
-    assert code == 65
-    assert _names(output.parent) == ["benchmark.json", "benchmark_merged.json.tmp"]
-    on_disk = json.loads(output.read_text())
-    assert on_disk.pop("launcher")["engine"]["distributed_executor_backend"] == "mp"
-    assert on_disk == _fake_rank_payload(0, 1)
-    lines = capsys.readouterr().err.splitlines()
-    assert any(line.startswith("[vllmbench] FAILED: benchmark_failed: [Errno 21] Is a directory") for line in lines)
-    assert f"[vllmbench] kept, not replaced by a failed artifact of the launcher: {output}" in lines
-    assert not any("left as it was" in line for line in lines)
-    assert world.engine.shutdown_calls == [15.0]
-
-
-def _with_huge_elapsed_time() -> str:
-    payload = _fake_rank_payload(0, 1)
-    # JSON keeps an integer of any size; no float holds this one.
-    payload["timing"]["benchmark_elapsed_seconds"] = 10**400
-    return json.dumps(payload)
-
-
-@pytest.mark.parametrize(
-    ("text", "cause"),
-    [
-        (json.dumps({**_fake_rank_payload(0, 1), "dp": None}), "AttributeError"),
-        (_with_huge_elapsed_time(), "OverflowError"),
-    ],
-    ids=["no-dp-block", "an-integer-no-float-holds"],
-)
-def test_a_rank_file_of_another_form_is_a_failed_run_with_the_traceback_of_what_it_broke(
-    tmp_path, world, capsys, text, cause
-):
-    """An exception of the validation or the merge code itself: a failed run, exit code 65, and the traceback
-    on stderr, because a mistake in that code would raise the same and only the traceback tells the two apart."""
-    world.scheduler_payloads = [text]
-
-    code, output = _main(tmp_path)
-
-    assert code == 65
-    assert _names(output.parent) == ["benchmark.json"]
-    assert output.read_text() == text
-    error = capsys.readouterr().err
-    lines = error.splitlines()
-    failed = [line for line in lines if line.startswith("[vllmbench] FAILED: ")]
-    assert len(failed) == 1
-    assert failed[0].startswith("[vllmbench] FAILED: benchmark_failed: Self-benchmark results at ")
-    assert f"do not have the form of a rank artifact: {cause}: " in failed[0]
-    # Both tracebacks, the cause first, and before the outcome line.
-    assert error.count("Traceback (most recent call last)") == 2
-    assert "The above exception was the direct cause of the following exception:" in error
-    assert any(line.startswith(f"{cause}: ") for line in lines)
-    assert any(line.startswith("vllmbench_artifact.BenchmarkMalformedError: ") for line in lines)
-    assert error.index("Traceback (most recent call last)") < error.index("[vllmbench] FAILED: ")
-    assert f"[vllmbench] kept, not replaced by a failed artifact of the launcher: {output}" in lines
-    written = _names(output.parent)
-    assert "benchmark_merged.json" not in written
-    assert world.engine.shutdown_calls == [15.0]
-
-
-def test_a_result_path_that_cannot_be_cleared_is_refused_before_the_engine_is_built(tmp_path, world, capsys):
-    """A directory where the merged file goes: nothing the launcher could write its result to."""
-    output = tmp_path / "results" / "benchmark.json"
-    (output.parent / "benchmark_merged.json").mkdir(parents=True)
-
-    code, _ = _main(tmp_path)
-
-    assert code == 64
-    assert "build_engine" not in world.calls
-    error = capsys.readouterr().err
-    assert "[vllmbench] FAILED: rejected: a result file of an earlier run cannot be deleted: " in error
-    assert "Traceback (most recent call last)" not in error
-    failed = json.loads(output.read_text())
-    assert (failed["status"], failed["producer"]["written_by"]) == ("failed", "launcher")
-    assert (output.parent / "benchmark_merged.json").is_dir()
-
-
-@pytest.mark.parametrize(
-    ("error", "code", "reason"),
-    [
-        (
-            launcher._Failed("engine_failed: the engine build raised RuntimeError: Engine core initialization failed"),
-            65,
-            "engine_failed: the engine build raised RuntimeError: Engine core initialization failed",
-        ),
-        (
-            launcher._Failed("rejected: vLLM raised ValueError while building the engine: no"),
-            64,
-            "rejected: vLLM raised",
-        ),
-        (KeyError("surprise"), 70, "internal_error: KeyError: 'surprise'"),
-    ],
-)
-def test_a_failed_engine_build_leaves_a_failed_artifact(tmp_path, world, capsys, error, code, reason):
-    world.build_error = error
-
-    got, output = _main(tmp_path)
-
-    assert got == code
-    assert _names(output.parent) == ["benchmark.json"]
-    failed = json.loads(output.read_text())
-    assert failed["status"] == "failed"
-    assert failed["error"].startswith(reason)
-    assert f"[vllmbench] wrote the failed artifact {output}" in capsys.readouterr().err.splitlines()
-
-
-@pytest.mark.parametrize(
-    ("flags", "reason"),
-    [
-        (["--benchmark-timeout", "0"], "rejected: --benchmark-timeout must be positive"),
-        (
-            ["--benchmark-power-window-s", "2"],
-            "rejected: --benchmark-power-window-s is not supported: this producer measures no power.",
-        ),
-    ],
-)
-def test_a_refused_flag_leaves_a_failed_artifact_and_reaches_no_vllm(tmp_path, world, capsys, flags, reason):
-    code, output = _main(tmp_path, *flags)
-
-    assert code == 64
-    assert world.calls == []
-    assert _names(output.parent) == ["benchmark.json"]
-    failed = json.loads(output.read_text())
-    assert failed["status"] == "failed"
-    assert failed["error"].startswith(reason)
-    assert failed["config"]["mode"] == "decode"
-    assert failed["producer"] == {"name": "aisim_vllmbench", "artifact_format": 1, "written_by": "launcher"}
-    assert f"[vllmbench] FAILED: {failed['error']}" in capsys.readouterr().err.splitlines()
-
-
-@pytest.mark.parametrize(
-    ("change", "reason"),
-    [
-        (
-            {"speculative_config": SimpleNamespace()},
-            "rejected: decode self-benchmarking does not yet support speculative",
-        ),
-        ({"pipeline_parallel_size": 2}, "rejected: decode self-benchmarking does not yet support pipeline"),
-        ({"data_parallel_size": 2}, "rejected: --benchmark-mode cannot be combined with --data-parallel-size 2"),
-    ],
-)
-def test_a_setup_the_benchmark_does_not_cover_is_refused_before_the_engine_is_built(tmp_path, world, change, reason):
-    world.config = _fake_vllm_config(**change)
-
-    code, output = _main(tmp_path)
-
-    assert code == 64
-    assert "build_engine" not in world.calls
-    assert json.loads(output.read_text())["error"].startswith(reason)
-    # Refused before the number of ranks was taken over: one file, at the output path.
-    assert _names(output.parent) == ["benchmark.json"]
-
-
-def test_a_vllm_below_the_floor_is_refused(tmp_path, world):
-    world.version = "0.32.0"
-
-    code, output = _main(tmp_path)
-
-    assert code == 64
-    assert world.calls == []
-    assert json.loads(output.read_text())["error"] == (
-        "rejected: vLLM 0.32.0 is older than 0.33.0, the oldest release the benchmark supports"
-    )
-
-
-def test_a_scheduler_class_that_is_not_the_benchmarks_is_refused(tmp_path, world):
-    world.engine_args = _fake_engine_args(scheduler_cls="vllm.v1.core.sched.scheduler.Scheduler")
-
-    code, output = _main(tmp_path)
-
-    assert code == 64
-    assert "create_engine_config" not in world.calls
-    assert json.loads(output.read_text())["error"].startswith("rejected: --benchmark-mode requires VllmBenchScheduler")
-
-
-def test_the_result_files_of_an_earlier_run_are_deleted_before_the_engine_is_built(tmp_path, world, capsys):
-    output = tmp_path / "results" / "benchmark.json"
-    output.parent.mkdir()
-    stale = [output, output.parent / "benchmark_merged.json", output.parent / "benchmark_merged_worker_probe.json"]
-    for path in stale:
-        path.write_text('{"run_id": "earlier"}')
-    others = [output.parent / "benchmark_dp1.json", output.parent / "benchmark-points.json"]
-    for path in others:
-        path.write_text('{"run_id": "not this launcher"}')
-
-    code, _ = _main(tmp_path)
-
-    assert code == 0
-    assert json.loads(output.read_text())["run_id"] == "scheduler-run"
-    assert json.loads((output.parent / "benchmark_merged.json").read_text())["run_id"] == "scheduler-run"
-    assert all(json.loads(path.read_text())["run_id"] == "not this launcher" for path in others)
-    assert "[vllmbench] deleted the result files of an earlier run: " in capsys.readouterr().err
-
-
-def test_a_refused_launch_does_not_replace_the_result_of_an_earlier_run(tmp_path, world, capsys):
-    output = tmp_path / "results" / "benchmark.json"
-    output.parent.mkdir()
-    output.write_text('{"run_id": "earlier", "status": "complete"}')
-
-    code, _ = _main(tmp_path, "--benchmark-timeout", "0")
-
-    assert code == 64
-    assert json.loads(output.read_text()) == {"run_id": "earlier", "status": "complete"}
-    lines = capsys.readouterr().err.splitlines()
-    assert "[vllmbench] FAILED: rejected: --benchmark-timeout must be positive" in lines
-    assert f"[vllmbench] kept, not replaced by a failed artifact of the launcher: {output}" in lines
-
-
-def test_an_output_path_that_names_no_file_is_refused_without_an_artifact(tmp_path, world, capsys):
-    code = launcher.main(["--benchmark-mode", "decode", "--benchmark-output-path", f"{tmp_path}/results/"])
-
-    assert code == 64
-    assert world.calls == []
-    assert _names(tmp_path) == []
-    error = capsys.readouterr().err
-    assert "[vllmbench] FAILED: rejected: --benchmark-output-path" in error
-    assert "no result file was written: the output path names no file" in error
-
-
-def test_a_points_file_under_the_name_of_a_result_file_is_refused_and_kept(tmp_path, world, capsys):
-    pytest.importorskip("pydantic")
-    path, points = write_benchmark_points(tmp_path)
-    output = tmp_path / "benchmark.json"
-    path.rename(output)
-
-    code = launcher.main(
-        ["--benchmark-mode", "agg", "--benchmark-output-path", str(output), "--benchmark-points-file", str(output)]
-    )
-
-    assert code == 64
-    assert world.calls == []
-    assert json.loads(output.read_text()) == points
-    assert "no result file was written or deleted: one of them is an input file of the run" in capsys.readouterr().err
-
-
-def test_a_stop_while_waiting_is_recorded_and_the_engine_is_shut_down(tmp_path, world, capsys):
-    world.scheduler = None
-    world.signal_during_wait = signal.SIGTERM
-
-    started = time.monotonic()
-    code, output = _main(tmp_path)
-
-    assert code == 65
-    assert time.monotonic() - started < 30
-    failed = json.loads(output.read_text())
-    assert failed["error"] == "stopped: signal SIGTERM"
-    assert world.engine.shutdown_calls == [15.0]
-    assert "[vllmbench] FAILED: stopped: signal SIGTERM" in capsys.readouterr().err.splitlines()
-    # From the final write on the launcher ignores the signal, where the handler is still its own.
-    assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
-
-
-def test_a_stop_after_the_merged_file_changes_nothing(tmp_path, world, capsys, monkeypatch):
-    real_attach = artifact.attach_engine_resolved
-
-    async def attach_then_signal(merged, engine, **kwargs):
-        # The gate sends SIGTERM once it has accepted the files; here it arrives during the probe.
-        signal.raise_signal(signal.SIGTERM)
-        await real_attach(merged, engine, **kwargs)
-
-    monkeypatch.setattr(artifact, "attach_engine_resolved", attach_then_signal)
-
-    code, output = _main(tmp_path)
-
-    assert code == 0
-    assert _names(output.parent) == ["benchmark.json", "benchmark_merged.json", "benchmark_merged_worker_probe.json"]
-    lines = capsys.readouterr().err.splitlines()
-    assert "[vllmbench] signal SIGTERM arrived after the merged file was written and changes nothing" in lines
-    assert lines[-1].startswith("[vllmbench] complete: wrote ")
-
-
-def test_a_failed_engine_shutdown_is_said_and_a_complete_run_stays_complete(tmp_path, world, capsys, monkeypatch):
-    def refuse(self, timeout=None):
-        raise RuntimeError("EngineCore did not exit")
-
-    monkeypatch.setattr(_FakeEngine, "shutdown", refuse)
-
-    code, output = _main(tmp_path)
-
-    assert code == 0
-    assert "[vllmbench] the engine shutdown failed: RuntimeError: EngineCore did not exit" in capsys.readouterr().err
-    assert json.loads((output.parent / "benchmark_merged.json").read_text())["status"] == "complete"
-
-
-def test_a_shutdown_that_takes_no_timeout_is_called_without_one(tmp_path, world, monkeypatch):
-    calls = []
-
-    def old_shutdown(self):
-        calls.append("shutdown()")
-
-    monkeypatch.setattr(_FakeEngine, "shutdown", old_shutdown)
-
-    code, _ = _main(tmp_path)
-
-    assert code == 0
-    assert calls == ["shutdown()"]
-
-
-def test_the_engine_gets_the_shutdown_window_the_config_names_and_is_told_to_abort(
-    tmp_path, world, monkeypatch, capsys
-):
-    """``--shutdown-timeout 42``: vLLM would drain at a shutdown, which for this engine means that the sweep runs
-    on after a stop. EngineCore is built with 0, vLLM's abort mode, and the 42 seconds stay the time its
-    processes get to exit."""
-    world.config.shutdown_timeout = 42
-    build, at_build = launcher._build_engine, []
-
-    def build_and_note(vllm_config, decided):
-        at_build.append(vllm_config.shutdown_timeout)
-        return build(vllm_config, decided)
-
-    monkeypatch.setattr(launcher, "_build_engine", build_and_note)
-
-    code, _ = _main(tmp_path)
-
-    assert code == 0
-    assert at_build == [0]
-    assert world.engine.shutdown_calls == [42.0]
-    assert (
-        "[vllmbench] --shutdown-timeout 42: the engine has no request to drain, so EngineCore is told to abort at "
-        "a shutdown; its processes get 42 s to exit"
-    ) in capsys.readouterr().err.splitlines()
-
-
-def test_a_command_without_a_shutdown_timeout_says_nothing_about_it(tmp_path, world, capsys):
-    code, _ = _main(tmp_path)
-
-    assert code == 0
-    assert world.config.shutdown_timeout == 0
-    assert world.engine.shutdown_calls == [15.0]
-    assert "--shutdown-timeout" not in capsys.readouterr().err
-
-
-def test_a_stop_before_the_engine_config_exists_shuts_no_engine_down(tmp_path, world, capsys):
-    """Refused before vLLM built a config: no engine, and nothing asks for a shutdown window."""
-    code, _ = _main(tmp_path, "--benchmark-timeout", "0")
-
-    assert code == 64
-    assert world.engine is None
-    assert "the engine shutdown failed" not in capsys.readouterr().err
-
-
-def test_a_scheduler_that_refused_to_start_is_named_in_the_engine_build_failure(tmp_path, world, monkeypatch, capsys):
-    """The scheduler of rank 1 failed when EngineCore built it and left its failed rank file; vLLM then says only
-    that the engine did not start. The launcher's line and its failed artifact for rank 0 name what rank 1
-    recorded."""
-    world.config = _fake_vllm_config(data_parallel_size=2, is_moe=True)
-    failed_rank = _fake_rank_payload(1, 2, status="failed")
-    failed_rank["error"] = "gpu_timing_unavailable:gate:collect_stats"
-    vllm_text = (
-        "engine_failed: the engine build raised RuntimeError: Engine core initialization failed. See root cause "
-        "above. Failed core proc(s): {}"
-    )
-
-    def build_that_fails(vllm_config, decided):
-        benchmark_config = get_benchmark_config(vllm_config.additional_config)
-        _, rank_paths, _ = artifact.benchmark_output_paths(benchmark_config, vllm_config)
-        rank_paths[1].write_text(json.dumps(failed_rank))
-        raise launcher._Failed(vllm_text)
-
-    monkeypatch.setattr(launcher, "_build_engine", build_that_fails)
-
-    code, output = _main(tmp_path)
-
-    assert code == 65
-    reason = f"{vllm_text}. Failed rank files: benchmark_dp1.json: gpu_timing_unavailable:gate:collect_stats"
-    lines = capsys.readouterr().err.splitlines()
-    assert f"[vllmbench] FAILED: {reason}" in lines
-    written = json.loads(output.read_text())
-    assert (written["producer"]["written_by"], written["error"]) == ("launcher", reason)
-    # The scheduler's own file is kept as it is.
-    assert json.loads((output.parent / "benchmark_dp1.json").read_text()) == failed_rank
-    assert (
-        f"[vllmbench] kept, not replaced by a failed artifact of the launcher: {output.parent / 'benchmark_dp1.json'}"
-    ) in lines
-
-
-def test_a_start_without_vllm_is_an_internal_error_with_a_failed_artifact(
-    tmp_path, no_final_wait, own_signal_handlers, monkeypatch, capsys
-):
-    def no_vllm():
-        raise ImportError("No module named 'vllm'")
-
-    monkeypatch.setattr(launcher, "_vllm_version", no_vllm)
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    for name in ("VLLM_NO_USAGE_STATS", "VLLM_WORKER_MULTIPROC_METHOD", "PYTHONPATH"):
-        monkeypatch.setenv(name, os.environ.get(name, ""))
-
-    code, output = _main(tmp_path)
-
-    assert code == 70
-    assert json.loads(output.read_text())["error"] == "internal_error: ImportError: No module named 'vllm'"
-    error = capsys.readouterr().err
-    assert "Traceback (most recent call last)" in error
-    assert "[vllmbench] FAILED: internal_error: ImportError: No module named 'vllm'" in error
+def test_the_constants_have_one_home():
+    assert launcher.REASON_RECORD_ORDER_HAZARD == "record_order_hazard"
+    assert launcher.PRODUCER["backend"] == rules.BACKEND == launcher.VllmAdapter.name
+    for worker_cls, scheduler_cls in rules.OBSERVERS.values():
+        assert launcher.SCHEDULER_CLASS_WORD in scheduler_cls and worker_cls
+    assert points_module.BENCHMARK_SCHEDULER.rpartition(".")[2] == launcher.SCHEDULER_CLASS_WORD
+    assert set(rules.CLOCK_WORDS.values()) == set(timing.TIMING_SOURCES)
+
+
+POD_FILES = sorted([*RUNTIME.glob("vllmbench_*.py"), RUNTIME / "fpm_memory_vllmbench_scheduler.py"])
+
+
+@pytest.mark.parametrize("path", POD_FILES, ids=lambda path: path.stem)
+def test_no_file_of_the_pod_names_a_retired_variable(path):
+    """The request replaced them: a row depends on the request, the command and the declared engine variables."""
+    text = path.read_text(encoding="utf-8")
+    assert not [name for name in contract.RETIRED_ENV_NAMES if re.search(rf"\b{name}\b", text)]
+    assert not re.search(r"\bDYN_[A-Z]", text)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -2405,65 +1775,203 @@ def test_a_start_without_vllm_is_an_internal_error_with_a_failed_artifact(
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def _vllm() -> None:
-    """Skip the calling test unless vLLM is installed; the name ``vllm`` being importable is not enough."""
-    require_real_vllm()
+@pytest.fixture
+def real(monkeypatch, tmp_path):
+    """Run ``preflight`` against the installed vLLM, on the host clock unless a test asks for another one."""
+    import importlib.metadata
 
-
-def _cached_model_or_skip() -> None:
-    """The config tests read the model config of ``MODEL`` from the local Hugging Face cache and never the hub."""
+    version = importlib.metadata.version("vllm") if require_real_vllm() else None
     hub = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "hub"
     if not (hub / f"models--{MODEL.replace('/', '--')}").is_dir():
         pytest.skip(f"{MODEL} is not in the local Hugging Face cache")
-
-
-@pytest.fixture
-def vllm_environment(monkeypatch):
-    """What ``_prepare`` sets in ``os.environ`` is put back, and nothing is fetched from the hub."""
-    _vllm()
-    for name in ("VLLM_NO_USAGE_STATS", "VLLM_WORKER_MULTIPROC_METHOD", "PYTHONPATH"):
-        if name in os.environ:
-            monkeypatch.setenv(name, os.environ[name])
-        else:
-            monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    numbers = iter(range(100))
+
+    def preflight(*arguments: str, clock: str = "host", request: dict | None = None):
+        import vllm
+
+        run_id = f"{next(numbers):032x}"
+        folder = tmp_path / run_id
+        folder.mkdir()
+        if request is None:
+            request = _request(folder, engine__kv_cache_dtype="auto", measurement__clock=clock)
+        request["target"]["backend_version"] = str(vllm.__version__)
+        adapter = launcher.VllmAdapter()
+        context = SimpleNamespace(
+            request=contract.read_request(request),
+            environ=dict(os.environ),
+            checks=[],
+            run_id=run_id,
+            engine_argv=["--model", MODEL, "--max-num-seqs", "8", *arguments],
+            started_at=time.monotonic(),
+        )
+        problem = adapter.request_problem(context)
+        assert problem is None, problem
+        adapter.preflight(context)
+        return adapter, adapter._vllm_config
+
+    preflight.version = version
+    return preflight
 
 
-def test_the_launchers_names_are_those_of_the_benchmarks_modules():
-    _vllm()
-    import vllmbench_points
-    import vllmbench_scheduler
+def test_vllm_builds_the_config_the_benchmark_needs(real):
+    adapter, config = real("--shutdown-timeout", "25")
+
+    assert config.scheduler_config.scheduler_cls == points_module.BENCHMARK_SCHEDULER
+    assert config.parallel_config.worker_extension_cls == points_module.BENCHMARK_WORKER_EXTENSION
+    assert config.parallel_config.distributed_executor_backend == "mp"
+    assert config.observability_config.cudagraph_metrics is True
+    assert config.observability_config.enable_logging_iteration_details is False
+    assert config.shutdown_timeout == 0
+    assert adapter._launcher["shutdown_window_seconds"] == 25.0
+    assert adapter._launcher["distributed_executor_backend"] == "mp"
+    # The config travels to EngineCore pickled, with the settings of the benchmark.
+    benchmark = points_module.get_benchmark_config(pickle.loads(pickle.dumps(config)).additional_config)
+    assert benchmark == points_module.get_benchmark_config(config.additional_config)
+    assert json.loads(json.dumps(benchmark)) == benchmark
+    assert set(json.loads(json.dumps(adapter._launcher))) == set(adapter._launcher)
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_capture_sizes_above_the_running_limit_pass_the_start_up_checks(real, tmp_path, phase):
+    """Since 0.34.0 vLLM captures the decode graph of the first larger size at the limit itself."""
+    key = {"prefill": "prefill_token_sizes", "decode": "decode_batch_sizes"}[phase]
+    request = _request(tmp_path, phase, engine__kv_cache_dtype="auto", measurement__clock="host")
+    request["engine"]["graphs"] = {"policy": "explicit", key: [1, 2, 4, 16]}
+
+    _adapter, config = real(
+        "--compilation-config", '{"cudagraph_capture_sizes":[1,2,4,16]}', "--max-num-seqs", "6", request=request
+    )
+
+    assert launcher.engine_block.graph_block(config.compilation_config)["prefill_capture_sizes"] == [1, 2, 4, 16]
+
+
+def test_the_scheduler_takes_the_settings_the_launcher_hands_over(real):
     import vllmbench_types
-    import vllmbench_worker
 
-    module, _, name = launcher.SCHEDULER_CLS.rpartition(".")
-    assert (module, name) == ("vllmbench_scheduler", launcher.SCHEDULER_CLS_NAME)
-    assert isinstance(getattr(vllmbench_scheduler, name), type)
-    for path in (launcher.BENCHMARK_WORKER_EXTENSION, launcher.GC_WORKER_EXTENSION, launcher.RANDOM_KDA_WORKER):
-        module, _, name = path.rpartition(".")
-        assert module == "vllmbench_worker"
-        assert isinstance(getattr(vllmbench_worker, name), type)
-    assert issubclass(vllmbench_worker.FpmGcWorkerExtension, vllmbench_worker.FpmBenchmarkWorkerExtension)
-    assert callable(vllmbench_worker.FpmBenchmarkWorkerExtension.fpm_engine_probe)
-    # The scheduler compares the worker class of the config with its own constant.
-    assert vllmbench_points.RANDOM_KDA_WORKER == launcher.RANDOM_KDA_WORKER
-    assert tuple(vllmbench_points.BENCHMARK_MODES) == launcher.BENCHMARK_MODES
-    assert tuple(vllmbench_types.TESTED_VERSIONS) == launcher.TESTED_VERSIONS
-    assert vllmbench_types.PRODUCER_NAME == artifact.PRODUCER_NAME
-    assert vllmbench_types.ENV_FPM_BENCHMARK_OUTPUT_PATH == launcher.ENV_OUTPUT_PATH
-    assert vllmbench_types.ENV_FPM_BENCH_COLLECT_IMBALANCED == launcher.ENV_COLLECT_IMBALANCED_OVERRIDE
-    assert vllmbench_types.benchmark_content_point_key is not artifact.benchmark_content_point_key
-    point = {"point_type": "prefill", "batch_size": 2, "total_prefill_tokens": 64, "total_kv_read_tokens": 32}
-    assert vllmbench_types.benchmark_content_point_key(point) == artifact.benchmark_content_point_key(point)
+    _adapter, config = real()
+    benchmark = points_module.get_benchmark_config(config.additional_config)
+    taken = vllmbench_types.BenchmarkConfig.from_dict(benchmark)
+    assert dataclasses.asdict(taken) == benchmark
+
+
+def test_the_settings_of_the_benchmark_are_in_none_of_vllms_cache_keys(real, tmp_path):
+    from vllm.config.utils import hash_config, replace
+
+    configs = [
+        real()[1],
+        real(request=_request(tmp_path, "prefill", engine__kv_cache_dtype="auto", measurement__clock="host"))[1],
+    ]
+    keys = {hash_config(config) for config in configs}
+    # vLLM builds the key of its FlashInfer autotune cache from a copy that ``replace`` made.
+    keys |= {hash_config(replace(config, cache_config=config.cache_config)) for config in configs}
+    without = pickle.loads(pickle.dumps(configs[0]))
+    without.additional_config = {}
+    assert keys == {hash_config(without)}
+    # A run whose GPU the command picks keeps a compiled model of its own.
+    assert len(keys | {hash_config(real("--device-ids", index)[1]) for index in ("0", "1")}) == 3
+
+
+def test_vllms_own_refusals_and_spellings(real, tmp_path):
+    with pytest.raises(launcher.Failure) as refused:
+        real("--no-such-flag-of-vllm")
+    assert refused.value.reason == "engine_refused"
+    assert refused.value.engine_message == "unrecognized arguments: --no-such-flag-of-vllm"
+    for arguments in (["--distributed_executor_backend", "uni"], ["--distributed-executor=uni"]):
+        with pytest.raises(launcher.Failure, match="--distributed-executor-backend uni is not supported"):
+            real(*arguments)
+    with pytest.raises(launcher.Failure, match="--data-parallel-rank is not supported"):
+        real("--data-parallel-size", "2", "--data-parallel-rank", "0")
+    with pytest.raises(launcher.Failure, match="data-parallel ranks of such a model as independent engines"):
+        real("--data-parallel-size", "2")
+    with pytest.raises(launcher.Failure) as missing:
+        real("--model", str(tmp_path / "no-such-model"))
+    assert missing.value.reason == "engine_refused" and missing.value.engine_message
+
+
+def test_no_replaced_flag_is_a_flag_of_vllm(real):
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    parser = FlexibleArgumentParser(add_help=False)
+    AsyncEngineArgs.add_cli_args(parser, async_args_only=False)
+    theirs = {option for action in parser._actions for option in action.option_strings}
+    assert not [option for option in theirs if option.startswith(launcher._REPLACED_FLAG_PREFIXES)]
+    # The file of --config is read before the parse, so the flag itself is not one of the parser's.
+    assert "--config" not in theirs
+
+
+def test_the_usage_context_of_vllm_serve_decides_the_default_batch_limits(real):
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.usage.usage_lib import UsageContext
+
+    ours = launcher._create_engine_config(launcher._parse_engine_args(["--model", MODEL]))
+    serve = AsyncEngineArgs(model=MODEL).create_engine_config(usage_context=UsageContext.OPENAI_API_SERVER)
+    for name in ("max_num_seqs", "max_num_batched_tokens"):
+        assert getattr(ours.scheduler_config, name) == getattr(serve.scheduler_config, name)
+
+
+@pytest.mark.parametrize("clock", ["auto", "host"])
+def test_the_engine_vllm_would_start(real, monkeypatch, clock):
+    """vLLM's own ``AsyncLLM.__init__`` runs with a FAKE in the place of the call that starts EngineCore."""
+    from vllm.v1.engine import async_llm
+    from vllm.v1.metrics.loggers import LoggingStatLogger, PerEngineStatLoggerAdapter
+
+    adapter, config = real(clock=clock)
+    details = adapter._launcher["iteration_details"]
+    if clock == "auto" and not details:
+        pytest.skip("the installed vLLM gives no GPU time on this machine")
+    started = {}
+
+    def fake_client(**kwargs):
+        started.update(kwargs)
+
+        async def get_output_async():
+            await asyncio.Event().wait()
+
+        return SimpleNamespace(
+            engine_ranks_managed=[0],
+            get_output_async=get_output_async,
+            shutdown=lambda timeout=None: started.update(timeout=timeout),
+            resources=SimpleNamespace(engine_dead=False, stop_requested=True),
+        )
+
+    monkeypatch.setattr(async_llm.EngineCoreClient, "make_async_mp_client", staticmethod(fake_client))
+    request = points_module.get_benchmark_config(config.additional_config)["request"]
+    context = SimpleNamespace(run_id="0" * 32, started_at=time.monotonic(), clock=time.monotonic, request=request)
+    session = adapter.open(context)
+    engine = session._engine
+    try:
+        # The scheduler collects stats on both clocks, and vLLM's own logger would print a line for every record.
+        assert started["vllm_config"] is config
+        # vLLM 0.34 names the argument after its stat logging.
+        assert started.get("collect_stats", started.get("log_stats")) is True
+        inner = [
+            logger
+            for each in engine.logger_manager.stat_loggers
+            if isinstance(each, PerEngineStatLoggerAdapter)
+            for logger in each.per_engine_stat_loggers.values()
+        ]
+        assert any(isinstance(logger, LoggingStatLogger) for logger in inner) is not details
+        quiet = [logger for logger in inner if type(logger).__name__ == "QuietStatLogger"]
+        assert len(quiet) == details
+        for logger in quiet:
+            logger.record(SimpleNamespace(iteration_records=[object()]), None, mm_cache_stats=None, engine_idx=0)
+            logger.log_engine_initialized()
+            logger.log()
+        # The output handler runs in the loop of the session, and the engine counts as alive.
+        session._step()
+        assert launcher._engine_failure(engine) is None
+    finally:
+        session.close()
+    assert started["timeout"] == adapter._launcher["shutdown_window_seconds"]
+    assert engine.output_handler.done() and session._loop.is_closed()
+    assert launcher._engine_failure(engine) == "vLLM reports the engine as dead"
 
 
 _RESOLVE_IN_A_SPAWNED_PROCESS = """
-import multiprocessing
-import os
-import queue as queue_module
-import sys
-import time
+import multiprocessing, os, sys
 
 
 def resolve(names, queue):
@@ -2479,561 +1987,31 @@ if __name__ == "__main__":
     sys.path.remove(sys.argv[1])
     # The launcher's own step: from here on its directory is where a spawned process looks for modules.
     launcher._make_importable(os.environ)
-    names = [
-        # Further names of the command line, for a child that cannot resolve what it is given. They come first,
-        # so that such a child fails before it imports the modules of the names that follow.
-        *sys.argv[2:],
-        launcher.SCHEDULER_CLS,
-        launcher.BENCHMARK_WORKER_EXTENSION,
-        launcher.GC_WORKER_EXTENSION,
-        launcher.RANDOM_KDA_WORKER,
-    ]
     context = multiprocessing.get_context("spawn")
     queue = context.Queue()
-    child = context.Process(target=resolve, args=(names, queue))
+    child = context.Process(target=resolve, args=(sys.argv[2:], queue))
     child.start()
-    deadline = time.monotonic() + 300
-    resolved = None
-    while resolved is None:
-        try:
-            resolved = queue.get(timeout=0.5)
-        except queue_module.Empty:
-            if child.exitcode is not None:
-                # The child has ended. An answer it sent before is in the pipe by now; without one it could not
-                # import or resolve, and its traceback is on the standard error it shares with this program.
-                try:
-                    resolved = queue.get(timeout=0.5)
-                except queue_module.Empty:
-                    sys.exit(f"the spawned process ended with status {child.exitcode} and resolved nothing")
-            elif time.monotonic() > deadline:
-                child.terminate()
-                sys.exit("the spawned process resolved nothing within 300 seconds")
-    print(resolved)
-    child.join(60)
-    sys.exit(child.exitcode)
+    child.join(300)
+    if child.exitcode:
+        sys.exit(child.exitcode)
+    print(queue.get(timeout=5))
 """
 
 
-def test_a_spawned_process_resolves_the_benchmarks_classes_by_the_names_the_launcher_hands_vllm(tmp_path):
-    """vLLM resolves the scheduler class in EngineCore and the worker classes in every worker process, with the
-    function this child calls. The child is spawned by a program in another directory, so nothing but the
-    launcher's ``_make_importable`` tells it where the benchmark's modules are. No engine is started."""
-    _vllm()
-    script = tmp_path / "program" / "resolve_in_a_spawned_process.py"
+def test_a_spawned_process_resolves_the_classes_the_launcher_hands_vllm(tmp_path):
+    """vLLM resolves them in EngineCore and in the workers, with the function this child calls. Nothing but
+    ``_make_importable`` tells the child where the modules of the benchmark are. No engine is started."""
+    require_real_vllm()
+    script = tmp_path / "program" / "resolve.py"
     script.parent.mkdir()
     script.write_text(_RESOLVE_IN_A_SPAWNED_PROCESS)
-    environ = {name: value for name, value in os.environ.items() if name not in ("PYTHONPATH", "DYN_FPM_GC_POLICY")}
-
-    done = subprocess.run(
-        [sys.executable, str(script), str(RUNTIME)],
-        cwd=tmp_path,
-        env=environ,
-        capture_output=True,
-        text=True,
-        timeout=600,
-        check=False,
-    )
-
-    assert done.returncode == 0, done.stderr
-    assert done.stdout.strip().splitlines()[-1] == str(
-        ["VllmBenchScheduler", "FpmBenchmarkWorkerExtension", "FpmGcWorkerExtension", "BenchmarkWorker"]
-    )
-
-
-def test_a_spawned_process_that_cannot_resolve_a_class_fails_the_program_at_once_with_its_traceback(tmp_path):
-    """The program of the test above, with one more name that no module holds. The child ends without an
-    answer; the program must end with it, not wait out the time it gives a child that still imports, and the
-    child's traceback must be what the test shows. This guards the helper program of the two tests, which
-    would otherwise sit out its 300 seconds when the test above fails; no runtime code is behind it."""
-    _vllm()
-    script = tmp_path / "program" / "resolve_in_a_spawned_process.py"
-    script.parent.mkdir()
-    script.write_text(_RESOLVE_IN_A_SPAWNED_PROCESS)
-    environ = {name: value for name, value in os.environ.items() if name not in ("PYTHONPATH", "DYN_FPM_GC_POLICY")}
-
-    started = time.monotonic()
-    done = subprocess.run(
-        [sys.executable, str(script), str(RUNTIME), "vllmbench_no_such_module.NoSuchClass"],
-        cwd=tmp_path,
-        env=environ,
-        capture_output=True,
-        text=True,
-        timeout=600,
-        check=False,
-    )
-
-    assert done.returncode == 1, done.stderr
-    # Well inside the 300 seconds the program waits for a child that is still running.
-    assert time.monotonic() - started < 240
-    assert "ModuleNotFoundError: No module named 'vllmbench_no_such_module'" in done.stderr
-    assert done.stderr.strip().splitlines()[-1] == "the spawned process ended with status 1 and resolved nothing"
-    assert "VllmBenchScheduler" not in done.stdout
-
-
-def test_every_field_of_the_schedulers_benchmark_config_comes_from_the_launcher():
-    _vllm()
-    import vllmbench_types
-
-    config, _ = _apply(_options(), _fake_engine_args())
-    fields = {field.name for field in dataclasses.fields(vllmbench_types.BenchmarkConfig)}
-
-    # What the launcher sends beside them tells the launcher itself how to treat the workers.
-    assert set(config) - fields == {"worker_extension_installed", "cudagraph_metrics_auto_enabled"}
-    assert fields - set(config) == set()
-
-
-def test_vllms_own_parser_takes_every_flag_the_launcher_leaves(vllm_environment):
-    options = _options(
-        "--model", MODEL, "--max-num-seqs", "8", "--gpu-memory-utilization", "0.5", "--no-enable-prefix-caching"
-    )
-
-    engine_args = launcher._parse_engine_args(options.vllm_argv)
-
-    # Offline, vLLM replaces the model id by the path of its snapshot in the cache.
-    assert engine_args.model == MODEL or MODEL.replace("/", "--") in engine_args.model
-    assert engine_args.max_num_seqs == 8
-    assert engine_args.gpu_memory_utilization == 0.5
-    assert engine_args.enable_prefix_caching is False
-    # The fields the launcher sets exist on vLLM's record, with the defaults the launcher expects.
-    assert engine_args.scheduler_cls is None
-    assert engine_args.worker_cls == "auto"
-    assert not engine_args.worker_extension_cls
-    assert engine_args.cudagraph_metrics is False
-    assert engine_args.enable_logging_iteration_details is False
-    # None is how the launcher knows that the command named no executor backend.
-    assert engine_args.distributed_executor_backend is None
-
-
-@pytest.mark.parametrize(
-    ("flags", "parsed", "expected", "defaulted"),
-    [
-        pytest.param([], None, "mp", True, id="absent"),
-        pytest.param(["--distributed-executor-backend", "mp"], "mp", "mp", False, id="mp"),
-        pytest.param(["--distributed-executor-backend", "uni"], "uni", "uni", False, id="uni"),
-        pytest.param(["--distributed-executor-backend=uni"], "uni", "uni", False, id="equals-spelling"),
-        # Spellings vLLM's parser takes and a search of the command line for the flag would miss.
-        pytest.param(["--distributed_executor_backend", "uni"], "uni", "uni", False, id="underscores"),
-        pytest.param(["--distributed-executor", "uni"], "uni", "uni", False, id="abbreviated"),
-    ],
-)
-def test_vllms_own_parser_takes_the_command_and_the_launcher_adds_mp_only_where_no_backend_was_named(
-    vllm_environment, flags, parsed, expected, defaulted
-):
-    options = _options("--model", MODEL, "--max-num-seqs", "8", *flags)
-
-    # The launcher hands vLLM the command as it was written: it adds no flag to it.
-    assert options.vllm_argv == ["--model", MODEL, "--max-num-seqs", "8", *flags]
-    engine_args = launcher._parse_engine_args(options.vllm_argv)
-    assert engine_args.distributed_executor_backend == parsed
-
-    _, facts = _apply(options, engine_args)
-
-    assert engine_args.distributed_executor_backend == expected
-    assert facts["engine"]["distributed_executor_backend"] == expected
-    assert facts["engine"]["distributed_executor_backend_defaulted"] is defaulted
-
-
-def test_the_in_process_backends_are_those_vllm_runs_with_its_in_process_executor(vllm_environment):
-    from vllm.v1.executor.abstract import Executor
-    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-    from vllm.v1.executor.uniproc_executor import UniProcExecutor
-
-    def executor_of(backend: str) -> type:
-        return Executor.get_class(
-            SimpleNamespace(parallel_config=SimpleNamespace(distributed_executor_backend=backend))
-        )
-
-    for backend in launcher.IN_PROCESS_EXECUTOR_BACKENDS:
-        assert issubclass(executor_of(backend), UniProcExecutor)
-    default = executor_of(launcher.DEFAULT_EXECUTOR_BACKEND)
-    assert default is MultiprocExecutor and not issubclass(default, UniProcExecutor)
-
-
-class _NoExecutor:
-    """Not an executor of vLLM: ``Executor.get_class`` refuses it."""
-
-
-def test_the_executor_class_decides_whether_the_worker_runs_inside_engine_core(vllm_environment):
-    """vLLM takes a word or an executor class for the backend, a class also by its import path. What counts is
-    the executor the engine will use, so the path of an in-process executor is one as its word is."""
-    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-    from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher, UniProcExecutor
-
-    class OwnInProcessExecutor(UniProcExecutor):
-        pass
-
-    def path(executor: type) -> str:
-        return f"{executor.__module__}.{executor.__qualname__}"
-
-    def in_engine_core(backend: object) -> bool:
-        config = SimpleNamespace(parallel_config=SimpleNamespace(distributed_executor_backend=backend))
-        return launcher._runs_worker_in_engine_core(config, launcher._backend_text(backend))
-
-    for backend in ("uni", "external_launcher", UniProcExecutor, ExecutorWithExternalLauncher, OwnInProcessExecutor):
-        assert in_engine_core(backend) is True, backend
-    assert in_engine_core(path(UniProcExecutor)) is True
-    assert in_engine_core(path(ExecutorWithExternalLauncher)) is True
-    for backend in ("mp", MultiprocExecutor, path(MultiprocExecutor)):
-        assert in_engine_core(backend) is False, backend
-    # What vLLM cannot turn into an executor class: the word decides, and these are none of the two words.
-    for backend in (None, _NoExecutor, f"{__name__}._NoExecutor", "no_such_module.NoSuchExecutor"):
-        assert in_engine_core(backend) is False, backend
-
-
-@pytest.mark.parametrize(
-    ("flags", "backend", "defaulted", "warned"),
-    [
-        pytest.param([], "mp", True, False, id="absent"),
-        pytest.param(["--distributed-executor-backend", "mp"], "mp", False, False, id="mp"),
-        pytest.param(["--distributed-executor-backend", "uni"], "uni", False, True, id="uni"),
-        pytest.param(["--distributed-executor-backend=uni"], "uni", False, True, id="equals-spelling"),
-        pytest.param(
-            ["--distributed-executor-backend", "vllm.v1.executor.uniproc_executor.UniProcExecutor"],
-            "vllm.v1.executor.uniproc_executor.UniProcExecutor",
-            False,
-            True,
-            id="path-of-the-in-process-executor",
-        ),
-        pytest.param(
-            ["--distributed-executor-backend", "vllm.v1.executor.multiproc_executor.MultiprocExecutor"],
-            "vllm.v1.executor.multiproc_executor.MultiprocExecutor",
-            False,
-            False,
-            id="path-of-the-multiprocess-executor",
-        ),
-    ],
-)
-def test_vllm_builds_the_engine_config_with_the_executor_backend_the_launcher_records(
-    vllm_environment, tmp_path, capsys, flags, backend, defaulted, warned
-):
-    """``_prepare`` against the installed vLLM, on the host clock so that no CUDA device is needed."""
-    _cached_model_or_skip()
-
-    run, _, _ = _prepared(tmp_path, "--benchmark-timing-source", "host", *flags, mode="decode")
-
-    assert launcher._backend_text(run.vllm_config.parallel_config.distributed_executor_backend) == backend
-    assert run.facts["engine"]["distributed_executor_backend"] == backend
-    assert run.facts["engine"]["distributed_executor_backend_defaulted"] is defaulted
-    json.dumps(run.facts)
-    warnings = [line for line in capsys.readouterr().err.splitlines() if "[vllmbench] WARNING" in line]
-    assert len(warnings) == (1 if warned else 0)
-    if warned:
-        assert f"--distributed-executor-backend {backend} runs the model worker inside EngineCore" in warnings[0]
-
-
-def test_the_settings_of_the_benchmark_are_in_none_of_vllms_cache_keys(vllm_environment, tmp_path):
-    """Two runs that differ in the benchmark alone, and an engine without a benchmark, share the compiled model."""
-    _cached_model_or_skip()
-    import pickle
-
-    from vllm.config.utils import hash_config, replace
-
-    points = tmp_path / "points.json"
-    points.write_text(
-        json.dumps({"schema_version": 1, "prefill": [], "decode": [{"batch_size": 1, "total_kv_read_tokens": 8}]})
-    )
-    runs = [
-        _prepared(tmp_path / name, "--benchmark-timing-source", "host", *flags, mode=mode)[0].vllm_config
-        for name, mode, flags in (
-            ("one", "decode", ()),
-            ("two", "prefill", ("--benchmark-warmup-iterations", "2", "--benchmark-timeout", "77")),
-            ("three", "decode", ("--benchmark-points-file", str(points))),
-        )
+    names = [
+        points_module.BENCHMARK_SCHEDULER,
+        points_module.BENCHMARK_WORKER_EXTENSION,
+        points_module.RANDOM_KDA_WORKER,
     ]
-    configs = [get_benchmark_config(config.additional_config) for config in runs]
-    assert [config["mode"] for config in configs] == ["decode", "prefill", "decode"]
-    assert len({config["output_path"] for config in configs}) == 3 and "points" in configs[2]
-
-    keys = {hash_config(config) for config in runs}
-    # vLLM builds the key of its FlashInfer autotune cache from a copy that ``replace`` made.
-    autotune = {hash_config(replace(config, cache_config=config.cache_config)) for config in runs}
-    without = pickle.loads(pickle.dumps(runs[0]))
-    assert get_benchmark_config(without.additional_config) == configs[0]
-    without.additional_config = {}
-    assert keys == autotune == {hash_config(without)}
-
-
-def test_a_run_whose_gpus_the_command_picks_keeps_a_compiled_model_of_its_own(vllm_environment, tmp_path, monkeypatch):
-    """vLLM compiles the index of the GPU into the cached model and has the GPUs of --device-ids in no key."""
-    _cached_model_or_skip()
-    from vllm.config.utils import hash_config
-
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-
-    def key(name, *flags):
-        config = _prepared(tmp_path / name, "--benchmark-timing-source", "host", *flags, mode="decode")[0].vllm_config
-        assert config.parallel_config.assigned_physical_gpu_ids == ([int(flags[1])] if flags else None)
-        return hash_config(config)
-
-    assert key("one") == key("two")
-    assert len({key("one"), key("three", "--device-ids", "0"), key("four", "--device-ids", "1")}) == 3
-
-
-@pytest.mark.parametrize(
-    ("backend", "device_ids", "own"),
-    [("mp", None, False), ("uni", None, False), ("mp", [1], True), ("ray", None, True)],
-)
-def test_the_output_path_is_an_entry_only_where_the_gpu_is_not_the_default(tmp_path, world, backend, device_ids, own):
-    world.config.parallel_config.distributed_executor_backend = backend
-    world.config.parallel_config.assigned_physical_gpu_ids = device_ids
-
-    code, output = _main(tmp_path)
-
-    assert code == 0
-    assert world.config.additional_config == ({"benchmark_output_path": str(output)} if own else {})
-
-
-@pytest.mark.parametrize(("given", "switched_off"), [(None, False), ("0", False), ("1", True)])
-def test_the_kv_cache_size_of_an_earlier_launch_is_not_taken(tmp_path, world, monkeypatch, capsys, given, switched_off):
-    """vLLM's startup plan would hand one launch the KV cache size that another one measured."""
-    if given is None:
-        monkeypatch.delenv(launcher.ENV_STARTUP_PLAN, raising=False)
-    else:
-        monkeypatch.setenv(launcher.ENV_STARTUP_PLAN, given)
-
-    code, _output = _main(tmp_path)
-
-    assert code == 0
-    assert os.environ.get(launcher.ENV_STARTUP_PLAN) == ("0" if switched_off else given)
-    assert (f"{launcher.ENV_STARTUP_PLAN} is switched off" in capsys.readouterr().err) is switched_off
-
-
-@pytest.mark.parametrize(
-    ("flags", "window", "said"),
-    [
-        pytest.param([], None, False, id="absent"),
-        pytest.param(["--shutdown-timeout", "25"], 25.0, True, id="25-seconds"),
-    ],
-)
-def test_vllms_engine_config_is_built_to_abort_at_a_shutdown(vllm_environment, tmp_path, capsys, flags, window, said):
-    """``--shutdown-timeout`` is vLLM's flag and reaches its config. The config EngineCore gets says 0, the value
-    with which ``EngineCoreProc._handle_shutdown`` aborts, and the command's seconds are kept for the shutdown."""
-    _cached_model_or_skip()
-    from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
-
-    run, _, _ = _prepared(tmp_path, "--benchmark-timing-source", "host", *flags, mode="decode")
-
-    assert run.vllm_config.shutdown_timeout == 0
-    assert run.shutdown_window == (window if window is not None else launcher._engine_shutdown_timeout(run.vllm_config))
-    assert run.shutdown_window > 0
-    # What vLLM's client makes of the two when the launcher shuts the engine down: the window is kept.
-    assert get_engine_process_shutdown_timeout(run.vllm_config.shutdown_timeout, run.shutdown_window) >= (
-        run.shutdown_window
-    )
-    assert ("--shutdown-timeout" in capsys.readouterr().err) is said
-
-
-def test_no_launcher_flag_is_a_flag_of_vllms_parser(vllm_environment):
-    from vllm.engine.arg_utils import AsyncEngineArgs
-    from vllm.utils.argparse_utils import FlexibleArgumentParser
-
-    parser = FlexibleArgumentParser(add_help=False)
-    AsyncEngineArgs.add_cli_args(parser, async_args_only=False)
-    theirs = {option for action in parser._actions for option in action.option_strings}
-    ours = {option for action in launcher._build_parser()._actions for option in action.option_strings}
-
-    assert not (ours - {"-h", "--help"}) & theirs
-
-
-def test_a_flag_vllm_does_not_know_is_a_rejection_not_an_exit(vllm_environment, capsys):
-    with pytest.raises(launcher._Failed) as raised:
-        launcher._parse_engine_args(["--model", MODEL, "--no-such-flag-of-vllm"])
-
-    assert raised.value.reason == "rejected: vLLM's argument parser exited with status 2; its message is on stderr"
-    assert "--no-such-flag-of-vllm" in capsys.readouterr().err
-
-
-def _prepared(tmp_path, *flags: str, mode: str = "agg"):
-    options = launcher._read_options(
-        [
-            "--benchmark-mode",
-            mode,
-            "--benchmark-output-path",
-            str(tmp_path / "benchmark.json"),
-            "--model",
-            MODEL,
-            "--max-num-seqs",
-            "8",
-            *flags,
-        ],
-        {},
-    )
-    run = launcher._Run(options=options, run_id="r" * 32, started_at="t", started_monotonic=time.monotonic())
-    benchmark_config, decided = launcher._prepare(run, os.environ)
-    return run, benchmark_config, decided
-
-
-@pytest.mark.parametrize(
-    ("requested", "enabled", "reason"),
-    [("auto", True, None), ("cuda-event", True, None), ("host", False, "disabled_by_flag")],
-)
-def test_vllm_builds_the_engine_config_the_benchmark_needs(vllm_environment, tmp_path, requested, enabled, reason):
-    """The whole of ``_prepare`` against the installed vLLM, up to but not including the engine start."""
-    import vllm
-
-    if launcher.release_numbers(vllm.__version__) < launcher.MIN_GPU_TIMING_VERSION:
-        pytest.skip("the installed vLLM has no GPU iteration timing")
-    import torch
-
-    if not torch.cuda.is_available():
-        pytest.skip("vLLM's timing gate needs a CUDA device")
-    _cached_model_or_skip()
-
-    run, benchmark_config, decided = _prepared(tmp_path, "--benchmark-timing-source", requested)
-
-    config = run.vllm_config
-    assert (decided.requested, decided.enabled, decided.reason, decided.failure) == (requested, enabled, reason, None)
-    assert get_benchmark_config(config.additional_config) is benchmark_config
-    assert benchmark_config["timing_source"] == requested
-    assert config.scheduler_config.scheduler_cls == launcher.SCHEDULER_CLS
-    assert config.parallel_config.worker_extension_cls == launcher.BENCHMARK_WORKER_EXTENSION
-    assert config.observability_config.cudagraph_metrics is True
-    assert config.observability_config.enable_logging_iteration_details is enabled
-    assert config.gpu_iteration_timing is enabled
-    # vLLM resolves the scheduler class in EngineCore only: building the config imported no scheduler.
-    assert (run.dp_ranks, run.dp_size) == ([0], 1)
-    assert run.rank_paths == [tmp_path / "benchmark.json"]
-    assert run.merged_path == tmp_path / "benchmark_merged.json"
-    assert run.facts["timing"] == {"requested": requested, "enabled": enabled, "reason": reason}
-    assert run.facts["vllm_version"] == vllm.__version__
-    assert os.environ["VLLM_WORKER_MULTIPROC_METHOD"] == "spawn"
-    json.dumps(run.facts)
-    json.dumps(benchmark_config)
-
-    kwargs = launcher._engine_kwargs(config, decided)
-    assert kwargs["vllm_config"] is config
-    assert str(kwargs["usage_context"]) == "OPENAI_API_SERVER"
-    assert kwargs["enable_log_requests"] is False
-    assert kwargs["disable_log_stats"] is enabled
-    assert len(kwargs["stat_loggers"]) == (1 if enabled else 0)
-
-
-def test_the_usage_context_of_vllm_serve_decides_the_default_batch_limits(vllm_environment, tmp_path):
-    _cached_model_or_skip()
-    from vllm.engine.arg_utils import AsyncEngineArgs
-    from vllm.usage.usage_lib import UsageContext
-
-    options = launcher._read_options(["--benchmark-mode", "agg", "--model", MODEL], {})
-    ours = launcher._create_engine_config(launcher._parse_engine_args(options.vllm_argv))
-    serve = AsyncEngineArgs(model=MODEL).create_engine_config(usage_context=UsageContext.OPENAI_API_SERVER)
-
-    assert ours.scheduler_config.max_num_seqs == serve.scheduler_config.max_num_seqs
-    assert ours.scheduler_config.max_num_batched_tokens == serve.scheduler_config.max_num_batched_tokens
-
-
-def test_vllm_refuses_data_parallelism_on_the_dense_model_through_the_launcher(vllm_environment, tmp_path):
-    """The command names no executor backend, so the launcher builds the config with ``mp``. vLLM then does not
-    choose a backend itself, which is where it counts the visible CUDA devices and refuses a node that has
-    fewer than the engine needs (config/parallel.py ``ParallelConfig.__post_init__``): the launcher's own
-    refusal is reached on a machine with any number of visible devices, none included."""
-    _cached_model_or_skip()
-
-    with pytest.raises(launcher._Failed) as raised:
-        _prepared(tmp_path, "--data-parallel-size", "2")
-
-    assert raised.value.reason.startswith(
-        "rejected: --benchmark-mode cannot be combined with --data-parallel-size 2 on a dense (non-MoE) model."
-    )
-    assert list(tmp_path.iterdir()) == []
-
-
-def test_vllm_counts_the_devices_only_for_a_backend_it_chooses_itself(vllm_environment):
-    """What the test above rests on, on the engine arguments alone: with no backend named and data-parallel ranks,
-    vLLM refuses a CUDA node that shows no device, and with ``mp`` named it builds the config."""
-    _cached_model_or_skip()
-    from vllm.platforms import current_platform
-
-    engine_args = launcher._parse_engine_args(["--model", MODEL, "--max-num-seqs", "8", "--data-parallel-size", "2"])
-    engine_args.distributed_executor_backend = "mp"
-    assert launcher._create_engine_config(engine_args).parallel_config.distributed_executor_backend == "mp"
-
-    if not (current_platform.is_cuda() and current_platform.device_count() < 1):
-        pytest.skip("this machine shows vLLM a CUDA device, so vLLM does not refuse the backend it chooses")
-    engine_args = launcher._parse_engine_args(["--model", MODEL, "--max-num-seqs", "8", "--data-parallel-size", "2"])
-    with pytest.raises(launcher._Failed, match="is larger than the number of available GPUs"):
-        launcher._create_engine_config(engine_args)
-
-
-def test_a_model_vllm_cannot_find_is_a_rejection(vllm_environment, tmp_path):
-    options = launcher._read_options(
-        [
-            "--benchmark-mode",
-            "agg",
-            "--model",
-            str(tmp_path / "no-such-model"),
-            "--benchmark-output-path",
-            str(tmp_path / "b.json"),
-        ],
-        {},
-    )
-    run = launcher._Run(options=options, run_id="r" * 32, started_at="t", started_monotonic=time.monotonic())
-
-    with pytest.raises(launcher._Failed) as raised:
-        launcher._prepare(run, os.environ)
-
-    # vLLM looks for the model while it parses its arguments when it is offline, and when it builds its config
-    # otherwise.
-    assert raised.value.reason.startswith("rejected: vLLM raised ")
-    assert (
-        "while parsing its arguments" in raised.value.reason
-        or "while building its engine config" in raised.value.reason
-    )
-    assert "\n" not in raised.value.reason
-
-
-@pytest.mark.parametrize("enabled", [True, False])
-def test_the_stat_loggers_vllm_makes_for_the_launchers_engine_arguments(
-    vllm_environment, tmp_path, monkeypatch, enabled
-):
-    """vLLM's own ``AsyncLLM.__init__`` runs with the launcher's arguments, with a FAKE in the place of the one
-    call that starts EngineCore. It shows what the engine would be told and which stat loggers the launcher's
-    process would hold; no engine and no model worker is started."""
-    import vllm
-
-    if launcher.release_numbers(vllm.__version__) < launcher.MIN_GPU_TIMING_VERSION:
-        pytest.skip("written against the stat logger manager of vLLM 0.35.0")
-    _cached_model_or_skip()
-    from vllm.v1.engine import async_llm
-    from vllm.v1.metrics.loggers import LoggingStatLogger, PerEngineStatLoggerAdapter
-
-    run, _, decided = _prepared(tmp_path, "--benchmark-timing-source", "auto" if enabled else "host")
-    if decided.enabled is not enabled:
-        pytest.skip("vLLM's timing gate is off on this machine")
-    started = {}
-
-    def fake_engine_core_client(**kwargs):
-        started.update(kwargs)
-        return SimpleNamespace(
-            engine_ranks_managed=[0], shutdown=lambda timeout=None: None, resources=SimpleNamespace(engine_dead=False)
-        )
-
-    monkeypatch.setattr(async_llm.EngineCoreClient, "make_async_mp_client", staticmethod(fake_engine_core_client))
-
-    engine = async_llm.AsyncLLM.from_vllm_config(**launcher._engine_kwargs(run.vllm_config, decided))
-    try:
-        # The scheduler collects stats on both clocks, as it does under Dynamo's worker.
-        assert started["collect_stats"] is True
-        assert started["vllm_config"] is run.vllm_config
-        loggers = engine.logger_manager.stat_loggers
-        per_engine = [logger for logger in loggers if isinstance(logger, PerEngineStatLoggerAdapter)]
-        logging_loggers = [
-            inner
-            for logger in per_engine
-            for inner in logger.per_engine_stat_loggers.values()
-            if isinstance(inner, LoggingStatLogger)
-        ]
-        quiet = [
-            inner
-            for logger in per_engine
-            for inner in logger.per_engine_stat_loggers.values()
-            if type(inner).__name__ == "QuietStatLogger"
-        ]
-        # With iteration details vLLM's logging stat logger would print one INFO line per iteration record.
-        assert (len(logging_loggers), len(quiet)) == ((0, 1) if enabled else (1, 0))
-        record = SimpleNamespace(iteration_records=[object()])
-        for inner in quiet:
-            inner.record(record, None, mm_cache_stats=None, engine_idx=0)
-            inner.log_engine_initialized()
-            inner.log()
-    finally:
-        engine.shutdown()
+    environ = {name: value for name, value in os.environ.items() if name != "PYTHONPATH"}
+    command = [sys.executable, str(script), str(RUNTIME), *names]
+    done = subprocess.run(command, cwd=tmp_path, env=environ, capture_output=True, text=True, timeout=600, check=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip().splitlines()[-1] == str([name.rpartition(".")[2] for name in names])

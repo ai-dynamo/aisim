@@ -1424,6 +1424,34 @@ def test_v8_library_rejects_a_broken_power_table(v8_entry, change, code, text):
     assert any(f.code == code and text in f.message for f in findings), findings
 
 
+def test_v8_library_rejects_the_native_only_settled_tgp_policy(v8_entry, capsys):
+    from aisim.main import main
+
+    policy = "dynamo_native_settled_tgp_window_v1"
+
+    def settled(table):
+        table = _with_column(table, "measurement_policy", [policy] * len(table))
+        for name in ("enforced_tgp_cap_mw", "nominal_tier_bps"):
+            table = table.append_column(name, pa.nulls(len(table), type=pa.int32()))
+        return table
+
+    _rewrite_v8_table(v8_entry, settled)
+    path = v8_entry / ENTRY / "fpm/fpm_forward_perf.metadata.json"
+    sidecar = json.loads(path.read_text())
+    sidecar.update(
+        measurement_policy=policy,
+        tgp_limits={"default_mw": 700_000, "min_mw": 350_000, "max_mw": 700_000, "increment_mw": 1_000},
+    )
+    path.write_text(json.dumps(sidecar))
+    _refresh_prediction_manifest(v8_entry)
+
+    with pytest.raises(FpmContractError, match="measurement_policy"):
+        read_library_metadata(path)
+    assert main(["data", "validate", str(v8_entry / MANIFEST)]) == 1
+    findings = json.loads(capsys.readouterr().out)["findings"]
+    assert any("measurement_policy" in finding["message"] for finding in findings), findings
+
+
 @pytest.mark.parametrize("missing", ["model_config_sha256", "execution_profile", "engram_residency", "input_modality"])
 def test_v7_library_requires_recorded_execution_columns(root, profile, missing):
     from aisim_core.data.redaction import check_publishable
@@ -1857,6 +1885,36 @@ def test_v7_selfbench_cuda_policy_rejects_other_rows_clocks_and_backends(root, p
         with pytest.raises(FpmContractError, match=message):
             read_library_metadata(sidecar)
         assert [f.code for f in check_fpm_entry(root, MANIFEST)] == ["invalid-sidecar"], name
+
+
+@pytest.mark.parametrize("marked", ["policy", "scope", "both", "older-policy"])
+def test_a_cuda_timed_row_is_refused_under_the_sidecar_of_the_host_clock(root, profile, tmp_path, marked):
+    """One GPU time among host-clock rows would be read as the host time of its step."""
+    make_entry(root, profile, resources={**RESOURCES, "runtime_memory": RUNTIME_MEMORY}, version=7)
+    parquet = root / ENTRY / "fpm/fpm_forward_perf.parquet"
+    host = "dynamo_native_single_sample_v1"
+    policy = NATIVE_AR_CUDA_POLICY if marked == "older-policy" else SELFBENCH_CUDA_POLICY
+    table = _selfbench_seeds(pq.read_table(parquet), "skip:dense_model_content_insensitive")
+    rest = len(table) - 1
+    table = _with_column(table, "measurement_policy", [host if marked == "scope" else policy, *[host] * rest])
+    scope = None if marked in ("policy", "older-policy") else "model_step_cuda"
+    table = _with_column(table, "timing_scope", pa.array([scope, *[None] * rest], type=pa.string()))
+    _republish_library(root, table, measurement_policy=host)
+
+    assert [finding.code for finding in check_fpm_entry(root, MANIFEST)] == ["library-measurement-policy"]
+    staged = load(root, user_config(profile), tmp_path / "staged")
+    try:
+        with pytest.raises((ValueError, RuntimeError), match="FPM row 0 carries a model-step CUDA time"):
+            RustForwardPassPerfModel.best_available(staged.config)
+    finally:
+        staged.close()
+
+    # Rows that name their own host-clock policy, or none, are read as before.
+    for named in (host, "kvwarm_median_of_3", None):
+        rows = _with_column(table, "timing_scope", pa.array([None] * len(table), type=pa.string()))
+        rows = _with_column(rows, "measurement_policy", pa.array([named] * len(table), type=pa.string()))
+        _republish_library(root, rows, measurement_policy=host)
+        assert check_fpm_entry(root, MANIFEST) == [], named
 
 
 @pytest.mark.parametrize(

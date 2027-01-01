@@ -131,21 +131,19 @@ defines coverage and the 0.9 publication gate.
 | --- | --- |
 | `op_level` with operation tables that carry power | Operation energy in every consumer, including Replay. Replay and unified prediction and recommendation publish watts only at 0.9 coverage; the SDK reports raw watts with their coverage. |
 | `fpm_interpolation`, SOL or direct method, schema-8 vLLM self-benchmark table: AIC-compatible static, aggregated and disaggregated paths without EPD | Numeric watts at coverage of at least 0.9. Checked by synthetic contract tests only; not yet qualified against measured power. |
-| Non-speculative schema-8 `fpm_interpolation` in Replay, unified `predict` and `recommend` | Numeric watts at coverage of at least 0.9, including attention DP. This includes qualified SGLang 0.5.23 eager dense TP2/DP1 rows with `sglbench_single_sample_power_window_v1`. The H200 pilot verified collection and readback on staged SGLang sources before later recorder fixes, including the ten-interval minimum. Mixed-step watts remain unqualified pending measured validation. |
+| Non-speculative schema-8 `fpm_interpolation` in Replay, unified `predict` and `recommend` | Numeric watts at coverage of at least 0.9, including attention DP. This includes qualified SGLang 0.5.23 eager dense TP2/DP1 rows with `sglbench_single_sample_power_window_v1`. The H200 pilot verified collection and readback on staged SGLang sources before later recorder fixes, including the ten-interval minimum. vLLM `dynamo_native_settled_tgp_window_v1` profiles also provide default-TGP baseline watts when the native reader loads them directly, covered by synthetic contract tests. The Python data library and `aisim data validate` reject this policy. The direct method also supports Replay at a requested cap through `fpm_interpolation.tgp_cap_w`; its qualification is tracked in [AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657). Mixed-step watts remain unqualified pending measured validation. |
 | `fpm_interpolation`, `estimate_forward_pass_time_ms()` iteration queries | Latency only. |
 | `fpm_interpolation` language-model workers under EPD | Withheld: the row would mix op-level encoder and FPM energy. See [withheld paths](power.md#withheld-or-unsupported). |
 | Non-speculative schema-8 `fpm_interpolation`, FPM components of an aggregate mixed step | Measured prefill energy and marginal decode energy with per-component coverage. Mixed-step watts remain unqualified pending measured validation. |
 | `fpm_interpolation` with a draft scheme, speculative Option 1 or Option 2, or a multimodal `text_only` model | Withheld or latency-only. |
-| `fpm_interpolation` over schema-6 or 7 tables, or schema-7 GLM-5.3-Flash native-median, SGLang native-FPM metrics client or native-CUDA tables. This includes every table of the collector's default vLLM producer, AISim's own launcher: GPU-timed (`vllm_selfbench_ar_model_step_cuda_v1`) on vLLM 0.35.0 and later, host-clock schema 7 below | Latency-only; `power_w` is `null`. |
+| `fpm_interpolation` over schema-6 or 7 tables, or schema-7 GLM-5.3-Flash native-median, SGLang native-FPM metrics client or native-CUDA tables. Every table of the collector's default vLLM producer, AISim's own launcher, is one of them: GPU-timed (`vllm_selfbench_ar_model_step_cuda_v1`) from vLLM 0.35.0 on, and on the host clock below | Latency-only; `power_w` is `null`. |
 | `fpm_regression`, `fpm_learned` | Latency-only. |
 
 Within a schema-8 table, decode points with short context per request, and
 decode points of hybrid, sliding-window and Mamba KV-warmup shadow layouts,
-carry no power. A vLLM schema-8 table is collected by Dynamo's vLLM worker
+carry no power. For vLLM, only Dynamo's vLLM worker
 (`--fpm-vllm-producer dynamo`, in a Dynamo vLLM runtime image whose worker has
-`--benchmark-mode`), the only vLLM producer with a power window;
-the default producer does not measure power or run the DeepSeek-V4.1 and
-GLM-5.3-Flash adapters yet. See
+`--benchmark-mode`) collects such a table. See
 [whole-forward FPM power](power.md#whole-forward-fpm-power)
 for the reasons and for the collection requirement, and
 [vLLM producers](fpm-self-service/implementation.md#vllm-producers) for what

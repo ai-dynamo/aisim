@@ -1,0 +1,498 @@
+{
+  "schema_version": 1,
+  "summary": {
+    "path": "h200-cap-qualification-summary.json",
+    "sha256": "5717846b150769d428eaa392ebff4c3324c8fb7688af4d5c64537c5c230ef474",
+    "bytes": 4304,
+    "role": "reviewed aggregate"
+  },
+  "profile_identity": {
+    "model": "Qwen/Qwen3-32B-FP8",
+    "checkpoint_revision": "aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df",
+    "system": "H200 SXM",
+    "backend": "vllm",
+    "backend_version": "0.34.0",
+    "dynamo_version": "1.8.0.dev20261126",
+    "vllm_build_commit": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+    "container": "vllm-0.34.0-dynamo-c2dba18.sqsh",
+    "final_parquet_sha256": "cc00f3ef0262df76463a3be0f708f672386997a06aa211e7371aadcccf92d513",
+    "final_metadata_sha256": "2baad15e7e3f05af92410a57687c1969ce2779fa2b645bf9112c31de2bd3338d",
+    "independently_scored_512_w_parquet_sha256": "be3faea6177afaf164ae4dd3d554813ed6b2669efb92a8724bb23cd81a54575a"
+  },
+  "measurement": {
+    "type": "measured silicon window timing and NVML draw",
+    "scope": "H200 SXM TP2, one PP rank and one attention-DP rank, Qwen3-32B FP8 with BF16 KV",
+    "rank_handling": "Dynamo managed rank 0 is the single attention-DP rank. The two TP devices execute its forward pass; use the scheduler completion wall time for the iteration and the mean of both GPUs' observed draw, without summing TP latency.",
+    "native_timing_metric": "scheduler_wall_time",
+    "native_dp": {
+      "ranks": [
+        0
+      ],
+      "source_ranks": [
+        0
+      ],
+      "managed_size": 1,
+      "global_size": 1
+    },
+    "native_scheduler": {
+      "max_num_batched_tokens": 8192,
+      "max_num_seqs": 256,
+      "async_scheduling": false,
+      "enable_chunked_prefill": true,
+      "long_prefill_token_threshold": 0
+    },
+    "refresh_cache_policy": "Prefix caching enabled. Real-KV preparation is enabled for prefill. Each scored point has a separate throwaway warmup window with fresh request IDs. Startup and warmup steps are excluded.",
+    "refresh_warmup_min_seconds": 13.5,
+    "refresh_score_min_steps": 24,
+    "refresh_window_boundary": "Scheduler wall times from the first scored submission boundary to final scored completion. Independent NVML energy counters are sampled on both GPU UUIDs over matching boundaries with limit readback.",
+    "scored_latency_reduction": "Prefill uses the arithmetic mean of scored steps. Async decode retains the qualified original recipe.",
+    "draw_boundary": "Per-GPU energy counter difference divided by scored duration; mean across the TP2 pair, in W/GPU.",
+    "runtime_config_evidence": "Only effective recorded fields are asserted. Container image selection and native startup logs are hash-linked below; observed graph choice is not inferred from scheduler limits."
+  },
+  "source_jobs": [
+    {
+      "job": 8650009,
+      "use": "eleven large-prefill replacement shapes, 512 W holdouts, and the matching enforced-700 aliases",
+      "gpu_type": "H200 SXM",
+      "reserved_gpus": 8,
+      "measuring_gpus": 2,
+      "accounting": "measured Slurm wall time; queue time excluded",
+      "completed_attempt_wall_seconds": 2138,
+      "completed_attempt_reserved_gpu_seconds": 17104,
+      "startup_failed_attempt_wall_seconds": 372,
+      "startup_failed_attempt_reserved_gpu_seconds": 2976,
+      "startup_failed_attempt_scored_windows": 0,
+      "stage_breakdown": [
+        {
+          "stage": "priority",
+          "qualified_windows": 33,
+          "measured_stage_wall_seconds": 1202.671,
+          "startup_through_first_point_seconds": 337.265,
+          "active_throwaway_warmup_seconds": 451.391,
+          "scored_window_seconds": 308.095,
+          "other_stage_wall_seconds": 105.921
+        },
+        {
+          "stage": "interior",
+          "qualified_windows": 22,
+          "measured_stage_wall_seconds": 888.433,
+          "startup_through_first_point_seconds": 312.956,
+          "active_throwaway_warmup_seconds": 301.612,
+          "scored_window_seconds": 201.693,
+          "other_stage_wall_seconds": 72.172
+        }
+      ],
+      "remaining_bootstrap_and_teardown_seconds": 46.896
+    },
+    {
+      "job": 8638606,
+      "use": "qualified async decode and four rechecked prefill shapes",
+      "gpu_type": "H200 SXM",
+      "reserved_gpus": 8,
+      "measuring_gpus": 2,
+      "accounting": "measured Slurm wall time; queue time excluded",
+      "completed_attempt_wall_seconds": 7009,
+      "completed_attempt_reserved_gpu_seconds": 56072,
+      "prefill_async": false,
+      "decode_async": true,
+      "phase_wall_split_seconds": null,
+      "excluded_shape": "decode batch 128 / KV 2048 failed KV-growth qualification"
+    },
+    {
+      "job": 8622795,
+      "use": "qualified older prefill training rows and the 51 archived 551\u2013699 W bracket targets",
+      "gpu_type": "H200 SXM",
+      "measuring_gpus": 2,
+      "reserved_gpus": 8,
+      "completed_attempt_wall_seconds": null,
+      "accounting": "Whole-job terminal time and phase split are not available in the retained monitor excerpt.",
+      "decode_scope": "Archived decode ran synchronously and is excluded from the candidate."
+    }
+  ],
+  "evaluation": {
+    "type": "production-resolver CPU estimates evaluated against qualified measured references",
+    "gpu_seconds": 0,
+    "uncapped_before_commit": "6dfbb649d381d1f6f7083174f336a61587573b37",
+    "uncapped_after_commit": "8bdf54d27da933eb555d527860d3bb1e2c8f8c28",
+    "independent_bracket": "Archive and prediction normalize slowdown to their own measured 700 W baseline. Archived bracket rows remain scoring-only.",
+    "replay_cases": 15,
+    "replay_trace_caps_w": [
+      475,
+      550,
+      600,
+      650,
+      700
+    ],
+    "replay_concurrency": [
+      1,
+      4,
+      8
+    ],
+    "replay_fallback": "deny",
+    "replay_input_note": "Pinned input trace and resolved configuration hashes are stored per case in the held Replay summary.",
+    "reproduction": "./README.md"
+  },
+  "held_inputs": [
+    {
+      "root": "evaluation",
+      "access": "held separately with the measured profile",
+      "files": [
+        {
+          "path": "benchmarks/evidence/aisim-2658-uncapped-parity/manifest.json",
+          "sha256": "068e55f2e86ecc87460f0bfb34e1630dac295f9fe08529c99e0189d54c54b928",
+          "bytes": 24306,
+          "role": "uncapped comparison cases, evaluator, and raw results"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-uncapped-parity/compare-uncapped.rs",
+          "sha256": "334ec18534f070856a5d663f4b4a807fc1ea954f02b2e281686af8ef0706c9f5",
+          "bytes": 2436,
+          "role": "uncapped comparison cases, evaluator, and raw results"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-uncapped-parity/summary.json",
+          "sha256": "8901b789f2a4ecc295a11e800cb5f79c00996a838c60ff845866975d3cd148cb",
+          "bytes": 2727,
+          "role": "uncapped comparison cases, evaluator, and raw results"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-uncapped-parity/6dfbb649d381d1f6f7083174f336a61587573b37.jsonl",
+          "sha256": "9c06314d984b3d26f3985c75c8c48d3a26c5005d379f450efd114e3d0fcb0068",
+          "bytes": 22057,
+          "role": "uncapped comparison cases, evaluator, and raw results"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-uncapped-parity/8bdf54d27da933eb555d527860d3bb1e2c8f8c28.jsonl",
+          "sha256": "5d982ad451d4170ae749f3786a9707486dff50d371c1d928cb8bc7050b5acf5b",
+          "bytes": 22055,
+          "role": "uncapped comparison cases, evaluator, and raw results"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/manifest.json",
+          "sha256": "26a93c1c8a1a5e18100f61d8a00996d031dbda5ccd3c9d574c011b5642866781",
+          "bytes": 41533,
+          "role": "corrected profile and qualification inputs, measurements, and CPU outputs"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/bracket-manifest.json",
+          "sha256": "5f76a011175097b1a9ac6b54e6cb909170e0df52cd41813bcc347f0e6a42d0b8",
+          "bytes": 33936,
+          "role": "corrected profile and qualification inputs, measurements, and CPU outputs"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/frozen-scoring-manifest.json",
+          "sha256": "11dc6aeff5536d54f631713b72a5c6b45361e88a07eb54c413f9dc680a3078fb",
+          "bytes": 53085,
+          "role": "corrected profile and qualification inputs, measurements, and CPU outputs"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/enforced-700-provenance.json",
+          "sha256": "dacf453e5892ee432c2ebf8e1686a7f25aba8685fa3537ac22539621a23e03f0",
+          "bytes": 6713,
+          "role": "corrected profile and qualification inputs, measurements, and CPU outputs"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/resolver-results.jsonl",
+          "sha256": "a00fc96c2e016c884b282fddd14c720a5898ca71ccbdc8986b0e717bcbda1e9a",
+          "bytes": 49518,
+          "role": "corrected profile and qualification inputs, measurements, and CPU outputs"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/bracket-results.jsonl",
+          "sha256": "3437037f06038c55d455c8754bc1fcf857353c37290b8c275caaad79b50d0cd5",
+          "bytes": 42944,
+          "role": "corrected profile and qualification inputs, measurements, and CPU outputs"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/bracket-summary.json",
+          "sha256": "218160bfbf8059a423447de8f7ecd991b8264743e7f98751231618c1f0a53e1b",
+          "bytes": 7106,
+          "role": "corrected profile and qualification inputs, measurements, and CPU outputs"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/frozen-summary.json",
+          "sha256": "a76a7073a4623f873219429c7b8106c5f520466fcd515f3fd4125be737f31567",
+          "bytes": 11574,
+          "role": "corrected profile and qualification inputs, measurements, and CPU outputs"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/native-sweep-summary.json",
+          "sha256": "2a2a5016db0e256c674ae1e090cffaf607440fc691eab215bf8faeac5db91161",
+          "bytes": 252,
+          "role": "corrected profile and qualification inputs, measurements, and CPU outputs"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/replay/summary.json",
+          "sha256": "ebb6ee31022235865727be04f60684bac8bce0b1180d054bf5ce0d4a4c733ac1",
+          "bytes": 23625,
+          "role": "corrected profile and qualification inputs, measurements, and CPU outputs"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-mean-prefill/manifest.json",
+          "sha256": "552d0d37ea4f33031f2222a0465aa82357ccb6c301202ac3e1d9e084ee64ff12",
+          "bytes": 39705,
+          "role": "independent 512 W validation before promoting the measurements to anchors"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-mean-prefill/holdout-512-results.jsonl",
+          "sha256": "f95ad55adb2fd50e402ea36d4da532db669c0ae71ed23955ef7923a1a7b96378",
+          "bytes": 14063,
+          "role": "independent 512 W validation before promoting the measurements to anchors"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-mean-prefill/holdout-512-summary.json",
+          "sha256": "341f3d62cf8a2d571c0ab73e6c6af553f9f72833430525419d410bec34ed7818",
+          "bytes": 1478,
+          "role": "independent 512 W validation before promoting the measurements to anchors"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-mean-prefill/475-repeat-agreement.csv",
+          "sha256": "7114bcd75e2e062d7ba4e226dd428987a81ff2cbe8834da491324d2b925e9c77",
+          "bytes": 1228,
+          "role": "independent 512 W validation before promoting the measurements to anchors"
+        },
+        {
+          "path": "mean-prefill/enforced_default.py",
+          "sha256": "4bf850d659b3b9329a2475b8c996e7552adf95270773c36edd5b0cf8e6649a99",
+          "bytes": 9972,
+          "role": "evaluation implementation"
+        },
+        {
+          "path": "mean-prefill/enforced-default-tests.rs",
+          "sha256": "9f5c20c8177311cb3ca9abcb74b1aa0ad55776b6c68a2c69f37cb7c513ad32d2",
+          "bytes": 73,
+          "role": "evaluation implementation"
+        },
+        {
+          "path": "mean-prefill/default-frozen-test.rs",
+          "sha256": "619df7e7e8e404905ff1b39df84a3ccf863397efec03f35fed5ae87b78cbbdaa",
+          "bytes": 4177,
+          "role": "evaluation implementation"
+        },
+        {
+          "path": "mean-prefill/default-bracket-test.rs",
+          "sha256": "aa70b6741f2de59ca743ea8b2480ff1ec1284478bda0e59581daf01db1090e0f",
+          "bytes": 3577,
+          "role": "evaluation implementation"
+        },
+        {
+          "path": "mean-prefill/summarize-enforced-default.py",
+          "sha256": "c1c9530e04e5d27db7975e8fec9b4db9e1891ce6dc20c9e87eca39c72e8cc4b8",
+          "bytes": 6490,
+          "role": "evaluation implementation"
+        },
+        {
+          "path": "mean-prefill/replay-enforced-default.py",
+          "sha256": "0aae3d5e5d764d06813763d6f5a1a10d8148e31de400b471b76cb497f2c34c5e",
+          "bytes": 4426,
+          "role": "evaluation implementation"
+        },
+        {
+          "path": "mean-prefill/score-512.rs",
+          "sha256": "c6a7c88a1a5801d6dc8e7f39ad3db0c4b933aad80942c461ae7b58100cf9fed4",
+          "bytes": 3562,
+          "role": "evaluation implementation"
+        },
+        {
+          "path": "mean-prefill/build_refresh.py",
+          "sha256": "52b1907800ac474db7b984cf072e7e69008ecd491d55bd8c81a59b6538fd72e7",
+          "bytes": 11161,
+          "role": "evaluation implementation"
+        },
+        {
+          "path": "mean-prefill/summarize_uncapped_parity.py",
+          "sha256": "8905c60f7bfd2d802dd9821f7309307d4616ef30b2d6b23fc8740a7db34c7207",
+          "bytes": 3192,
+          "role": "evaluation implementation"
+        },
+        {
+          "path": "mean-prefill/archive-8650009/run-8650009/slurm-job-running.txt",
+          "sha256": "23be6149043f194b63d6beb683c6304058a844091b881e90c2b735b7ccceded5",
+          "bytes": 1984,
+          "role": "qualified rerun launch and unchanged measurement records"
+        },
+        {
+          "path": "mean-prefill/archive-8650009/run-8650009/slurm-submitted.sbatch",
+          "sha256": "9f6c102c2db95fa6baf4c40fe9cadaf347531c36c6c527d8ace9029707a27e5d",
+          "bytes": 2956,
+          "role": "qualified rerun launch and unchanged measurement records"
+        },
+        {
+          "path": "mean-prefill/archive-8650009/run-8650009/priority/resolved.json",
+          "sha256": "31ea463f16761ae4e7d4a5be8fdbf0668361d366d55adcedd35578ddd914cb56",
+          "bytes": 42933,
+          "role": "qualified rerun launch and unchanged measurement records"
+        },
+        {
+          "path": "mean-prefill/archive-8650009/run-8650009/priority/windows.jsonl",
+          "sha256": "fb2d484d25a9b195d9f0d37b9c2f4086de3c6dde77a1c8e9b10bc355a49d162e",
+          "bytes": 69465,
+          "role": "qualified rerun launch and unchanged measurement records"
+        },
+        {
+          "path": "mean-prefill/archive-8650009/run-8650009/priority/telemetry.jsonl",
+          "sha256": "0b76eaa93e4a9a25b2d64b2a6a286a78ca75c38085b2eb9e947dbb1e46f84ba7",
+          "bytes": 14976243,
+          "role": "qualified rerun launch and unchanged measurement records"
+        },
+        {
+          "path": "mean-prefill/archive-8650009/run-8650009/priority/caps.jsonl",
+          "sha256": "dfb23c0ad7b35afa193fd154fbd5b81f03280f66f08f2183cb412293926f8ea8",
+          "bytes": 9295,
+          "role": "qualified rerun launch and unchanged measurement records"
+        },
+        {
+          "path": "mean-prefill/archive-8650009/run-8650009/priority/restoration.json",
+          "sha256": "c9f429052e78118e8216e5f4fc040613da4e8e755213d7f27b958c51f0556674",
+          "bytes": 251,
+          "role": "qualified rerun launch and unchanged measurement records"
+        },
+        {
+          "path": "mean-prefill/archive-8650009/run-8650009/interior/windows.jsonl",
+          "sha256": "5ed3eb6a8117b7eb16d53ce3799db3efe8c3ba4fb897632da295b9748c88d749",
+          "bytes": 46293,
+          "role": "qualified rerun launch and unchanged measurement records"
+        },
+        {
+          "path": "mean-prefill/archive-8650009/run-8650009/interior/caps.jsonl",
+          "sha256": "8e1f5357dd792dfb6944b429cf84868b171b8b44920117ea3347a004685db58a",
+          "bytes": 6193,
+          "role": "qualified rerun launch and unchanged measurement records"
+        },
+        {
+          "path": "mean-prefill/archive-8650009/run-8650009/interior/telemetry.jsonl",
+          "sha256": "9988b8660f4f029255987614a4ceef632f6d55b4bffc1e2feeee7ff120f1e15a",
+          "bytes": 9961199,
+          "role": "qualified rerun launch and unchanged measurement records"
+        },
+        {
+          "path": "mean-prefill/archive-8650009/run-8650009/interior/restoration.json",
+          "sha256": "f3e0db3f25a454f5ce9862ce5a8ff2e230d0ed26adbd5aa5a96ec3f5d5d75a13",
+          "bytes": 251,
+          "role": "qualified rerun launch and unchanged measurement records"
+        },
+        {
+          "path": "async-campaign/run-8638606/decode/decode_merged.json",
+          "sha256": "5cc4e26e928ccd067c0848e0f97b66aaf4905e46a8c65e9705e0b10dd37c3919",
+          "bytes": 56666989,
+          "role": "async recollection and capped prefill baseline readback"
+        },
+        {
+          "path": "async-campaign/run-8638606/decode/qualified-windows.jsonl",
+          "sha256": "4e5f2f3d225b0ee5ccc7caf5e17a7880cb21d0c1d22fbb4386f2e01efc7057c0",
+          "bytes": 144949,
+          "role": "async recollection and capped prefill baseline readback"
+        },
+        {
+          "path": "async-campaign/run-8638606/prefill/prefill_merged.json",
+          "sha256": "45ccd25fbd72e8564f46d64fc8f517613f3e6cac9ede6c51915830e4d92bf62b",
+          "bytes": 1716478,
+          "role": "async recollection and capped prefill baseline readback"
+        },
+        {
+          "path": "async-campaign/run-8638606/prefill/qualified-windows.jsonl",
+          "sha256": "99f8ce59693d7128c3c3af44eb2beaefb9df3f9e7d3ec1b952824b6798ff4185",
+          "bytes": 5011,
+          "role": "async recollection and capped prefill baseline readback"
+        },
+        {
+          "path": "async-campaign/run-8638606/prefill/caps.jsonl",
+          "sha256": "9064ae6eb712c8d7b5138126a06ddb44233d1949e18b0caf2816a28e61dd2b78",
+          "bytes": 3363,
+          "role": "async recollection and capped prefill baseline readback"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/raw-8638606.tar.gz",
+          "sha256": "fe0de4a40c582876247682ce8ab94984ede28f5903e5d833eb69c7e031cc9a7c",
+          "bytes": 289086,
+          "role": "async recollection and capped prefill baseline readback"
+        },
+        {
+          "path": "async-campaign/production-monitor.log",
+          "sha256": "cb8553a6f986a9655dea7ef4dd0805d22e0e67624ea0fa341c2a170524393c63",
+          "bytes": 21216,
+          "role": "async recollection and capped prefill baseline readback"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-mean-prefill/systems/data/h200_sxm/vllm/0.34.0/fpm_forward_perf.parquet",
+          "sha256": "be3faea6177afaf164ae4dd3d554813ed6b2669efb92a8724bb23cd81a54575a",
+          "bytes": 24132,
+          "role": "held resolver profile pair"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-mean-prefill/systems/data/h200_sxm/vllm/0.34.0/fpm_forward_perf.metadata.json",
+          "sha256": "03c28591d2cb09c4f1e9e106c71a55bc5f73795024366af3c27477aac59a5b6b",
+          "bytes": 3429,
+          "role": "held resolver profile pair"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/systems/data/h200_sxm/vllm/0.34.0/fpm_forward_perf.parquet",
+          "sha256": "cc00f3ef0262df76463a3be0f708f672386997a06aa211e7371aadcccf92d513",
+          "bytes": 24365,
+          "role": "held resolver profile pair"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/systems/data/h200_sxm/vllm/0.34.0/fpm_forward_perf.metadata.json",
+          "sha256": "2baad15e7e3f05af92410a57687c1969ce2779fa2b645bf9112c31de2bd3338d",
+          "bytes": 10988,
+          "role": "held resolver profile pair"
+        },
+        {
+          "path": "mean-prefill/summarize-512.py",
+          "sha256": "a999c3004047a623ad3df71c19b735ce7417f044f584de573f9279bd82b98fef",
+          "bytes": 5307,
+          "role": "held evaluator input"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-energy-review/replay/power-recheck.json",
+          "sha256": "e464583a6cb289ca3422a51ac1ec8abd857940538942911366685f82a6434b27",
+          "bytes": 1430,
+          "role": "held evaluator input"
+        },
+        {
+          "path": "mean-prefill/default-continuous-test.rs",
+          "bytes": 3221,
+          "sha256": "ece144959576e4f18e9ba76f801afae709a51f6a63abbae5bdd85cb6a2bb87c5",
+          "role": "native coverage sweep test"
+        },
+        {
+          "path": "benchmarks/evidence/aisim-2658-enforced-default/native-sweep-manifest.json",
+          "bytes": 46083,
+          "sha256": "9adef10c609de2390eef9d2f9515964c5855bd93bd3344056c4ae3eb77819aa5",
+          "role": "native coverage sweep inputs"
+        }
+      ]
+    },
+    {
+      "root": "loader_checkout",
+      "access": "held separately with the measured profile",
+      "files": [
+        {
+          "path": "review-work/job-8622795/outcome.json",
+          "sha256": "eca727b9f5090b2df95ffe2911eb8d0fd63a886fb788cd758a28fea5ffe26c1e",
+          "bytes": 4300,
+          "role": "archived mean-step references and cap settings"
+        },
+        {
+          "path": "review-work/job-8622795/run-8622795/prefill/prefill_merged.json",
+          "sha256": "7bd23b4cb369588bb289f89cb9c2346c7b0b68d93922a3d210393f9b8fe530c8",
+          "bytes": 19878066,
+          "role": "archived mean-step references and cap settings"
+        },
+        {
+          "path": "review-work/job-8622795/run-8622795/prefill/caps.jsonl",
+          "sha256": "9965bf185be0958e6abdfd6e6f984a83cf1c5becef3d6a2dc8a9b7ec57727f61",
+          "bytes": 88192,
+          "role": "archived mean-step references and cap settings"
+        },
+        {
+          "path": "review-work/job-8622795/run-8622795/prefill/qualified-windows.jsonl",
+          "sha256": "1dd31e90d8246d32a7408541c0a454126829e1d37cf5a1898b527fb2db24f391",
+          "bytes": 123978,
+          "role": "archived mean-step references and cap settings"
+        }
+      ]
+    }
+  ],
+  "release_status": "Measured profiles, raw traces, and working qualification bundles remain on hold pending Kai approval and merge of #1409 and #1414."
+}

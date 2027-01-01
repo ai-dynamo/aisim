@@ -1,193 +1,173 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Result files that AISim's vLLM self-benchmark wrote on a real engine, from the reader to the Rust loader.
+"""The step records of AISim's vLLM self-benchmark, built from the passes of a real engine.
 
-The other tests of the reader type their rank artifacts in. The files of ``fixtures/vllmbench_qwen3_06b_vllm_0350``
-were written by the launcher itself, in a prefill cell and a decode cell that the collector rendered and started
-with vLLM 0.35.0 and GPU iteration timing (its README says where, when and from which runtime files). They are
-never regenerated here, so this module needs no vLLM: it holds the producer's real output against the reader,
-the publication and the consumer of whatever tree it runs in.
-
-A collector cell is a prefill cell or a decode cell, and the reader refuses a file of another mode, so the
-fixture holds one launcher run per phase, both on the same points manifest.
+``fixtures/vllmbench_qwen3_06b_vllm_0350`` holds every forward pass of a prefill cell and a decode cell on vLLM
+0.35.0 with GPU iteration timing (its README says where and when). The passes go through
+``runtime/vllmbench_record.py``, and the records must be those that the recorded step records of the files give when
+their keys are renamed. The files are never made again here, and this module needs no vLLM.
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
-import shutil
 from pathlib import Path
 
 import pytest
+from collector.fpm_forward.runtime import selfbench_contract as contract
+from collector.fpm_forward.runtime import vllmbench_record as record
+from collector.fpm_forward.runtime import vllmbench_reports as reports
 
-# The reader, the publication and the loader are AISim's. An interpreter that holds vLLM and no AISim package, as
-# the one the scheduler tests of the launcher run in, skips this module.
-pytest.importorskip("aisim_core")
-
-from collector.fpm_forward import cli, planner
-from collector.fpm_forward.database import (
-    VLLM_SELFBENCH_CUDA_POLICY,
-    aggregate_cell,
-    validate_formal_database_commit,
-    write_formal_database,
-)
-from collector.fpm_forward.entry import resolve_inputs
-from collector.fpm_forward.native_artifact import VLLMBENCH_PRODUCER_NAME, validate_native_collection
-from collector.fpm_forward.runner import _render_cell
-from collector.model_cases import build_collection_case_plan
-
-import aisim_core
-from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+from .test_fpm_selfbench_contract import rank_result, request_document
 
 pytestmark = pytest.mark.unit
 
-pytest.importorskip("pyarrow")
-
 FIXTURE = Path(__file__).parent / "fixtures" / "vllmbench_qwen3_06b_vllm_0350"
 PHASES = ("prefill", "decode")
-RESULT_FILES = ("benchmark.json", "benchmark_merged.json", "benchmark_merged_worker_probe.json")
-MODEL = "Qwen/Qwen3-0.6B"
-SYSTEM = "l40s"
 VLLM_VERSION = "0.35.0"
-ATTEMPT = "frozen-fixture"
+POINT_KEYS = (
+    "point_type",
+    "benchmark_id",
+    "batch_size",
+    "total_prefill_tokens",
+    "total_kv_read_tokens",
+    "sample_reasons",
+)
+# The published time of every point in seconds, GPU clock and host clock, typed from the files.
+PUBLISHED = {
+    "prefill": [
+        (0.011571231842041016, 0.011891638860106468),
+        (0.011455391883850098, 0.011782359797507524),
+        (0.011715583801269532, 0.012031289748847485),
+    ],
+    "decode": [
+        (0.0022098879814147947, 0.0021515488624572754),
+        (0.0025026559829711913, 0.002475388813763857),
+        (0.002736128091812134, 0.0026526949368417263),
+    ],
+}
 # What a file of the fixture may not hold: a path of the machine that made it.
 PRIVATE_PATHS = ("/home/", "/Users/", "/dev/shm/")
 # A line of the README's list: the sha256 of a file, two spaces, its path in the fixture.
 SHA256_LINE = re.compile(r"[0-9a-f]{64}  \S+").fullmatch
 
 
-def _manifest() -> dict:
-    return json.loads((FIXTURE / "benchmark-points.json").read_text())
-
-
-def _rank_file(phase: str) -> dict:
+def _rank_file(phase):
     return json.loads((FIXTURE / phase / "benchmark.json").read_text())
 
 
-def _coordinates(point: dict) -> tuple[int, int, int]:
-    return point["batch_size"], point.get("total_prefill_tokens", 0), point["total_kv_read_tokens"]
+def _graph(sample):
+    seen = sample["cudagraph"]
+    assert seen["status"] == "observed"
+    numbers = {key: seen[f"num_{key}"] for key in record.GRAPH_NUMBERS}
+    return {"mode": seen["runtime_mode"], **numbers}
 
 
-def _retained(phase: str) -> dict[tuple[int, int, int], dict]:
-    """The retained FPM of every point of a rank file of the fixture, by the coordinates of the point."""
-    return {_coordinates(row["point"]): row["fpms"][0] for row in _rank_file(phase)["results"]}
-
-
-def _plan(*flags: str):
-    """The plan of the campaign that made the fixture, from the collector's own command line.
-
-    The flags are those of that campaign which the plan depends on; the Slurm transport of the campaign is left
-    out, and an image stands in, because nothing is started here.
-    """
-    arguments = cli._parser().parse_args(
-        [
-            *("--backend", "vllm", "--model-path", MODEL, "--model-architecture", "Qwen3ForCausalLM"),
-            *("--gpu", SYSTEM, "--fpm-max-gpus", "1", "--fpm-gpu-counts", "1", "--fpm-parallel-presets", "tp"),
-            *("--fpm-max-model-len", "1024", "--fpm-max-num-batched-tokens", "256", "--fpm-max-num-seqs", "16"),
-            *("--fpm-max-prefill-isl", "256", "--fpm-max-prefill-batch-size", "16"),
-            *("--fpm-backend-version", VLLM_VERSION, "--fpm-runtime-backend-version", VLLM_VERSION),
-            *("--fpm-worker-type", "aggregated", "--fpm-prefill-cudagraph-policy", "runtime"),
-            *("--fpm-gpu-memory-utilization", "0.45"),
-            *("--fpm-weight-quantizations", "bfloat16", "--fpm-kv-cache-dtypes", "bfloat16"),
-            *("--fpm-attention-backend", "auto", "--fpm-moe-backend", "auto"),
-            *("--fpm-model-profile", str(FIXTURE / "fpm-model-profile.json")),
-            *("--fpm-benchmark-points-file", str(FIXTURE / "benchmark-points.json")),
-            *("--generator-set", "K8sConfig.k8s_image=example.invalid/vllm:test"),
-            *flags,
-        ]
-    )
-    case_plan = build_collection_case_plan(
-        backend=arguments.backend,
-        model_path=arguments.model_path,
-        model_architecture=arguments.model_architecture,
-        gpu_type=arguments.gpu,
-        sm_version=arguments.sm,
-        model_cases_path=arguments.model_cases,
-    )
-    return resolve_inputs(arguments, case_plan)
-
-
-def _campaign(root: Path, *flags: str):
-    """A campaign folder of the plan with the result files of the fixture in the place of each cell's pod.
-
-    The cells are rendered by the collector, and the provenance file is the one it writes before it starts a
-    cell. Returns the plan and the folder of each cell by its phase.
-    """
-    plan, overrides = _plan(*flags)
-    root.mkdir(parents=True)
-    (root / "generator-overrides.json").write_text(json.dumps(overrides))
-    cells = {}
-    for cell in plan.cells:
-        cell_dir = root / "cells" / cell.cell_id
-        raw = cell_dir / "raw" / "pod-0"
-        raw.mkdir(parents=True)
-        _render_cell(plan, cell, cell_dir, overrides)
-        for name in RESULT_FILES:
-            shutil.copy(FIXTURE / cell.workload_kind / name, raw / name)
-        provenance = {
-            "schema_name": "aic_fpm_collector_provenance",
-            "schema_version": 1,
-            "cell_id": cell.cell_id,
-            "plan_sha256": plan.sha256,
-            "attempt_id": ATTEMPT,
-            "backend_version": VLLM_VERSION,
-            "runtime": {"backend": "vllm", "backend_version": VLLM_VERSION},
-        }
-        (raw / "collector-provenance.json").write_text(json.dumps(provenance, sort_keys=True) + "\n")
-        cells[cell.workload_kind] = (cell, cell_dir)
-    assert sorted(cells) == sorted(PHASES)
-    return plan, cells
-
-
-@pytest.fixture(scope="module")
-def published(tmp_path_factory):
-    """The fixture read and published once: the plan, the rows of each phase, and the published pair."""
-    root = tmp_path_factory.mktemp("frozen-vllmbench")
-
-    def unavailable(*_args, **_kwargs):
-        raise RuntimeError("memory estimate intentionally unavailable")
-
-    with pytest.MonkeyPatch.context() as patch:
-        # Plan without a git checkout and without a memory estimate, as test_fpm_vllm_producer.py does.
-        patch.setattr(planner, "_git_revision", lambda: "frozen-fixture-revision")
-        patch.setattr("collector.fpm_forward.memory_admission.KVCacheEstimator.from_request", unavailable)
-        plan, cells = _campaign(root / "campaign")
-        collections, rows = {}, {}
-        for phase, (cell, cell_dir) in cells.items():
-            collections[phase] = validate_native_collection(
-                cell,
-                cell_dir / "raw",
-                expected_plan_sha256=plan.sha256,
-                expected_attempt_id=ATTEMPT,
-                expected_backend="vllm",
-                expected_moe=False,
+def _built(fpm, count=None, *, gpu=True):
+    """The step record that the module makes of the first ``count`` recorded passes of a point, or of all of them."""
+    evidence = fpm["benchmark_measurement"]
+    raw_fpms = evidence["raw_fpms"][:count]
+    passes, iterations = [], []
+    for raw in raw_fpms:
+        sample = raw["benchmark_sample"]
+        passes.append(
+            record.pass_record(
+                start=sample["timing"]["start_monotonic"],
+                end=sample["timing"]["end_monotonic"],
+                basis=sample["timing"]["basis"],
+                forward_index=sample["forward_index"],
+                scheduled=raw["scheduled_requests"],
+                graph=_graph(sample),
             )
-            rows[phase] = aggregate_cell(plan, cell, cell_dir, expected_attempt_id=ATTEMPT)
-        systems = root / "systems"
-        parquet, metadata, skipped = write_formal_database(
-            plan, [row for phase in PHASES for row in rows[phase]], systems_root=systems / "data"
         )
-        assert skipped == ()
-        committed = validate_formal_database_commit(
-            parquet, metadata, plan, required_cells=tuple(cell for cell, _cell_dir in cells.values())
-        )
-    shutil.copy(Path(aisim_core.__file__).parent / "systems" / f"{SYSTEM}.yaml", systems)
+        iterations.append((sample["gpu_timing"]["iteration_index"], sample["gpu_timing"]["elapsed_ms"]))
+    return record.step_record(
+        benchmark_id=fpm["counter_id"],
+        dp_rank=fpm["dp_rank"],
+        passes=passes,
+        iterations=iterations if gpu else None,
+        planned_samples=evidence["expected_internal_samples"],
+        prompts={"sha256": evidence["prompts"]["sha256"], "requests": len(evidence["prompts"]["requests"])},
+        preparation=evidence["preparation"],
+    )
+
+
+def _renamed(fpm):
+    """The step record that a recorded one gives when its keys are renamed; no time is computed here."""
+    evidence = fpm["benchmark_measurement"]
+    raw_fpms = evidence["raw_fpms"]
+    samples = [raw["benchmark_sample"] for raw in raw_fpms]
+    methods = {"single_step": "single_sample", "last_step": "single_sample"}
     return {
-        "plan": plan,
-        "cells": cells,
-        "collections": collections,
-        "rows": rows,
-        "sidecar": json.loads(metadata.read_text()),
-        "committed": committed,
-        "systems": systems,
+        "counter_id": fpm["counter_id"],
+        "dp_rank": fpm["dp_rank"],
+        "wall_time": fpm["wall_time"],
+        "gpu_time": fpm["gpu_time"],
+        "scheduled_requests": {key: fpm["scheduled_requests"][key] for key in contract.SCHEDULED_REQUEST_KEYS},
+        "estimate": {
+            "method": methods[evidence["estimate"]["method"]],
+            "sample_indices": evidence["estimate"]["raw_sample_indices"],
+            "spread": None,
+            "repeats": 0,
+        },
+        "samples": [
+            {
+                "index": sample["sample_index"],
+                "wall_time": raw["wall_time"],
+                "gpu_time": raw["gpu_time"],
+                "basis": sample["timing"]["basis"],
+                "start": sample["timing"]["start_monotonic"],
+                "end": sample["timing"]["end_monotonic"],
+                "graph": sample["cudagraph"]["runtime_mode"],
+            }
+            for raw, sample in zip(raw_fpms, samples, strict=True)
+        ],
+        "vllm": {
+            "forward_index": [sample["forward_index"] for sample in samples],
+            "iteration_index": [sample["gpu_timing"]["iteration_index"] for sample in samples],
+            "elapsed_ms": [sample["gpu_timing"]["elapsed_ms"] for sample in samples],
+            "graphs": [
+                {
+                    "unpadded_tokens": sample["cudagraph"]["num_unpadded_tokens"],
+                    "padded_tokens": sample["cudagraph"]["num_padded_tokens"],
+                    "paddings": sample["cudagraph"]["num_paddings"],
+                }
+                for sample in samples
+            ],
+            "scheduled": [raw["scheduled_requests"] for raw in raw_fpms],
+            "prompts": {"sha256": evidence["prompts"]["sha256"], "requests": len(evidence["prompts"]["requests"])},
+            "preparation": {
+                key: evidence["preparation"][key] for key in ("completed_points_before", "warmup_records_before")
+            },
+            "planned_samples": evidence["expected_internal_samples"],
+        },
     }
 
 
+def _measurements(phase, *, gpu=True):
+    payload = _rank_file(phase)
+    skip_reason = (payload.get("kvwarm") or {}).get("skip_reason")
+    rows = []
+    for row in payload["results"]:
+        point = {key: row["point"][key] for key in POINT_KEYS}
+        state, method = record.row_state(point, skip_reason)
+        rows.append(
+            {
+                "point": point,
+                "state": state,
+                "state_method": method,
+                "rank_fpms": {0: _built(row["fpms"][0], gpu=gpu)},
+            }
+        )
+    return rows
+
+
 def test_the_fixture_is_what_the_launcher_wrote_in_a_gpu_timed_cell():
-    manifest = _manifest()
+    manifest = json.loads((FIXTURE / "benchmark-points.json").read_text())
     size = 0
     files = {}
     for path in sorted(FIXTURE.rglob("*")):
@@ -204,122 +184,93 @@ def test_the_fixture_is_what_the_launcher_wrote_in_a_gpu_timed_cell():
     files.pop("README.md")
     assert listed == files
     for phase in PHASES:
-        rank = _rank_file(phase)
-        assert rank["producer"]["name"] == VLLMBENCH_PRODUCER_NAME
-        assert rank["producer"]["written_by"] == "scheduler"
-        assert rank["producer"]["vllm_version"] == rank["engine"]["versions"]["vllm"] == VLLM_VERSION
-        assert (rank["status"], rank["valid"], rank["usable"]) == ("complete", True, True)
-        assert rank["config"]["mode"] == phase
-        assert (rank["gpu_timing"]["requested"], rank["gpu_timing"]["status"]) == ("cuda-event", "complete")
-        # The points of the run are those of the manifest, and every recorded step has its GPU time.
-        assert sorted(_retained(phase)) == sorted(_coordinates(point) for point in manifest[phase])
-        for fpm in _retained(phase).values():
-            assert fpm["gpu_time"] > 0 and fpm["wall_time"] > 0
-            for raw in fpm["benchmark_measurement"]["raw_fpms"]:
-                assert raw["gpu_time"] * 1000 == pytest.approx(raw["benchmark_sample"]["gpu_timing"]["elapsed_ms"])
-        # A collector cell names the executor backend, and the launcher records the one the engine ran with.
-        engine = rank["launcher"]["engine"]
-        assert (engine["distributed_executor_backend"], engine["distributed_executor_backend_defaulted"]) == (
-            "mp",
-            False,
+        payload = _rank_file(phase)
+        assert (payload["schema_version"], payload["status"], payload["config"]["mode"]) == (2, "complete", phase)
+        assert payload["engine"]["versions"]["vllm"] == VLLM_VERSION
+        assert payload["gpu_timing"]["status"] == "complete"
+        # The points of the run are those of the manifest.
+        coordinates = ("batch_size", "total_prefill_tokens", "total_kv_read_tokens")
+        assert sorted([row["point"][key] for key in coordinates] for row in payload["results"]) == sorted(
+            [point.get(key, 0) for key in coordinates] for point in manifest[phase]
         )
-        merged = json.loads((FIXTURE / phase / "benchmark_merged.json").read_text())
-        assert merged["launcher"] == rank["launcher"]
-        assert len(merged["results"]) == len(manifest[phase])
-        assert json.loads((FIXTURE / phase / "benchmark_merged_worker_probe.json").read_text())
 
 
-def test_the_reader_takes_the_gpu_time_of_every_point_of_both_cells(published):
-    manifest = _manifest()
-    for phase in PHASES:
-        collection = published["collections"][phase]
-        assert collection.gpu_timed is True
-        assert collection.gpu_timing["status"] == "complete"
-        assert len(collection.points) == len(manifest[phase])
-        retained = _retained(phase)
-        rows = published["rows"][phase]
-        assert sorted(_coordinates(row) for row in rows) == sorted(retained)
-        for row in rows:
-            fpm = retained[_coordinates(row)]
-            assert row["workload_kind"] == phase
-            assert row["measurement_policy"] == VLLM_SELFBENCH_CUDA_POLICY == "vllm_selfbench_ar_model_step_cuda_v1"
-            assert row["timing_scope"] == "model_step_cuda"
-            assert (row["measurement_reduction"], row["source_sample_count"]) == ("single_sample", 1)
-            # The row holds the GPU time of the step, not the host-clock interval beside it.
-            assert row["latency_ms"] == pytest.approx(fpm["gpu_time"] * 1000, rel=1e-12)
-            assert row["latency_ms"] != pytest.approx(fpm["wall_time"] * 1000, rel=1e-6)
-    # A dense model whose engine names the Hub snapshot it loaded offline: the decode rows keep the regime of the
-    # self-benchmark. A prefill row carries no regime; the rank file says that the prefix of the one cached
-    # point was seeded by real forward passes.
-    assert {row["kv_seed_regime"] for row in published["rows"]["decode"]} == {"skip:dense_model_content_insensitive"}
-    assert {row["kv_seed_regime"] for row in published["rows"]["prefill"]} == {"n/a"}
-    assert sorted(row["kv_seed_regime"] for row in _rank_file("prefill")["results"]) == [
-        "not_applicable",
-        "not_applicable",
-        "real_prefix",
+@pytest.mark.parametrize("phase", PHASES)
+def test_the_passes_of_the_engine_give_the_records_that_were_published(phase):
+    rows = _rank_file(phase)["results"]
+    built = [_built(row["fpms"][0]) for row in rows]
+    assert built == [_renamed(row["fpms"][0]) for row in rows]
+    assert [(entry["gpu_time"], entry["wall_time"]) for entry in built] == PUBLISHED[phase]
+    # The kept pass is the one pass of a prefill point and the steady pass of a decode point.
+    assert {tuple(entry["estimate"]["sample_indices"]) for entry in built} == {(0,) if phase == "prefill" else (1,)}
+
+
+@pytest.mark.parametrize("phase", PHASES)
+def test_the_state_words_are_those_of_the_files(phase):
+    methods = [row["state_method"] or "not_applicable" for row in _measurements(phase)]
+    assert methods == [row["kv_seed_regime"] for row in _rank_file(phase)["results"]]
+    assert (
+        methods
+        == {
+            "prefill": ["not_applicable", "not_applicable", "real_prefix"],
+            "decode": ["skip:dense_model_content_insensitive"] * 3,
+        }[phase]
+    )
+
+
+@pytest.mark.parametrize("gpu", [True, False])
+@pytest.mark.parametrize("phase", PHASES)
+def test_the_rows_hold_what_a_row_must_hold(phase, gpu):
+    rows = _measurements(phase, gpu=gpu)
+    assert [record.point_problem(row["point"], row["rank_fpms"][0]) for row in rows] == [None] * 3
+    record.check_rows(rows, ranks=1, gpu_time=gpu, repeats=3)
+    with pytest.raises(ValueError, match="benchmark_id=1, rank 0"):
+        record.check_rows(rows, ranks=1, gpu_time=not gpu, repeats=3)
+    if phase == "decode" and gpu:
+        # A steady pass whose GPU time is longer than the time between the two outputs around it is a real reading.
+        steady = rows[0]["rank_fpms"][0]["samples"][1]
+        assert steady["gpu_time"] > steady["wall_time"]
+
+    document = request_document(phases=(phase,))
+    if gpu:
+        document["measurement"] = {"clock": "gpu"}
+    payload = rank_result(document, points=[row["point"] for row in rows], with_gpu_time=gpu)
+    if phase == "decode":
+        payload["protocol"]["state"]["decode_context"]["resolved"] = "synthetic"
+    payload["results"] = [
+        {**{key: row[key] for key in ("point", "state", "state_method")}, "fpms": [row["rank_fpms"][0]]} for row in rows
     ]
+    contract.validate_result(payload)
+    assert record.measurements_of([payload]) == rows
 
 
-def test_the_published_pair_carries_the_policy_of_the_gpu_time(published):
-    sidecar = published["sidecar"]
-    assert sidecar["measurement_policy"] == VLLM_SELFBENCH_CUDA_POLICY
-    assert sidecar["timing_scope"] == "model_step_cuda"
-    assert sidecar["schema_version"] == 7
-    # The commit holds the rows of both cells and of no other.
-    assert sorted(published["committed"]["cell_rows"]) == sorted(
-        published["cells"][phase][0].cell_id for phase in PHASES
-    )
+@pytest.mark.parametrize("phase", PHASES)
+def test_the_rows_reach_the_launcher_unchanged(phase, tmp_path):
+    rows = _measurements(phase)
+    writer = reports.ReportWriter(str(tmp_path), "run-0001", 0)
+    for row in rows:
+        writer.write("measured", row)
+    writer.close()
+    found = reports.ReportReader(str(tmp_path), "run-0001", 1).poll()
+    assert [{key: report[key] for key in reports.REPORT_KEYS["measured"]} for report in found] == rows
 
 
-def test_the_rust_loader_prices_every_row_with_the_gpu_time_of_its_step(published):
-    profile = json.loads((FIXTURE / "fpm-model-profile.json").read_text())
-    (deployment,) = profile["deployments"]
-    model = RustForwardPassPerfModel.best_available(
-        ForwardPassPerfModelConfig(
-            model=MODEL,
-            system=SYSTEM,
-            backend="vllm",
-            backend_version=VLLM_VERSION,
-            worker_type="aggregated",
-            tp=deployment["tp"],
-            pp=deployment["pp"],
-            attention_dp=deployment["dp"],
-            moe_tp_size=deployment["moe_tp"],
-            moe_ep_size=deployment["moe_ep"],
-            fpm_profile=profile,
-            systems_paths=(str(published["systems"]),),
-            estimation_mode="fpm_interpolation",
-            fallback_policy="deny",
-            estimator_config={"fpm_interpolation": {"method": "direct"}, "correction": {"enabled": False}},
-        )
-    )
-    try:
-        for phase in PHASES:
-            retained = _retained(phase)
-            for row in published["rows"][phase]:
-                batch, new_tokens, kv_tokens = _coordinates(row)
-                if phase == "prefill":
-                    scheduled = {
-                        "num_prefill_requests": batch,
-                        "sum_prefill_tokens": new_tokens,
-                        "sum_prefill_kv_tokens": kv_tokens,
-                    }
-                else:
-                    scheduled = {"num_decode_requests": batch, "sum_decode_kv_tokens": kv_tokens}
-                # One entry per attention-DP rank; the cells of the fixture have one rank.
-                priced = model.estimate_forward_pass_time_ms([{"version": 1, "scheduled_requests": scheduled}])
-                assert priced == pytest.approx(retained[_coordinates(row)]["gpu_time"] * 1000, rel=1e-9)
-    finally:
-        model.close()
+def test_the_admission_pass_of_a_recorded_decode_point_is_no_measurement():
+    for row in _rank_file("decode")["results"]:
+        built = _built(row["fpms"][0], count=1)
+        assert built["estimate"]["sample_indices"] == [0]
+        # It reads one token per request less than the point asks for.
+        short = row["point"]["total_kv_read_tokens"] - built["scheduled_requests"]["sum_decode_kv_tokens"]
+        assert short == row["point"]["batch_size"]
+        assert record.point_problem(row["point"], built) == "measured_decode_context_mismatch"
 
 
-def test_a_plan_on_the_host_clock_refuses_the_gpu_timed_files(tmp_path, monkeypatch):
-    def unavailable(*_args, **_kwargs):
-        raise RuntimeError("memory estimate intentionally unavailable")
-
-    monkeypatch.setattr(planner, "_git_revision", lambda: "frozen-fixture-revision")
-    monkeypatch.setattr("collector.fpm_forward.memory_admission.KVCacheEstimator.from_request", unavailable)
-    plan, cells = _campaign(tmp_path / "campaign", "--fpm-timing-source", "host")
-    for cell, cell_dir in cells.values():
-        with pytest.raises(ValueError, match="does not match the clock of its plan"):
-            aggregate_cell(plan, cell, cell_dir, expected_attempt_id=ATTEMPT)
+def test_the_rows_of_a_run_are_held_in_their_order():
+    rows = _measurements("decode")
+    with pytest.raises(ValueError, match="benchmark_id=2, rank 0: completed_points_before is 1, the row is number 0"):
+        record.check_rows([rows[1], rows[0], rows[2]], ranks=1, gpu_time=True, repeats=3)
+    swapped = copy.deepcopy(rows)
+    first, second = (row["rank_fpms"][0]["vllm"]["preparation"] for row in swapped[:2])
+    first["completed_points_before"], second["completed_points_before"] = 1, 0
+    with pytest.raises(ValueError, match="benchmark_id=1, rank 0: sample 0: the forward index .* does not rise"):
+        record.check_rows([swapped[1], swapped[0], swapped[2]], ranks=1, gpu_time=True, repeats=3)

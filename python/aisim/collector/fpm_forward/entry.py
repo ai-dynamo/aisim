@@ -259,6 +259,7 @@ def _resolve_inputs(
         },
         generator_overrides=generator_overrides,
         system_spec=system_spec,
+        smoke=bool(getattr(args, "smoke", False)),
         **runtime_inputs,
     )
     return plan, generator_overrides

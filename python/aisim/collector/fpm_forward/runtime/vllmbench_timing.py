@@ -10,25 +10,23 @@
 vLLM 0.35.0 and later can time every engine iteration with two CUDA events on the output worker's stream, one
 before ``Worker.execute_model`` and one after ``Worker.sample_tokens`` returns. The time leaves the worker as a
 record (``SchedulerIterationDetails``, field ``elapsed_ms``), with the step's own reply or with a later one. This
-module decides whether a run uses that time, pairs every record with the scheduler step it timed, tells the
-benchmark when a measurement point has all its records, and builds the ``gpu_timing`` pieces of the result file.
+module decides whether a run uses that time, pairs every record with the scheduler step it timed, and tells the
+benchmark when a measurement point has all its records. It also holds the one parser of vLLM version texts.
 
 It runs inside the vLLM pod, in the EngineCore process (tracker) and in the launcher (decision), where AISim is not
-installed. It imports the standard library only: no vLLM and no torch, neither at module level nor in a function.
-Records, iteration details and stats objects are read by attribute name. It imports no other ``vllmbench_*``
-module. It reads one environment variable, ``VLLM_ENABLE_V1_MULTIPROCESSING``, and only to name a failed gate
-condition (``gate_facts``). Nothing here is thread-safe: one tracker belongs to one scheduler, and vLLM calls a
-scheduler from the EngineCore thread alone.
+installed, and on the collector host, which reads the version rules. It imports the standard library only: no vLLM
+and no torch, neither at module level nor in a function. Records, iteration details and stats objects are read by
+attribute name. It imports no other ``vllmbench_*`` module. It reads one environment variable,
+``VLLM_ENABLE_V1_MULTIPROCESSING``, and only to name a failed gate condition (``gate_facts``). Nothing here is
+thread-safe: one tracker belongs to one scheduler, and vLLM calls a scheduler from the EngineCore thread alone.
 
 Public names
 ------------
-Decision: ``TIMING_SOURCES``, ``normalize_timing_source``, ``parse_version``, ``supports_gpu_timing``,
-``gate_facts``, ``decide_timing_source``, ``TimingDecision``, ``give_up_gpu_timing``, ``timing_failure``.
-Tracking: ``IterationTracker`` (``issue``, ``complete``, ``ingest``, ``remember_stats``, ``poll``, ``settled``,
-``pending``, ``elapsed_ms``, ``iteration_index``, ``sample_gpu_timing``, ``invalidate``, ``valid``,
-``invalid_reason``, ``counters``, ``delivery_lags``), ``StatsHarvest``, ``FlushBudget`` (``check``) with the verdicts
-``FLUSH_SETTLED``, ``FLUSH_KEEP_FLUSHING`` and ``FLUSH_GIVE_UP``.
-Result file: ``gpu_timing_block``, ``gpu_time_seconds`` and ``IterationTracker.sample_gpu_timing``.
+Decision: ``TIMING_SOURCES``, ``parse_version``, ``supports_gpu_timing``, ``gate_facts``, ``decide_timing_source``,
+``TimingDecision``, ``give_up_gpu_timing``, ``timing_failure``.
+Tracking: ``IterationTracker``, ``StatsHarvest``, ``FlushBudget`` with the verdicts ``FLUSH_SETTLED``,
+``FLUSH_KEEP_FLUSHING`` and ``FLUSH_GIVE_UP``.
+Words of a result: ``STATUS_COMPLETE``, ``STATUS_UNAVAILABLE``, ``STATUS_INVALID`` and the four ``GPU_TIMING_*``.
 
 What vLLM does (v0.35.0)
 ------------------------
@@ -58,8 +56,8 @@ What vLLM does (v0.35.0)
 The timing-source decision
 --------------------------
 ``decide_timing_source(requested, vllm_version, gpu_iteration_timing=..., collect_stats=..., gate_detail=...)``
-returns a ``TimingDecision`` with ``requested`` (``auto``, ``cuda-event`` or ``host``), ``enabled``, ``status``
-(``available`` or ``unavailable``) and ``reason``. The reasons, in the order they are tested::
+returns a ``TimingDecision`` with ``requested`` (``auto``, ``cuda-event`` or ``host``), ``enabled`` and
+``reason``. The reasons, in the order they are tested::
 
     disabled_by_flag              requested is "host"
     vllm_version_unparsed         the version text is not a version
@@ -70,8 +68,8 @@ returns a ``TimingDecision`` with ``requested`` (``auto``, ``cuda-event`` or ``h
 The two facts may be left out (``None``) while the engine config does not exist yet: the launcher calls the
 function first with the version alone, and ``enabled`` then says whether to ask the engine for iteration details
 (``enable_logging_iteration_details``, and stats collection). Once a config exists, the launcher and the scheduler
-call it again with ``collect_stats`` and ``**gate_facts(vllm_config)``. ``timing_failure(decision, invalid_reason)``
-is the text a run that requires GPU timing (``cuda-event``) fails with, or ``None``.
+call it again with ``collect_stats`` and ``**gate_facts(vllm_config)``. ``timing_failure(decision)`` is the text a
+run that requires GPU timing (``cuda-event``) and has none fails with, or ``None``.
 
 The ranks of an attention-DP group run on one clock. A rank whose decision is ``enabled`` and whose group holds a
 rank without GPU timing takes ``give_up_gpu_timing(decision, reason)`` before its first step: the same request,
@@ -116,34 +114,11 @@ was not needed changes nothing. Records that reach the scheduler in another orde
 the tracker invalid. By the source, that takes a dummy batch that runs while the reply of an earlier step is still
 in the engine's batch queue, which needs attention DP and a queue deeper than two (``async_scheduling_depth > 2``).
 
-Wiring a scheduler
-------------------
-The scheduler creates one tracker when the decision is ``enabled`` and calls it at four places::
-
-    import vllmbench_timing as timing
-
-    decision = timing.decide_timing_source(
-        requested, vllm_version, collect_stats=self.collect_stats, **timing.gate_facts(self.vllm_config)
-    )
-    self._gpu = timing.IterationTracker(allow_dummy=data_parallel_size > 1) if decision.enabled else None
-
-    def schedule(self, *args, **kwargs):
-        output = ...  # built by the parent or by hand, with iteration_details
-        if self._gpu is not None and output.total_num_scheduled_tokens > 0:
-            ordinal = self._gpu.issue(output.iteration_details)
-        return output
-
-    def update_from_output(self, scheduler_output, model_runner_output):
-        outputs = super().update_from_output(scheduler_output, model_runner_output)
-        if self._gpu is not None and scheduler_output.total_num_scheduled_tokens > 0:
-            ordinal = self._gpu.complete(model_runner_output.iteration_records)
-        return outputs
-
-    def make_stats(self, *args, **kwargs):
-        stats = super().make_stats(*args, **kwargs)
-        if self._gpu is not None:
-            self._gpu.remember_stats(stats)
-        return stats
+What the scheduler calls
+------------------------
+``vllmbench_scheduler`` creates one tracker when the decision is ``enabled`` and calls ``issue`` for every non-empty
+step that leaves ``schedule()``, ``complete`` with the records that came with its output and ``remember_stats`` with
+what ``make_stats()`` returns.
 
 ``issue`` and ``complete`` must see every non-empty step from the engine's first one on: warm-up, staging, the
 recorded steps and the flush steps. ``complete`` returns the ordinal of the step whose output it was given, because
@@ -165,19 +140,15 @@ steps and asks ``check()`` whenever it decides what to do next::
 Every non-empty step issued after the budget was created counts as one of its flush steps; they go through
 ``issue`` and ``complete`` like any step and are never recorded as samples. The budget gives up when the outputs
 of ``max_steps`` flush steps were seen, or ``time_limit_s`` passed, and the point is still not settled; it then
-invalidates the tracker with the reason. ``flush_steps_in_flight`` lets a state machine wait for the output of the
-flush step it already issued instead of issuing a second one.
+invalidates the tracker with the reason.
 
-Result file
------------
-``gpu_timing_block(decision, invalid_reason=tracker.invalid_reason)`` is the top-level ``gpu_timing`` object:
-``unavailable`` with the decision's reason when GPU timing was not enabled, ``invalid`` with the tracker's reason,
-else ``complete``. ``tracker.sample_gpu_timing(ordinal)`` is the ``benchmark_sample.gpu_timing`` object of one
-recorded step, ``{"iteration_index": ..., "elapsed_ms": ...}``, and ``gpu_time_seconds(elapsed_ms)`` its
-``gpu_time``. A sample carries the two exactly when the block says ``complete``: a writer drops them from the
-samples it already holds when the tracker became invalid later. ``tracker.counters()`` is a dict of whole numbers
-for a diagnostic entry; the block itself holds seven keys and no other: ``requested``, ``status``, ``reason``,
-``source``, ``timing_scope``, ``clock`` and ``span``.
+What a result records
+---------------------
+A recorded step has two facts: ``tracker.iteration_index(ordinal)`` and ``tracker.elapsed_ms(ordinal)``, vLLM's
+time in milliseconds, unchanged. ``tracker.counters()`` is a dict of whole numbers that describes the run. The
+timing of a rank has one of three states: ``unavailable`` with the decision's reason when GPU timing was not
+enabled, ``invalid`` with the tracker's reason when it was lost on the way, else ``complete``. The four
+``GPU_TIMING_*`` words name the time itself: where it comes from, what it covers, its clock and its span.
 
 Checked against
 ---------------
@@ -212,14 +183,10 @@ TIMING_SOURCE_CUDA_EVENT = "cuda-event"
 TIMING_SOURCE_HOST = "host"
 TIMING_SOURCES = (TIMING_SOURCE_AUTO, TIMING_SOURCE_CUDA_EVENT, TIMING_SOURCE_HOST)
 
-# ``gpu_timing.status`` of the result file.
+# The state of the GPU timing of a rank at the end of its run.
 STATUS_COMPLETE = "complete"
 STATUS_UNAVAILABLE = "unavailable"
 STATUS_INVALID = "invalid"
-
-# ``TimingDecision.status``.
-DECISION_AVAILABLE = "available"
-DECISION_UNAVAILABLE = "unavailable"
 
 REASON_DISABLED_BY_FLAG = "disabled_by_flag"
 REASON_VERSION_UNPARSED = "vllm_version_unparsed"
@@ -231,7 +198,7 @@ GATE_UNEXPLAINED = "gpu_iteration_timing"
 # The config has no such attribute at all.
 GATE_MISSING = "gpu_iteration_timing_missing"
 
-# The constant fields of the ``gpu_timing`` object.
+# What a result says of the GPU time it holds.
 GPU_TIMING_SOURCE = "vllm_iteration_record"
 GPU_TIMING_SCOPE = "model_step_cuda"
 GPU_TIMING_CLOCK = "cuda_event"
@@ -328,24 +295,6 @@ class TimingDecision:
     enabled: bool
     reason: str | None = None
 
-    @property
-    def status(self) -> str:
-        return DECISION_AVAILABLE if self.enabled else DECISION_UNAVAILABLE
-
-
-def normalize_timing_source(value: object) -> str:
-    """One of ``TIMING_SOURCES`` for the text of the flag; ``None`` and the empty text are ``auto``."""
-    if value is None:
-        return TIMING_SOURCE_AUTO
-    if not isinstance(value, str):
-        raise ValueError(f"timing source must be one of {', '.join(TIMING_SOURCES)}; got {value!r}")
-    text = value.strip().lower()
-    if not text:
-        return TIMING_SOURCE_AUTO
-    if text not in TIMING_SOURCES:
-        raise ValueError(f"timing source must be one of {', '.join(TIMING_SOURCES)}; got {value!r}")
-    return text
-
 
 def _v1_multiprocessing_enabled() -> bool:
     return bool(int(os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1")))
@@ -354,8 +303,8 @@ def _v1_multiprocessing_enabled() -> bool:
 # The conditions of ``VllmConfig.gpu_iteration_timing``: a name for the reason text and a function that says
 # whether the condition holds for a config. They stand in the order the property tests them, except its first,
 # ``enable_logging_iteration_details``, which stands last: once another condition has closed the gate the
-# launcher switches that option off on the config it hands to EngineCore (vllmbench_launcher.py ``_prepare``),
-# and the scheduler, which decides again on that config, then names the condition the launcher named.
+# launcher switches that option off on the config it hands to EngineCore (vllmbench_launcher.py), and the
+# scheduler, which decides again on that config, then names the condition the launcher named.
 _GATE_CONDITIONS: tuple[tuple[str, Callable[[object], bool]], ...] = (
     ("api_process_count", lambda c: c.parallel_config._api_process_count == 1),
     ("runner_type", lambda c: c.model_config is not None and c.model_config.runner_type == "generate"),
@@ -395,7 +344,7 @@ def gate_facts(vllm_config: object) -> dict:
 
 
 def decide_timing_source(
-    requested: object,
+    requested: str,
     vllm_version: object,
     *,
     gpu_iteration_timing: bool | None = None,
@@ -408,9 +357,10 @@ def decide_timing_source(
     ``None`` means the fact is not known yet and does not stand in the way. ``gate_detail`` is the name
     ``gate_facts`` found for a false gate.
     """
-    source = normalize_timing_source(requested)
+    if requested not in TIMING_SOURCES:
+        raise ValueError(f"timing source must be one of {', '.join(TIMING_SOURCES)}; got {requested!r}")
     reason: str | None = None
-    if source == TIMING_SOURCE_HOST:
+    if requested == TIMING_SOURCE_HOST:
         reason = REASON_DISABLED_BY_FLAG
     elif _parse_version(vllm_version) is None:
         reason = REASON_VERSION_UNPARSED
@@ -420,31 +370,27 @@ def decide_timing_source(
         reason = REASON_GATE_PREFIX + (gate_detail or GATE_UNEXPLAINED)
     elif collect_stats is not None and not collect_stats:
         reason = REASON_GATE_PREFIX + GATE_COLLECT_STATS
-    return TimingDecision(requested=source, enabled=reason is None, reason=reason)
+    return TimingDecision(requested=requested, enabled=reason is None, reason=reason)
 
 
 def give_up_gpu_timing(decision: TimingDecision, reason: str) -> TimingDecision:
     """The decision of a run that drops GPU timing before it issued a step: the same request, not enabled.
 
     For an attention-DP rank whose group holds a rank without GPU timing; ``reason`` names that rank. The run
-    is then one that never timed on the GPU: it keeps no tracker, ``gpu_timing_block`` says ``unavailable``
-    with ``reason``, and ``timing_failure`` fails it when it requires GPU timing.
+    is then one that never timed on the GPU: it keeps no tracker, its timing is ``unavailable`` with
+    ``reason``, and ``timing_failure`` fails it when it requires GPU timing.
     """
     return dataclasses.replace(decision, enabled=False, reason=reason)
 
 
-def timing_failure(decision: TimingDecision, invalid_reason: str | None = None) -> str | None:
-    """Why a run that requires GPU timing must fail, or ``None`` when it may go on.
+def timing_failure(decision: TimingDecision) -> str | None:
+    """Why a run cannot start with this decision, ``gpu_timing_unavailable:<reason>``, or ``None`` when it can.
 
-    Only ``cuda-event`` requires it. The text is ``gpu_timing_unavailable:<reason>`` when the decision did not
-    enable GPU timing and ``gpu_timing_invalid:<reason>`` when the tracker became invalid.
+    Only ``cuda-event`` requires GPU timing. A run that loses it after the start fails whatever it asked for; the
+    scheduler ends it by the tracker's ``invalid_reason``.
     """
-    if decision.requested != TIMING_SOURCE_CUDA_EVENT:
-        return None
-    if not decision.enabled:
+    if decision.requested == TIMING_SOURCE_CUDA_EVENT and not decision.enabled:
         return f"gpu_timing_unavailable:{decision.reason}"
-    if invalid_reason is not None:
-        return f"gpu_timing_invalid:{invalid_reason}"
     return None
 
 
@@ -702,13 +648,8 @@ class IterationTracker:
         paired = self._paired.get(ordinal)
         return None if paired is None else paired[0]
 
-    def sample_gpu_timing(self, ordinal: int) -> dict | None:
-        """The ``benchmark_sample.gpu_timing`` object of a recorded step, ``None`` when it has no GPU time."""
-        paired = self._paired.get(ordinal)
-        return None if paired is None else {"iteration_index": paired[0], "elapsed_ms": paired[1]}
-
     def counters(self) -> dict:
-        """Whole numbers that describe the run so far, for a diagnostic entry of the result file.
+        """Whole numbers that describe the run so far, for the record of a rank in a result.
 
         ``records_seen`` counts every record once, dummy records included; ``duplicate_records`` counts the times
         a record came again. ``max_delivery_lag_steps`` is the largest number of later steps whose output was
@@ -764,17 +705,9 @@ class FlushBudget:
         self._first_flush_ordinal = tracker.issued_steps
 
     @property
-    def flush_steps_issued(self) -> int:
-        return self._tracker.issued_steps - self._first_flush_ordinal
-
-    @property
     def flush_steps_completed(self) -> int:
         """Flush steps whose output was handed back."""
         return max(0, self._tracker.completed_steps - self._first_flush_ordinal)
-
-    @property
-    def flush_steps_in_flight(self) -> int:
-        return self.flush_steps_issued - self.flush_steps_completed
 
     def check(self) -> str:
         """``FLUSH_SETTLED``, ``FLUSH_KEEP_FLUSHING`` or ``FLUSH_GIVE_UP`` for the point, as of now."""
@@ -792,36 +725,3 @@ class FlushBudget:
             tracker.invalidate(f"flush_time_limit:ordinal={waiting},limit_s={self._time_limit_s:g}")
             return FLUSH_GIVE_UP
         return FLUSH_KEEP_FLUSHING
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# Result file
-# ---------------------------------------------------------------------------------------------------------------
-
-
-def gpu_time_seconds(elapsed_ms: float) -> float:
-    """``gpu_time`` of a recorded sample: the record's ``elapsed_ms`` in seconds, the unit of ``wall_time``."""
-    return float(elapsed_ms) / 1000.0
-
-
-def gpu_timing_block(decision: TimingDecision, *, invalid_reason: str | None = None) -> dict:
-    """The top-level ``gpu_timing`` object of a result file.
-
-    ``invalid_reason`` is ``IterationTracker.invalid_reason`` at the end of the run. A caller that passes
-    ``None`` for an enabled decision states that every recorded sample of every measured point has a GPU time.
-    """
-    if not decision.enabled:
-        status, reason = STATUS_UNAVAILABLE, decision.reason
-    elif invalid_reason is not None:
-        status, reason = STATUS_INVALID, str(invalid_reason)
-    else:
-        status, reason = STATUS_COMPLETE, None
-    return {
-        "requested": decision.requested,
-        "status": status,
-        "reason": reason,
-        "source": GPU_TIMING_SOURCE,
-        "timing_scope": GPU_TIMING_SCOPE,
-        "clock": GPU_TIMING_CLOCK,
-        "span": GPU_TIMING_SPAN,
-    }

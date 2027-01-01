@@ -10,45 +10,44 @@
 
 Where it runs
     In the vLLM pod, as a process of its own, started by path by the collector's gate in the place of
-    preflight.py (collector/fpm_forward/runtime/fpm_exec.sh): ``python3 <dir>/vllmbench_preflight.py``. AISim
-    and Dynamo are not installed there. At import the module needs the standard library only. The benchmark's
-    modules lie flat in the same directory and are found because Python puts the directory of a script started
-    by path on ``sys.path``.
+    preflight.py (collector/fpm_forward/runtime/fpm_exec.sh):
+    ``python3 <dir>/vllmbench_preflight.py --request <dir>/request.json``. AISim is not installed there. At
+    import the module needs the standard library only. The benchmark's modules lie flat in the same directory and
+    are found because Python puts the directory of a script started by path on ``sys.path``.
 
 What it checks
-    1. The installed vLLM reports a version, and the version is not below the launcher's
-       ``MIN_SUPPORTED_VERSION`` (0.33.0). A version that is not one of the launcher's ``TESTED_VERSIONS``
-       (0.34.0 and 0.35.0, the releases the benchmark ran on with a real engine; 0.33 is not among them) is
-       said and recorded, and passes: the launcher runs it with the same warning.
-    2. Every module of ``REQUIRED_MODULES`` imports, and so does every other ``vllmbench_*.py`` file beside this
-       one. That proves the staging and the interpreter.
-    3. Every row of ``REQUIRED_NAMES`` is there: the names by which the launcher and vLLM reach the benchmark's
-       scheduler, worker classes, points manifest and timing decision.
-    4. Every vLLM name the benchmark depends on is there: the rows of ``RUNTIME_SEAM_NAMES`` in this file, for
-       the scheduler, the worker and the worker extension, and the rows of ``VLLM_SEAM_NAMES`` in every
-       benchmark module that has such a constant (the launcher and the scheduler have one). A row is
+    1. Every module of ``REQUIRED_MODULES`` imports, and so does every other ``selfbench_*.py`` and
+       ``vllmbench_*.py`` file beside this one. That proves the staging and the interpreter.
+    2. The contract reads the request file. Two values of it decide what is looked up: ``measurement.clock`` and the
+       observer among the engine options.
+    3. The installed vLLM reports a version that is not below the oldest release the benchmark supports
+       (vllmbench_rules.py). A release the benchmark was not tested on is said and recorded, and passes: the
+       launcher says so too and runs it.
+    4. Every row of ``REQUIRED_NAMES`` is there, with the two classes of the observer when the request names one: the
+       names by which the launcher and vLLM reach the benchmark's own classes. So are the vLLM names the benchmark
+       imports, the methods it calls and the fields of the objects it builds by hand: the rows of
+       ``RUNTIME_SEAM_NAMES`` below for the scheduler, the worker and the worker extension, and the rows of
+       ``VLLM_SEAM_NAMES`` in every benchmark module that has such a constant. Plain attributes that it only reads
+       from vLLM's objects are mostly not among them. A row is
        ``(module, name, kind)``; its module must import and hold the name as the kind says. The kinds are a
        name of the module, a class, an attribute of a class, a field of a dataclass, a field of a dataclass
        that has a default (the benchmark builds the object without it), an attribute that the ``__init__`` of
        a class sets on its objects, and a dataclass that the benchmark builds by hand with the keyword
        arguments the row lists (every field without a default must be among them).
     5. GPU iteration timing: whether the installed vLLM offers it, decided as the launcher decides it before an
-       engine config exists (``vllmbench_timing.decide_timing_source`` with the requested timing source and the
+       engine config exists (``vllmbench_timing.decide_timing_source`` with the clock of the request and the
        version). When it does, the rows of ``RUNTIME_GPU_TIMING_SEAM_NAMES`` and of every module's
        ``VLLM_GPU_TIMING_SEAM_NAMES`` must be there too. When it does not, the preflight passes and says that
-       the run will use the host clock, unless the requested timing source is ``cuda-event``.
+       the run will use the host clock, unless the request asks for the GPU clock.
 
     All five run to their end, so one start reports everything that is wrong with an image.
 
 What it does not check
     The gate of vLLM's engine config (``VllmConfig.gpu_iteration_timing``): it needs the config of the model,
-    which the launcher builds; a run that asks for ``cuda-event`` can still be refused there. What only a built
+    which the launcher builds; a run that asks for the GPU clock can still be refused there. What only a built
     engine holds. It builds no engine and loads no model; it imports vLLM modules that the launcher's process,
-    EngineCore or a worker import as well.
-
-The requested timing source
-    ``--benchmark-timing-source`` on this command, else ``DYN_BENCHMARK_TIMING_SOURCE``, else ``auto``: the
-    launcher's flag and variable, so the gate can hand over what it gives the launcher.
+    EngineCore or a worker import as well. Whether the request can be run is the launcher's to say, which leaves a
+    result file for a refusal.
 
 Result
     ``/results/runtime-preflight.json`` on every outcome: the modules, the version and whether it was tested,
@@ -63,40 +62,52 @@ import dataclasses
 import dis
 import importlib
 import json
-import os
 import sys
 from pathlib import Path
 
 _AUDIT_PATH = Path("/results/runtime-preflight.json")
 
 AUDIT_SCHEMA_VERSION = 1
-RUNTIME_CONTRACT = "vllmbench_launcher_seam_v1"
+RUNTIME_CONTRACT = "vllmbench_launcher_seam_v2"
 
-# The modules the launcher and vLLM reach by name. The collector stages them flat beside this file, with the
-# other ``vllmbench_*.py`` files they import; those are found by their file names.
+REQUEST_FLAG = "--request"
+
+# The modules a run needs: those every backend shares, and vLLM's. The collector stages them flat beside this file. A
+# file of the same two families that is not listed is imported as well.
 REQUIRED_MODULES = (
-    "vllmbench_artifact",
+    "selfbench_adapter",
+    "selfbench_artifact",
+    "selfbench_content",
+    "selfbench_contract",
+    "selfbench_driver",
+    "selfbench_grid",
+    "vllmbench_engine",
+    "vllmbench_fpm",
+    "vllmbench_grid",
+    "vllmbench_kv_groups",
     "vllmbench_launcher",
     "vllmbench_points",
+    "vllmbench_record",
+    "vllmbench_reports",
+    "vllmbench_rules",
     "vllmbench_scheduler",
+    "vllmbench_sync",
     "vllmbench_timing",
+    "vllmbench_types",
     "vllmbench_worker",
 )
-MODULE_PREFIX = "vllmbench_"
-LAUNCHER_MODULE = "vllmbench_launcher"
+MODULE_PATTERNS = ("selfbench_*.py", "vllmbench_*.py")
+CONTRACT_MODULE = "selfbench_contract"
+RULES_MODULE = "vllmbench_rules"
 TIMING_MODULE = "vllmbench_timing"
 
-# What the launcher and vLLM look up in the benchmark's own modules: the scheduler class, the worker class of
-# --benchmark-randomize-kda-state, the two worker extensions with the probe the launcher calls by name, the
-# loader of a points manifest and the timing-source decision.
+# What the launcher and vLLM look up in the benchmark's own modules: the scheduler class, the worker class of a
+# random recurrent state, and the worker extension with the probe the launcher calls by name.
 REQUIRED_NAMES = (
     ("vllmbench_scheduler", "VllmBenchScheduler", "class"),
     ("vllmbench_worker", "BenchmarkWorker", "class"),
     ("vllmbench_worker", "FpmBenchmarkWorkerExtension", "class"),
     ("vllmbench_worker", "FpmBenchmarkWorkerExtension.fpm_engine_probe", "attribute"),
-    ("vllmbench_worker", "FpmGcWorkerExtension", "class"),
-    ("vllmbench_points", "load_benchmark_points_file", "name"),
-    ("vllmbench_timing", "decide_timing_source", "name"),
 )
 
 # The constants of seam rows a benchmark module may hold.
@@ -127,6 +138,10 @@ RUNTIME_SEAM_NAMES = (
     ("vllm.v1.core.sched.async_scheduler", "AsyncScheduler.has_requests", "attribute"),
     ("vllm.v1.core.sched.async_scheduler", "AsyncScheduler.add_request", "attribute"),
     ("vllm.v1.core.sched.async_scheduler", "AsyncScheduler.shutdown", "attribute"),
+    ("vllm.v1.core.sched.async_scheduler", "AsyncScheduler.finish_requests", "attribute"),
+    ("vllm.v1.core.sched.async_scheduler", "AsyncScheduler._update_after_schedule", "attribute"),
+    ("vllm.v1.core.sched.async_scheduler", "AsyncScheduler._mamba_block_aligned_split", "attribute"),
+    ("vllm.v1.core.sched.async_scheduler", "AsyncScheduler._free_cow_retained_blocks", "attribute"),
     # The scheduler: the fields of the scheduler steps it builds by hand.
     ("vllm.v1.core.sched.output", "NewRequestData.req_id", "field"),
     ("vllm.v1.core.sched.output", "NewRequestData.prompt_token_ids", "field"),
@@ -140,19 +155,34 @@ RUNTIME_SEAM_NAMES = (
     # The scheduler builds its steps without this field, so it must have a default.
     ("vllm.v1.core.sched.output", "SchedulerOutput.kv_connector_block_state", "optional_field"),
     # The scheduler passes this field in some of the steps it builds and leaves it out in the others, so it
-    # must be there with a default. The worker of --benchmark-randomize-kda-state reads it from a step.
+    # must be there with a default. The worker of a random recurrent state reads it from a step.
     ("vllm.v1.core.sched.output", "SchedulerOutput.new_block_ids_to_zero", "optional_field"),
     # The scheduler: what it reads from a request for the ``prefill_token_ids`` of a step it builds by hand.
     ("vllm.v1.request", "Request._all_token_ids", "instance_attribute"),
-    # The scheduler: what it calls on the KV cache manager and the model config.
+    # The scheduler: what it calls on the KV cache manager, its block pool and the model config, and the unit of a
+    # prefix-cache hit.
+    ("vllm.v1.core.block_pool", "BlockPool.free_blocks", "attribute"),
+    ("vllm.v1.core.block_pool", "BlockPool.get_new_blocks", "attribute"),
+    ("vllm.v1.core.block_pool", "BlockPool.get_num_free_blocks", "attribute"),
+    ("vllm.v1.core.block_pool", "BlockPool.touch", "attribute"),
     ("vllm.v1.core.kv_cache_manager", "KVCacheManager.allocate_slots", "attribute"),
+    ("vllm.v1.core.kv_cache_manager", "KVCacheManager.cache_blocks", "attribute"),
+    ("vllm.v1.core.kv_cache_manager", "KVCacheManager.free", "attribute"),
+    ("vllm.v1.core.kv_cache_manager", "KVCacheManager.get_block_ids", "attribute"),
     ("vllm.v1.core.kv_cache_manager", "KVCacheManager.new_step_starts", "attribute"),
+    ("vllm.v1.core.kv_cache_manager", "KVCacheManager.reset_prefix_cache", "attribute"),
+    ("vllm.v1.core.kv_cache_manager", "KVCacheManager.take_kv_cache_block_copies", "attribute"),
     ("vllm.v1.core.kv_cache_manager", "KVCacheManager.take_new_block_ids", "attribute"),
+    (
+        "vllm.v1.core.single_type_kv_cache_manager",
+        "SingleTypeKVCacheManager.cache_hit_alignment_tokens",
+        "instance_attribute",
+    ),
     ("vllm.config", "ModelConfig.get_vocab_size", "attribute"),
     # The scheduler: the CUDA graph dispatch a model step reports.
     ("vllm.config", "ObservabilityConfig.cudagraph_metrics", "field"),
     ("vllm.v1.outputs", "ModelRunnerOutput.cudagraph_stats", "field"),
-    # The worker of --benchmark-randomize-kda-state and the recurrent-state helper.
+    # The worker of a random recurrent state and the recurrent-state helper.
     ("vllm.v1.kv_cache_interface", "KVCacheConfig", "class"),
     ("vllm.v1.kv_cache_interface", "MambaSpec", "class"),
     ("vllm.v1.outputs", "AsyncModelRunnerOutput", "class"),
@@ -207,12 +237,6 @@ RUNTIME_GPU_TIMING_SEAM_NAMES = (
     # The conditions of vLLM's timing gate are not rows: the timing module reads them only to name the one
     # that closed the gate, and one it cannot read counts as holding.
 )
-
-TIMING_SOURCE_FLAG = "--benchmark-timing-source"
-ENV_TIMING_SOURCE = "DYN_BENCHMARK_TIMING_SOURCE"
-TIMING_SOURCE_AUTO = "auto"
-TIMING_SOURCE_CUDA_EVENT = "cuda-event"
-TIMING_SOURCES = (TIMING_SOURCE_AUTO, TIMING_SOURCE_CUDA_EVENT, "host")
 
 # What an import or a lookup may raise and this file records as a failure. ``SystemExit`` is in it: a module
 # that ends the interpreter while it is imported would otherwise end this process with ITS status, 0 included,
@@ -401,15 +425,25 @@ class _SeamLookup:
 
 
 def _runtime_module_names(directory: Path) -> list[str]:
-    """The required modules, then every other ``vllmbench_*.py`` file of the directory, without this file."""
+    """The required modules, then every other file of the two families in the directory, without this file."""
     own = Path(__file__).stem
+    staged = sorted(path.stem for pattern in MODULE_PATTERNS for path in directory.glob(pattern))
+    return [*REQUIRED_MODULES, *(name for name in staged if name not in REQUIRED_MODULES and name != own)]
+
+
+def _read_request(argv: list[str], contract: object | None, failures: list[str]) -> dict | None:
+    """The request with its defaults, or None: it is not named, or it cannot be read."""
+    if len(argv) != 2 or argv[0] != REQUEST_FLAG:
+        failures.append(f"usage: vllmbench_preflight.py {REQUEST_FLAG} <request file>")
+        return None
+    if contract is None:
+        # The contract module's own failure to import is among the failures already.
+        return None
     try:
-        staged = sorted(path.stem for path in directory.glob(f"{MODULE_PREFIX}*.py"))
-    except OSError:
-        staged = []
-    names = list(REQUIRED_MODULES)
-    names.extend(name for name in staged if name not in names and name != own)
-    return names
+        return contract.load_request(argv[1])["request"]
+    except _RECORDED_ERRORS as error:
+        failures.append(f"cannot read the request {argv[1]}: {_describe(error)}")
+        return None
 
 
 def _check_rows(source: str, rows: object, lookup: _SeamLookup, failures: list[str]) -> list[dict]:
@@ -433,8 +467,8 @@ def _check_rows(source: str, rows: object, lookup: _SeamLookup, failures: list[s
     return checked
 
 
-def _check_version(launcher: object | None, failures: list[str]) -> dict:
-    """Read the installed vLLM version and hold it against the launcher's floor and its tested versions."""
+def _check_version(rules: object | None, timing: object | None, failures: list[str]) -> dict:
+    """Read the installed vLLM version and hold it against the oldest supported and the tested releases."""
     record: dict = {"vllm_version": None, "tested_versions": [], "vllm_version_tested": None, "minimum_version": None}
     try:
         import vllm
@@ -444,91 +478,81 @@ def _check_version(launcher: object | None, failures: list[str]) -> dict:
         failures.append(f"cannot read the vLLM version: {_describe(error)}")
         return record
     record["vllm_version"] = version
-    if launcher is None:
-        # The launcher's own failure to import is among the failures already; the floor is its constant.
+    if rules is None or timing is None:
+        # Their own failures to import are among the failures already.
         return record
     try:
-        tested = [str(item) for item in launcher.TESTED_VERSIONS]
-        floor = tuple(launcher.MIN_SUPPORTED_VERSION)
-        numbers = launcher.release_numbers(version)
+        tested, floor = list(rules.TESTED_RELEASES), rules.MIN_SUPPORTED_RELEASE
+        release = timing.parse_version(version)
     except _RECORDED_ERRORS as error:
-        failures.append(f"cannot hold vLLM {version} against the launcher's versions: {_describe(error)}")
+        failures.append(f"cannot hold vLLM {version} against the supported releases: {_describe(error)}")
         return record
-    record["tested_versions"] = tested
-    record["vllm_version_tested"] = version in tested
-    record["minimum_version"] = ".".join(str(part) for part in floor)
-    if numbers is not None and numbers < floor:
-        failures.append(
-            f"vLLM {version} is older than {record['minimum_version']}, the oldest release the benchmark supports"
-        )
+    record.update(tested_versions=tested, vllm_version_tested=version in tested, minimum_version=_dotted(floor))
+    if release is None:
+        failures.append(f"vLLM {version} is no release: the benchmark needs {_dotted(floor)} or later")
+    elif release < floor:
+        failures.append(f"vLLM {version} is older than {_dotted(floor)}, the oldest release the benchmark supports")
     return record
 
 
-def _requested_timing_source(argv: list[str], environ: dict, failures: list[str]) -> str:
-    """The timing source the launcher will be asked for: the flag on this command, else the variable, else auto."""
-    value, source = None, TIMING_SOURCE_FLAG
-    for index, argument in enumerate(argv):
-        if argument == TIMING_SOURCE_FLAG and index + 1 < len(argv):
-            value = argv[index + 1]
-        elif argument.startswith(f"{TIMING_SOURCE_FLAG}="):
-            value = argument.split("=", 1)[1]
-    if value is None:
-        value, source = environ.get(ENV_TIMING_SOURCE, ""), ENV_TIMING_SOURCE
-        value = value.strip().lower() or TIMING_SOURCE_AUTO
-    if value not in TIMING_SOURCES:
-        failures.append(f"{source} {value!r}: choose from {', '.join(TIMING_SOURCES)}")
-        return TIMING_SOURCE_AUTO
-    return value
+def _dotted(numbers: tuple) -> str:
+    return ".".join(map(str, numbers))
+
+
+def _observer_rows(request: dict | None, rules: object | None) -> tuple:
+    """The rows of the classes that observe the run for the collector, when the request names an observer."""
+    if request is None or rules is None:
+        return ()
+    options = request["engine"]["options"].get(rules.BACKEND)
+    word = options.get("observer") if isinstance(options, dict) else None
+    # A word that is none of the table's is refused by the launcher.
+    paths = rules.OBSERVERS.get(word, ()) if isinstance(word, str) else ()
+    return tuple((*path.rpartition(".")[::2], "class") for path in paths)
 
 
 def _check_gpu_timing(
-    requested: str, version: str | None, modules: dict, lookup: _SeamLookup, failures: list[str]
+    request: dict | None, version: str | None, modules: dict, lookup: _SeamLookup, failures: list[str]
 ) -> tuple[dict, list[dict]]:
     """Say whether the installed vLLM offers GPU iteration timing, and look its names up when it does."""
-    record = {"requested": requested, "available": False, "reason": None}
-    timing = modules.get(TIMING_MODULE)
-    if timing is None or version is None:
-        record["reason"] = "undecided: the timing module or the vLLM version is missing"
+    clock = "auto" if request is None else request["measurement"]["clock"]
+    record = {"requested": clock, "available": False, "reason": None}
+    timing, rules = modules.get(TIMING_MODULE), modules.get(RULES_MODULE)
+    if timing is None or rules is None or version is None:
+        record["reason"] = "undecided: a module of the benchmark or the vLLM version is missing"
         return record, []
     try:
-        decision = timing.decide_timing_source(requested, version)
-        record["available"], record["reason"] = bool(decision.enabled), decision.reason
+        decision = timing.decide_timing_source(rules.CLOCK_WORDS[clock], version)
+        record["available"], record["reason"] = decision.enabled, decision.reason
+        required = timing.timing_failure(decision) is not None
     except _RECORDED_ERRORS as error:
-        failures.append(f"cannot decide the timing source: {_describe(error)}")
+        failures.append(f"cannot decide the clock: {_describe(error)}")
         record["reason"] = "undecided: the decision raised"
         return record, []
     rows: list[dict] = []
     if record["available"]:
         before = len(failures)
-        rows.extend(
-            _check_rows(
-                "vllmbench_preflight.RUNTIME_GPU_TIMING_SEAM_NAMES", RUNTIME_GPU_TIMING_SEAM_NAMES, lookup, failures
-            )
-        )
-        for name, module in modules.items():
-            if hasattr(module, GPU_TIMING_SEAM_CONSTANT):
-                rows.extend(
-                    _check_rows(
-                        f"{name}.{GPU_TIMING_SEAM_CONSTANT}",
-                        getattr(module, GPU_TIMING_SEAM_CONSTANT),
-                        lookup,
-                        failures,
-                    )
-                )
+        source = "vllmbench_preflight.RUNTIME_GPU_TIMING_SEAM_NAMES"
+        rows.extend(_check_rows(source, RUNTIME_GPU_TIMING_SEAM_NAMES, lookup, failures))
+        rows.extend(_module_rows(GPU_TIMING_SEAM_CONSTANT, modules, lookup, failures))
         if len(failures) > before:
             record["available"] = False
             record["reason"] = "names_missing"
-    elif requested == TIMING_SOURCE_CUDA_EVENT:
-        failures.append(
-            f"{TIMING_SOURCE_CUDA_EVENT} timing was requested and vLLM {version} does not offer it: {record['reason']}"
-        )
+    elif required:
+        failures.append(f"the request asks for the {clock} clock, and vLLM {version} has none: {record['reason']}")
     return record, rows
 
 
-def run_checks(argv: list[str] | None = None, environ: dict | None = None) -> dict:
+def _module_rows(constant: str, modules: dict, lookup: _SeamLookup, failures: list[str]) -> list[dict]:
+    """The rows of every benchmark module that has the constant."""
+    rows: list[dict] = []
+    for name, module in modules.items():
+        if hasattr(module, constant):
+            rows.extend(_check_rows(f"{name}.{constant}", getattr(module, constant), lookup, failures))
+    return rows
+
+
+def run_checks(argv: list[str]) -> dict:
     """Run the five checks and return the audit. Nothing is written here."""
-    argv = [] if argv is None else list(argv)
-    environ = dict(os.environ) if environ is None else environ
     failures: list[str] = []
     lookup = _SeamLookup(failures)
 
@@ -536,17 +560,17 @@ def run_checks(argv: list[str] | None = None, environ: dict | None = None) -> di
     modules = {name: lookup.module(name) for name in module_names}
     modules = {name: module for name, module in modules.items() if module is not None}
 
-    version = _check_version(modules.get(LAUNCHER_MODULE), failures)
-    requested = _requested_timing_source(argv, environ, failures)
+    request = _read_request(argv, modules.get(CONTRACT_MODULE), failures)
+    version = _check_version(modules.get(RULES_MODULE), modules.get(TIMING_MODULE), failures)
 
-    seam_names: list[dict] = []
-    seam_names.extend(_check_rows("vllmbench_preflight.REQUIRED_NAMES", REQUIRED_NAMES, lookup, failures))
+    seam_names = _check_rows("vllmbench_preflight.REQUIRED_NAMES", REQUIRED_NAMES, lookup, failures)
+    observers = _observer_rows(request, modules.get(RULES_MODULE))
+    if observers:
+        seam_names.extend(_check_rows("vllmbench_rules.OBSERVERS", observers, lookup, failures))
     seam_names.extend(_check_rows("vllmbench_preflight.RUNTIME_SEAM_NAMES", RUNTIME_SEAM_NAMES, lookup, failures))
-    for name, module in modules.items():
-        if hasattr(module, SEAM_CONSTANT):
-            seam_names.extend(_check_rows(f"{name}.{SEAM_CONSTANT}", getattr(module, SEAM_CONSTANT), lookup, failures))
+    seam_names.extend(_module_rows(SEAM_CONSTANT, modules, lookup, failures))
 
-    gpu_timing, gpu_rows = _check_gpu_timing(requested, version["vllm_version"], modules, lookup, failures)
+    gpu_timing, gpu_rows = _check_gpu_timing(request, version["vllm_version"], modules, lookup, failures)
     seam_names.extend(gpu_rows)
 
     return {
@@ -566,7 +590,7 @@ def _write_audit(audit: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    audit = run_checks(sys.argv[1:] if argv is None else argv)
+    audit = run_checks(sys.argv[1:] if argv is None else list(argv))
     failures = list(audit["failures"])
     try:
         _write_audit(audit)
@@ -580,11 +604,13 @@ def main(argv: list[str] | None = None) -> int:
     timing = audit["gpu_timing"]
     if timing["available"]:
         clock = "GPU iteration timing is available"
+    elif timing["requested"] == "host":
+        clock = "the request asks for the host clock"
     else:
         clock = f"GPU iteration timing is not available ({timing['reason']}): the run uses the host clock"
     if audit["vllm_version_tested"] is False:
-        tested = ", ".join(audit["tested_versions"])
-        print(f"[vllmbench] vLLM {audit['vllm_version']} is not a tested version (tested: {tested})", flush=True)
+        tested = ", ".join(audit["tested_versions"]) or "none is recorded yet"
+        print(f"[vllmbench] vLLM {audit['vllm_version']} is not a tested release (tested: {tested})", flush=True)
     print(
         f"[vllmbench] preflight passed: vLLM {audit['vllm_version']}, {len(audit['seam_names'])} names found; {clock}",
         flush=True,

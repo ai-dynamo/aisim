@@ -5,6 +5,10 @@ SPDX-License-Identifier: Apache-2.0
 
 # The compiled model of the vLLM launcher across runs
 
+> **History.** These runs of December 2026 used an earlier launcher, which wrote result
+> version 2. The runs of today's launcher are in
+> [the record of January 2027](../fpm_vllmbench_selfbench_api_20270101/README.md).
+
 vLLM hashes the entries of `additional_config` into the key of its compile cache and
 of its FlashInfer autotune cache. The launcher's benchmark config was such an entry,
 so a run with another output path or other points compiled the same engine again.

@@ -95,24 +95,24 @@ and
 prerequisites against the user's environment, and record each item:
 
 - a runtime image pinned for the host's CPU architecture. For vLLM the default producer is AISim's
-  own launcher, which the collector stages into a stock vLLM image: no Dynamo and no etcd. The
-  launcher starts on vLLM 0.33.0 or later; check the release of the image against the
-  [Image row of the collector's producer table](../../../python/aisim/collector/README.md#vllm-producers),
-  which names the releases the launcher was run on and what it does on any other. A cell that
-  needs what only Dynamo's vLLM worker provides takes the Dynamo producer instead
-  (`aisim onboard init --vllm-producer dynamo`), which needs a Dynamo vLLM runtime image whose
-  worker has `--benchmark-mode`. For a profile whose memory is still pending, take an image at a
-  release that
-  [finalize runtime memory](../../../docs/perf-model/fpm-self-service/implementation.md#finalize-runtime-memory)
-  accepts, with either producer (the lists are in
-  `python/aisim/collector/fpm_forward/runtime/fpm_memory_observer.py`).
+  own launcher, which runs in a stock vLLM image of release 0.33.0 or later. A cell that needs
+  what only Dynamo's vLLM worker provides (measured power, a runtime probe, DeepSeek-V4.1,
+  GLM-5.3-Flash, Kimi K3.1, several nodes) takes `aisim onboard init --vllm-producer dynamo` and a
+  Dynamo vLLM runtime image whose worker has `--benchmark-mode`.
   [vLLM producers](../../../docs/perf-model/fpm-self-service/implementation.md#vllm-producers)
-  lists what each producer measures and what planning refuses for the default one;
+  compares the two. For a profile whose memory is still pending, take an image, for either
+  producer, at a release that
+  [finalize runtime memory](../../../docs/perf-model/fpm-self-service/implementation.md#finalize-runtime-memory)
+  accepts (the lists are in `python/aisim/collector/fpm_forward/runtime/fpm_memory_observer.py`).
+  For decode timings of a dense model, or of one with expert layers on one GPU, check the "Decode
+  rows" item there first: not every release and topology gives rows that a full collection takes;
+- for a model with expert layers or recurrent state, internet access of the collection pods, or the
+  public text dataset given through `--extra-env` from the first `--execute` on ("Text dataset" in
+  the same section);
 - the checkpoint at its pinned revision, on storage the allocation mounts. When the model is a
   Hub ID and the engine runs with `HF_HUB_OFFLINE=1`, pin `--model-revision` to the 40-character
-  commit of the cached snapshot: the engine then records the snapshot directory as its model, and
-  only that pin lets the collector accept it as the launched model. Without it the decode points
-  of a dense model stay `fake_fallback` and
+  commit of the cached snapshot. Without that pin the decode points of a dense model stay
+  `fake_fallback`, and
   [readiness](../../../docs/perf-model/fpm-self-service/implementation.md#check-timing-readiness-before-full-collection)
   blocks the full collection;
 - an install of this checkout that runs on the allocation host.

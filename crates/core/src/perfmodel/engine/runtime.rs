@@ -2897,7 +2897,8 @@ impl Engine {
 
     /// Latency that `batch_size` decode requests add to a forward pass that
     /// also computes prefill, from exact FPM iteration totals. A mixed pass
-    /// costs [`Self::predict_prefill_latency_total`] plus this term, as in
+    /// costs [`Self::predict_prefill_latency_total`] at its prefill tokens
+    /// plus one token per decode request, plus this term, as in
     /// [`Self::forward_pass_time_ms`]. `None` when this engine has no such
     /// one-pass composition; callers then price a separate decode pass.
     pub(crate) fn predict_mixed_decode_latency_total_with_coverage(
@@ -5034,10 +5035,14 @@ impl Engine {
         // mixed rank composes prefill + marginal decode, mirroring
         // `_get_fpm_mix_step_latency` at the telemetry counts (already packed,
         // so no `(nextn + 1)` anywhere; hybrid speculative FPM is rejected
-        // below). A measured SD-round profile has no pass baseline for a
-        // marginal decode: its decode rows are complete target+draft rounds.
-        // Its mixed rank is the prefill plus a full decode round, the same
-        // total as pricing a separate prefill pass and decode pass.
+        // below). The prefill lookup covers every token the pass computes, as
+        // in [`Self::fpm_mixed_step_components`]: the pass baseline removes
+        // the decode requests' own tokens from the marginal, so the prefill
+        // curve has to carry them. A measured SD-round profile has no pass
+        // baseline for a marginal decode: its decode rows are complete
+        // target+draft rounds. Its mixed rank is the prefill alone plus a full
+        // decode round, the same total as pricing a separate prefill pass and
+        // decode pass.
         if let Some((prefill_op, decode_op, ctx_tail, gen_tail)) = self.fpm_split() {
             if !ctx_tail.is_empty()
                 || !gen_tail.is_empty()
@@ -5057,13 +5062,19 @@ impl Engine {
             // `query_totals` instead of the op-level per-request-average
             // convention, which loses up to (n - 1) tokens to integer
             // division on each axis.
+            let rides_prefill = has_prefill && has_decode && self.fpm_execution_profile.is_none();
+            let decode_tokens = if rides_prefill {
+                sched.num_decode_requests
+            } else {
+                0
+            };
             let mut total = 0.0_f64;
             if has_prefill {
                 let result = prefill_op.query_totals_with_coverage(
                     &self.db,
                     &[
                         sched.num_prefill_requests as f64,
-                        sched.sum_prefill_tokens as f64,
+                        sched.sum_prefill_tokens as f64 + decode_tokens as f64,
                         sched.sum_prefill_kv_tokens as f64,
                     ],
                     coverage.as_deref_mut(),
@@ -5085,7 +5096,7 @@ impl Engine {
                     decode_op,
                     sched.num_decode_requests,
                     sched.sum_decode_kv_tokens,
-                    has_prefill && self.fpm_execution_profile.is_none(),
+                    rides_prefill,
                     evidence.as_deref_mut(),
                     coverage.as_deref_mut(),
                 )?;
@@ -5393,8 +5404,8 @@ impl Engine {
     }
 
     /// The mixed decode term of [`Self::rank_latency_ms`] for a pass whose
-    /// prefill is priced separately. `None` when this engine has no such
-    /// composition: operation-level and stage graphs, speculative or SD-round
+    /// prefill is priced separately, at its own tokens plus one per decode
+    /// request. `None` when this engine has no such composition: operation-level and stage graphs, speculative or SD-round
     /// FPM, and measured execution profiles. Callers then price a separate
     /// full decode pass; for a measured SD-round profile that is the full
     /// decode round [`Self::rank_latency_ms`] adds to a mixed rank's prefill.
@@ -5496,6 +5507,7 @@ pub(crate) mod tests {
             assert!(Engine::op_requires_explicit_state_cache(&wrapped));
         }
         let mut fpm = FpmForwardOp {
+            tgp_cap_w: None,
             name: "fpm".into(),
             phase: FpmPhase::Prefill,
             model_path: "/local/renamed-checkpoint".into(),
@@ -9447,7 +9459,8 @@ pub(crate) mod tests {
             }
         };
         let rows = [
-            row("prefill", 256, 128, 13.0, 300.0),
+            // The mixed rank computes 256 prefill tokens and one decode token.
+            row("prefill", 257, 128, 13.0, 300.0),
             row("decode", 0, 4, 3.0, 200.0),
             row("decode", 0, 4096, 7.0, 400.0),
         ];
@@ -10709,6 +10722,7 @@ pub(crate) mod tests {
         config.systems_path = Some(tmp.to_path_buf());
         let fpm_op = |phase: FpmPhase| {
             Op::FpmForward(FpmForwardOp {
+                tgp_cap_w: None,
                 interpolation: Default::default(),
                 dcp_size: None,
                 name: format!("fpm_forward_{}", phase.as_str()),
@@ -10782,6 +10796,7 @@ pub(crate) mod tests {
         use crate::perf_database::fpm_forward::tests::default_identity;
         let db = PerfDatabase::load(&systems_root(), "b200_sxm", "vllm", "0.24.0").unwrap();
         let fpm_op = Op::FpmForward(FpmForwardOp {
+            tgp_cap_w: None,
             interpolation: Default::default(),
             dcp_size: None,
             name: "fpm_forward_prefill".into(),
@@ -11266,12 +11281,24 @@ pub(crate) mod tests {
     pub(crate) fn build_fpm_engine_over(
         table: crate::perf_database::FpmForwardTable,
     ) -> Result<Engine, AicError> {
+        build_fpm_engine_with_cap(table, None)
+    }
+
+    pub(crate) fn build_fpm_engine_with_cap(
+        table: crate::perf_database::FpmForwardTable,
+        tgp_cap_w: Option<f64>,
+    ) -> Result<Engine, AicError> {
         use crate::perf_database::fpm_forward::tests::default_identity;
         let mut db = PerfDatabase::load(&systems_root(), "b200_sxm", "vllm", "0.24.0").unwrap();
         db.set_fpm_forward_for_test(table);
         let fpm_op = |phase: FpmPhase| {
             Op::FpmForward(FpmForwardOp {
-                interpolation: Default::default(),
+                tgp_cap_w,
+                interpolation: if tgp_cap_w.is_some() {
+                    crate::perfmodel::operators::fpm_forward::FpmInterpolation::Direct
+                } else {
+                    Default::default()
+                },
                 dcp_size: None,
                 name: format!("fpm_forward_{}", phase.as_str()),
                 phase,
@@ -11712,7 +11739,7 @@ pub(crate) mod tests {
         let mixed = ForwardPassMetrics {
             scheduled_requests: ScheduledRequestMetrics {
                 num_prefill_requests: 2,
-                sum_prefill_tokens: 2 * 1024,
+                sum_prefill_tokens: 2 * 1024 - 8,
                 sum_prefill_kv_tokens: 0,
                 num_decode_requests: 8,
                 sum_decode_kv_tokens: 8 * 4096,
@@ -11720,7 +11747,8 @@ pub(crate) mod tests {
             },
             ..Default::default()
         };
-        // prefill: totals coords (2, 2048, 0) -> exact 21.0. decode: totals
+        // prefill: 2040 prefill + 8 decode tokens -> totals coords
+        // (2, 2048, 0) -> exact 21.0. decode: totals
         // coords (8, 32768): lerp between (8,4096)->7.0 and (8,65536)->9.0,
         // minus baseline (8, 8) -> 6.0.
         let w = (32768.0 - 4096.0) / (65536.0 - 4096.0);
@@ -11741,7 +11769,7 @@ pub(crate) mod tests {
         let mixed = ForwardPassMetrics {
             scheduled_requests: ScheduledRequestMetrics {
                 num_prefill_requests: 2,
-                sum_prefill_tokens: 2 * 1024,
+                sum_prefill_tokens: 2 * 1024 - 8,
                 sum_prefill_kv_tokens: 0,
                 num_decode_requests: 8,
                 sum_decode_kv_tokens: 8 * 4096,
@@ -11749,6 +11777,7 @@ pub(crate) mod tests {
             },
             ..Default::default()
         };
+        // 2040 prefill tokens plus one for each of the 8 decode requests.
         let prefill = engine.predict_prefill_latency_total(2, 2048, 0).unwrap();
         let share = engine
             .predict_mixed_decode_latency_total_with_coverage(8, 32768, None)
@@ -11821,10 +11850,11 @@ pub(crate) mod tests {
     fn direct_fpm_detailed_result_explains_mixed_rank_max_and_correction() {
         use crate::perf_database::fpm_forward::tests::RowSpec;
         let rows = vec![
+            // The mixed rank computes 4 prefill and 3 decode tokens.
             RowSpec {
                 workload_kind: "prefill",
                 batch_size: 1,
-                total_prefill_tokens: 4,
+                total_prefill_tokens: 7,
                 total_kv_read_tokens: 0,
                 latency_ms: 10.0,
                 ..Default::default()
@@ -11969,7 +11999,7 @@ pub(crate) mod tests {
         let mixed = ForwardPassMetrics {
             scheduled_requests: ScheduledRequestMetrics {
                 num_prefill_requests: 1,
-                sum_prefill_tokens: 2048,
+                sum_prefill_tokens: 2048 - 15,
                 num_decode_requests: 15,
                 sum_decode_kv_tokens: 64,
                 ..Default::default()
@@ -12031,19 +12061,24 @@ pub(crate) mod tests {
         let expected = prefill + (decode - 9.0);
         assert!((ms - expected).abs() < 1e-9, "got {ms}, want {expected}");
 
-        // ForwardPassMetrics carries raw totals. Its mixed-rank path must
-        // pass sum_decode_kv_tokens=80 to the same baseline selector; only
-        // row 16 covers this coordinate too.
-        let mixed = ForwardPassMetrics {
+        // ForwardPassMetrics carries raw totals. The same pass (5 prefill
+        // tokens, 15 decode requests reading 90 KV) costs the same on both
+        // paths: each looks the prefill up at all 20 tokens it computes.
+        let rank = |sum_decode_kv_tokens| ForwardPassMetrics {
             scheduled_requests: ScheduledRequestMetrics {
                 num_prefill_requests: 1,
-                sum_prefill_tokens: 20,
+                sum_prefill_tokens: 5,
                 num_decode_requests: 15,
-                sum_decode_kv_tokens: 80,
+                sum_decode_kv_tokens,
                 ..Default::default()
             },
             ..Default::default()
         };
+        assert_eq!(engine.forward_pass_time_ms(&[rank(90)]).unwrap(), ms);
+
+        // The mixed-rank path must pass sum_decode_kv_tokens=80 to the same
+        // baseline selector; only row 16 covers this coordinate too.
+        let mixed = rank(80);
         let decode = 9.0 + (10.0 - 9.0) * (80.0 - 32.0) / (96.0 - 32.0);
         let expected = prefill + (decode - 9.0);
         let ms = engine.forward_pass_time_ms(&[mixed]).unwrap();
@@ -12087,6 +12122,7 @@ pub(crate) mod tests {
         let hidden = Op::Overlap(crate::operators::OverlapOp::new(
             "hidden",
             vec![Op::FpmForward(FpmForwardOp {
+                tgp_cap_w: None,
                 interpolation: Default::default(),
                 dcp_size: None,
                 name: "fpm_forward_prefill".into(),
@@ -12408,6 +12444,7 @@ pub(crate) mod tests {
             "0.25.1",
         ));
         let mut op = FpmForwardOp {
+            tgp_cap_w: None,
             interpolation: Default::default(),
             dcp_size: None,
             name: "fpm_forward_decode".into(),
@@ -12456,6 +12493,7 @@ pub(crate) mod tests {
         ));
         let fpm_op = |phase: FpmPhase, width: u32| {
             Op::FpmForward(FpmForwardOp {
+                tgp_cap_w: None,
                 interpolation: Default::default(),
                 dcp_size: None,
                 name: format!("fpm_forward_{}", phase.as_str()),

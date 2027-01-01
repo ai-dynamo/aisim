@@ -15,12 +15,11 @@ pair. Collection success, data coverage, and serving accuracy are distinct gates
 - [Review data](reviewing-data.md): Parquet text diffs, content hashes, and row changes.
 - [DeepSeek-V4 attention modules](deepseek-v4.md): CSA/HCA measurement boundaries and calibration.
 - [MoE sampling](moe-sampling.md): expert quotas and token assignment.
-- [FPM self-service](../fpm-self-service/README.md): collect/import whole-forward data. A vLLM cell is produced by
-  AISim's own launcher in a stock vLLM image by default, which times the GPU step on vLLM 0.35.0 and later and
-  the host clock below, and measures no power; the
-  [collector README](../../../python/aisim/collector/README.md#vllm-producers) names the vLLM releases the
-  launcher was run on. `--fpm-vllm-producer dynamo` selects Dynamo's vLLM worker, in a Dynamo vLLM runtime image
-  whose worker has `--benchmark-mode` ([vLLM producers](../fpm-self-service/implementation.md#vllm-producers)).
+- [FPM self-service](../fpm-self-service/README.md): collect/import whole-forward data. AISim's own launcher
+  measures a vLLM cell in a stock vLLM image by default. It times the step on the GPU with vLLM 0.35.0 and later
+  and on the host clock with an older release, and it measures no power. `--fpm-vllm-producer dynamo` selects
+  Dynamo's vLLM worker, in a Dynamo vLLM runtime image whose worker has `--benchmark-mode`. The
+  [collector README](../../../python/aisim/collector/README.md#vllm-producers) has the command and compares the two.
 - [Benchmark guidelines](#benchmark-guidelines): rules every op, FPM, and end-to-end measurement follows.
 
 Read the repository [collector rules](../../../AGENTS.md#required-collector-first-step)

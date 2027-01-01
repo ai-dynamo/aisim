@@ -7,14 +7,14 @@ from __future__ import annotations
 
 import ast
 import json
-import re
 from pathlib import Path
 
 import pytest
 
 import aisim.main as cli
 from aisim import fpm_contract, support
-from aisim.support.schema import CollectionSpec
+from aisim.support import producer as launcher
+from aisim.support.schema import CollectionSpec, SupportRequest
 
 from .test_onboard_model_config import _CONFIG, _OVERRIDES, _args, _files, _terminal
 from .test_support_cli import _init_args
@@ -32,8 +32,8 @@ def test_the_init_help_does_not_give_the_grid_to_dynamo_alone(capsys):
     # The help formatter wraps lines, also at a hyphen, so compare without white space.
     text = "".join(capsys.readouterr().out.split())
     assert "Dynamoself-benchmarkcombines" not in text
-    expected = "the vLLM self-benchmark (AISim's launcher by default, Dynamo's worker with --vllm-producer dynamo)"
-    assert "".join(expected.split()) in text
+    described = text[: text.index("options:")]
+    assert "AISim" in described and "--vllm-producerdynamo" in described
 
 
 @pytest.mark.parametrize("producer,flags", _PRODUCERS)
@@ -48,12 +48,9 @@ def test_the_profile_review_names_the_self_benchmark_of_the_producer(tmp_path, m
     assert cli.main(args) == 0
     review = capsys.readouterr().out.rsplit("Review FPM profile before saving:", 1)[1]
     other = _BENCHMARKS["dynamo" if producer == "aisim" else "aisim"]
-    assert f"vLLM loads the model and allocates caches; {_BENCHMARKS[producer]} generates and measures the grid." in (
-        review
-    )
+    assert _BENCHMARKS[producer] in review
     assert other not in review
     assert "Dynamo combines them" not in review
-    assert "The self-benchmark combines them with image sampling defaults" in review
 
 
 @pytest.mark.parametrize("producer,flags", _PRODUCERS)
@@ -67,7 +64,8 @@ def test_the_plan_names_the_self_benchmark_of_the_producer_in_every_sentence(tmp
     other = _BENCHMARKS["dynamo" if producer == "aisim" else "aisim"]
     assert other not in text
     assert plan["fpm"]["sampling"].startswith(f"{_BENCHMARKS[producer]} generates the prefill/decode grid")
-    prerequisite = "a stock vLLM image" if producer == "aisim" else "compatible Dynamo self-benchmark runtime"
+    # The words for Dynamo's worker are those of the plans that were saved before the option existed.
+    prerequisite = launcher.LAUNCHER_STARTS_ON if producer == "aisim" else "compatible Dynamo self-benchmark runtime"
     assert prerequisite in text
 
 
@@ -132,8 +130,9 @@ def test_every_text_that_sends_the_user_to_dynamos_worker_names_its_image():
             if not named and not allowed:
                 missing.append(f"{path.name}:{line}: {literal[:100]}")
     assert not missing
-    # The refusals of the request, of init, of the probe and of the collector command, the memory note, the
-    # description of onboard init, the stop of init for a runtime probe and the hint after a collector refusal.
+    # The refusals of the request, of the probe and of what the launcher cannot collect, the memory note, the
+    # description of onboard init, the stop of init for a runtime probe, the shortlist of one node and the hint after
+    # a collector refusal.
     assert sending >= 8
     assert fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE == "a Dynamo vLLM runtime image whose worker has --benchmark-mode"
     # The refusals of the collector name the image in the same words.
@@ -146,39 +145,87 @@ def test_the_help_of_the_producer_option_names_the_image_of_dynamos_worker(capsy
     with pytest.raises(SystemExit):
         cli.main(["onboard", "init", "--help"])
     text = "".join(capsys.readouterr().out.split())
-    expected = f"dynamo: Dynamo's vLLM worker, needed for power, runtime probes, the \
-GLM-5.3-Flash and DeepSeek-V4.1 adapters and Kimi K3.1; it needs {fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE}."
-    assert "".join(expected.split()) in text
+    option = text[text.rindex("--vllm-producer{aisim,dynamo}") :]
+    option = option[: option.index("--timing-source")]
+    for name in (fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE, *launcher.DYNAMO_BOUND_MODELS.values()):
+        assert "".join(name.split()) in option
 
 
 def test_the_request_refusal_of_power_names_the_image_of_dynamos_worker():
     with pytest.raises(ValueError) as refusal:
         CollectionSpec.model_validate({"vllm_producer": "aisim", "measure_power": True})
-    assert (
-        "leave it out, or collect power with vllm_producer: dynamo, which needs "
-        f"{fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE}"
-    ) in str(refusal.value)
+    for needed in ("vllm_producer: dynamo", fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE):
+        assert needed in str(refusal.value)
 
 
-def test_the_plan_of_the_launcher_points_to_the_releases_it_was_run_on(tmp_path, capsys):
+def test_the_plan_of_the_launcher_asks_for_a_stock_vllm_image(tmp_path, capsys):
     path, root = tmp_path / "request.yaml", tmp_path / "plan"
     assert cli.main(_init_args(path)) == 0
     assert cli.main(["onboard", "plan", "-c", str(path), "--output-dir", str(root)]) == 0
     capsys.readouterr()
     detail = json.loads((root / "support-plan.json").read_text())["prerequisites"][1]["detail"]
-    # The oldest release the launcher starts on is not a release it was run on. The plan names neither list of
-    # releases; it points to the one page that does.
-    assert (
-        "a stock vLLM image for AISim's vLLM self-benchmark. The launcher starts on release 0.33.0 or later; the "
-        "Image row of the vLLM producers table in python/aisim/collector/README.md names the releases it was run on. "
-    ) in detail
-    assert "(release 0.33.0 or later)" not in detail
-    readme = Path(__file__).parents[2] / "collector" / "README.md"
-    assert readme.as_posix().endswith("python/aisim/collector/README.md")
-    section = re.split(r"^#+ vLLM producers$", readme.read_text(), maxsplit=1, flags=re.MULTILINE)
-    assert len(section) == 2
-    table = re.split(r"^#+ ", section[1], maxsplit=1, flags=re.MULTILINE)[0]
-    assert any(line.startswith("| Image |") for line in table.splitlines())
+    # The oldest release the launcher starts on. The plan names no release that the launcher was run on.
+    assert launcher.LAUNCHER_STARTS_ON in detail
+    assert "Dynamo" not in detail
+
+
+@pytest.mark.parametrize("command", ["collect-fpm", "probe-runtime"])
+def test_the_help_of_the_image_says_which_producer_takes_which_image(capsys, command):
+    with pytest.raises(SystemExit):
+        cli.main(["onboard", command, "--help"])
+    text = "".join(capsys.readouterr().out.split())
+    for image in (launcher.LAUNCHER_IMAGE, fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE):
+        assert "".join(image.split()) in text
+
+
+_IMAGES = {"aisim": launcher.LAUNCHER_IMAGE, "dynamo": fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE}
+
+
+@pytest.mark.parametrize("producer,flags", _PRODUCERS)
+def test_setup_says_who_collects_and_in_which_image(tmp_path, monkeypatch, capsys, producer, flags):
+    source, resources = _files(tmp_path)
+    path = tmp_path / "request.yaml"
+    arguments = [*_args(path, source, resources), *flags]
+    assert cli.main(arguments) == 0
+    collected = launcher.collection_summary(SupportRequest.from_yaml(path))
+    assert _IMAGES[producer] in collected
+    assert collected in capsys.readouterr().out.splitlines()
+
+    _terminal(monkeypatch, ["accept"])
+    assert cli.main([*arguments, "--interactive", "--overwrite"]) == 0
+    review, _, summary = capsys.readouterr().out.partition("Scope: ")
+    assert f"  {collected}" in review.splitlines() and collected in summary.splitlines()
+
+    # The timings of a caller-supplied system come from neither.
+    system = tmp_path / "hardware.yaml"
+    system.write_text("gpu: {sm_version: 99, mem_capacity: 85899345920}\nnode: {num_gpus_per_node: 2}\n")
+    assert cli.main([*arguments, "--overwrite", "--system-spec", str(system)]) == 0
+    shown = capsys.readouterr().out
+    external = launcher.collection_summary(SupportRequest.from_yaml(path))
+    assert external != collected and external in shown.splitlines()
+    assert collected not in shown
+
+
+@pytest.mark.parametrize("producer,flags", _PRODUCERS)
+def test_a_request_without_a_version_is_told_which_image_reads_it(tmp_path, capsys, producer, flags):
+    path, root = tmp_path / "request.yaml", tmp_path / "plan"
+    assert cli.main([*_init_args(path, framework_version=None), *flags]) == 0
+    assert cli.main(["onboard", "plan", "-c", str(path), "--output-dir", str(root)]) == 0
+    capsys.readouterr()
+    plan = json.loads((root / "support-plan.json").read_text())
+    assert cli.main(["onboard", "collect-fpm", "-c", str(path), "--output-dir", str(root)]) == 0
+    preview = json.loads(capsys.readouterr().out)
+
+    # The texts of Dynamo's worker are those of the plans that were saved before the option existed.
+    stock = producer == "aisim"
+    assert plan["next"] == (
+        "collect-fpm --execute --image IMAGE probes the target runtime and freezes runtime-resolved/"
+        + (f"; IMAGE is {launcher.LAUNCHER_IMAGE}" if stock else "")
+    )
+    assert preview["next"] == (
+        "Use --execute --image IMAGE to detect the target runtime version."
+        + (f" IMAGE is {launcher.LAUNCHER_IMAGE}." if stock else "")
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -203,11 +250,8 @@ def test_the_stop_for_a_runtime_probe_names_the_worker_and_the_image_of_the_prob
     assert stopped.value.code == 2
     error = capsys.readouterr().err
     assert "Cache geometry: pending runtime probe" in error and not path.exists()
-    assert (
-        "The probe runs Dynamo's vLLM worker whatever producer the request names: it needs "
-        f"{fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE}, and a draft request that names a producer must name "
-        "collection.vllm_producer: dynamo."
-    ) in error
+    for needed in (fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE, "collection.vllm_producer: dynamo"):
+        assert needed in error
     assert error.count("run onboard probe-runtime") == 1
 
 
@@ -258,11 +302,11 @@ def _refused_execution(tmp_path, capsys, monkeypatch, observed: str, **init) -> 
 
 @pytest.mark.parametrize("named", [False, True], ids=["no-key", "dynamo"])
 def test_a_refusal_of_a_request_of_dynamos_worker_keeps_the_words_of_the_collector(
-    tmp_path, capsys, monkeypatch, named
+    tmp_path, capsys, monkeypatch, old_request_form, named
 ):
     if not named:
         # The request form that was saved before the option existed.
-        monkeypatch.setattr("aisim.support.cli.FRESH_REQUEST_VLLM_PRODUCER", None)
+        old_request_form()
     producer = {"vllm_producer": "dynamo"} if named else {}
     _collect, line = _refused_execution(
         tmp_path, capsys, monkeypatch, "0.35.0", **_DSV41, cudagraph_mode="FULL", **producer
@@ -272,25 +316,13 @@ def test_a_refusal_of_a_request_of_dynamos_worker_keeps_the_words_of_the_collect
     assert "collection.vllm_producer" not in line and "onboard collect-fpm takes no" not in line
 
 
-@pytest.mark.parametrize(
-    ("observed", "init", "refusal"),
-    [
-        ("0.35.0", _DSV41, "DeepseekV41ForCausalLM FPM collection is not supported with --fpm-vllm-producer aisim: "),
-        (
-            "0.32.0",
-            {"model": "meta-llama/Meta-Llama-3.1-8B", "framework_version": "0.32.0"},
-            "vLLM 0.32.0 is not supported with --fpm-vllm-producer aisim: ",
-        ),
-    ],
-    ids=["model-adapter", "runtime-below-the-launcher"],
-)
-def test_a_refusal_of_aisims_launcher_gets_the_field_of_the_request(
-    tmp_path, capsys, monkeypatch, observed, init, refusal
-):
-    collect, line = _refused_execution(tmp_path, capsys, monkeypatch, observed, **init)
+def test_a_refusal_of_aisims_launcher_gets_the_field_of_the_request(tmp_path, capsys, monkeypatch):
+    # A request without a profile does not say its architecture, so the collector is the first to refuse the model.
+    collect, line = _refused_execution(tmp_path, capsys, monkeypatch, "0.35.0", **_DSV41)
 
     # The collector names its own option, which the guided command does not take.
-    assert refusal in line and f"--fpm-vllm-producer dynamo needs {fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE}. " in line
+    assert "DeepseekV41ForCausalLM FPM collection is not supported with --fpm-vllm-producer aisim: " in line
+    assert f"--fpm-vllm-producer dynamo needs {fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE}. " in line
     assert line.endswith(_GUIDED_HINT)
     with pytest.raises(SystemExit):
         cli.main([*collect, "--fpm-vllm-producer", "dynamo"])

@@ -1,0 +1,216 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# One cell of a default vLLM collection as the collector renders it: the prefill cell of a FAKE model with expert
+# layers on one node with tp 1 and dp 2, planned with no option but the GPU cap. These are four of the five files of
+# the cell folder; tests/unit/collector/test_fpm_vllm_stored_cell.py renders the cell and compares them byte for byte.
+# No test refreshes this file. Change it by hand, in the same change that alters the rendered text of this cell.
+
+k8s_deploy.yaml: |
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: fpm-1c424a0fb2938c1f-agg
+    labels:
+      app.kubernetes.io/name: fpm-1c424a0fb2938c1f-agg
+      app.kubernetes.io/component: fpm-resource
+      aiconfigurator.nvidia.com/owned-by: fpm-forward-collector
+      aiconfigurator.nvidia.com/plan: e57ac7a789b0debf
+      aiconfigurator.nvidia.com/cell: fpm-1c424a0fb2938c1f
+  spec:
+    nodeSelector:
+      nvidia.com/gpu.product: NVIDIA-H200
+    tolerations:
+    - key: nvidia.com/gpu
+      operator: Equal
+      value: "true"
+      effect: NoSchedule
+    volumes:
+    - name: results
+      emptyDir: {}
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 64Gi
+    containers:
+    - image: example.invalid/fake-collection:test
+      workingDir: /workspace/examples/backends/vllm
+      imagePullPolicy: IfNotPresent
+      name: fpm-resource
+      resources:
+        limits:
+          nvidia.com/gpu: '2'
+          cpu: '28'
+          memory: 128Gi
+        requests:
+          cpu: '28'
+          memory: 128Gi
+      volumeMounts:
+      - name: results
+        mountPath: /results
+      - name: dshm
+        mountPath: /dev/shm
+      command:
+      - /bin/bash
+      - -lc
+      args:
+      - exec sleep infinity
+    restartPolicy: Always
+fpm_env.sh: |
+  #!/usr/bin/env bash
+  # Rendered by the Generator FPM target. Sourced (not executed) by both the
+  # collector's in-pod runtime and the generated run.sh. Exports exactly the
+  # variables listed in fpm_contract.FPM_ENV_EXPORTED_VARS.
+  export FPM_NODE_COUNT=1
+  export FPM_DATA_PARALLEL_SIZE=2
+  export FPM_LOCAL_DATA_PARALLEL_SIZE=2
+  export FPM_BENCHMARK_MODE=prefill
+  export FPM_BENCHMARK_OUTPUT_PATH=/results/benchmark.json
+  export FPM_WAIT_TIMEOUT_SECONDS=11400
+  export FPM_RESULT_SCHEMA_VERSION=2,3
+
+  if (( FPM_NODE_COUNT > 1 )); then
+    fpm_node_rank="${FPM_NODE_RANK:-${LWS_WORKER_INDEX:-${GROVE_PCLQ_POD_INDEX:-}}}"
+    fpm_master_addr="${FPM_MASTER_ADDR:-${LWS_LEADER_ADDRESS:-}}"
+    if [[ -z "$fpm_master_addr" && -n "${GROVE_PCLQ_NAME:-}" && -n "${GROVE_HEADLESS_SERVICE:-}" ]]; then
+      fpm_master_addr="${GROVE_PCLQ_NAME}-0.${GROVE_HEADLESS_SERVICE}"
+    fi
+    if [[ -z "$fpm_node_rank" || -z "$fpm_master_addr" ]]; then
+      echo "Multinode FPM requires rank and leader discovery from FPM_NODE_*, LWS, or Grove" >&2
+      exit 2
+    fi
+  else
+    fpm_node_rank="${FPM_NODE_RANK:-${LWS_WORKER_INDEX:-${GROVE_PCLQ_POD_INDEX:-}}}"
+    fpm_master_addr="${FPM_MASTER_ADDR:-${LWS_LEADER_ADDRESS:-}}"
+    if [[ -z "$fpm_master_addr" && -n "${GROVE_PCLQ_NAME:-}" && -n "${GROVE_HEADLESS_SERVICE:-}" ]]; then
+      fpm_master_addr="${GROVE_PCLQ_NAME}-0.${GROVE_HEADLESS_SERVICE}"
+    fi
+    # Defaults apply only to a fully undiscovered environment; a partial
+    # answer is a misconfigured orchestrator and must fail closed.
+    if [[ -z "$fpm_node_rank" && -z "$fpm_master_addr" \
+      && -z "${GROVE_PCLQ_NAME:-}" && -z "${GROVE_HEADLESS_SERVICE:-}" ]]; then
+      fpm_node_rank=0
+      fpm_master_addr=127.0.0.1
+    elif [[ -z "$fpm_node_rank" || -z "$fpm_master_addr" ]]; then
+      echo "FPM runtime requires complete rank and leader discovery from FPM_NODE_*, LWS, or Grove" >&2
+      exit 2
+    fi
+  fi
+  if ! [[ "$fpm_node_rank" =~ ^[0-9]+$ ]] || (( fpm_node_rank >= FPM_NODE_COUNT )); then
+    echo "Invalid FPM node rank: $fpm_node_rank (node_count=$FPM_NODE_COUNT)" >&2
+    exit 2
+  fi
+  export FPM_NODE_RANK="$fpm_node_rank"
+  export FPM_MASTER_ADDR="$fpm_master_addr"
+run.sh: |
+  #!/usr/bin/env bash
+  set -Eeuo pipefail
+
+  # fpm_env.sh owns every render-time collection fact (topology, rank and
+  # leader discovery, benchmark identity); discovery failures exit 2 here.
+  source "$(dirname "${BASH_SOURCE[0]}")/fpm_env.sh"
+
+  ulimit -l unlimited || true
+  ulimit -n 1048576 || true
+  export NCCL_CUMEM_ENABLE=1
+  export DYN_BENCH_KV_WARMUP=on
+  export DYN_BENCH_PREFILL_REAL_SEED=on
+  export DYN_FPM_BENCHMARK_OUTPUT_PATH=/results/benchmark.json
+  export FPM_RUN_ID=fpm-1c424a0fb2938c1f
+  export DYN_BENCH_PREFILL_CONTENT=sharegpt_chain
+  export FPM_POWER_WINDOW_REQUIRED=1
+  export FPM_READINESS_TIMEOUT_SECONDS=900
+
+  # FlashInfer downloads missing cubins at first use; its default cache
+  # lives inside site-packages, which is read-only in the deployed image
+  # and crashes every engine worker with EACCES. Prefer the model-cache
+  # volume so pods reuse previously fetched cubins, but only when that
+  # directory can be created and written: shared model caches are often
+  # read-only or owned by another user, and an unwritable cubin dir fails
+  # engine init the same way. Fall back to container-local scratch then.
+  # An explicit FLASHINFER_CUBIN_DIR always wins.
+  _fpm_writable_dir() {
+    mkdir -p "$1" 2>/dev/null && [[ -d "$1" && -w "$1" && -x "$1" ]]
+  }
+  # Print a fresh private (mode 0700) scratch directory for $1. A fixed
+  # shared name could be pre-created or modified by another user, so it is
+  # never reused; fail rather than hand the engine an unwritable path.
+  _fpm_scratch_dir() {
+    local dir
+    dir="$(mktemp -d "${TMPDIR:-/tmp}/$1.XXXXXX")" && _fpm_writable_dir "$dir" && printf "%s\n" "$dir"
+  }
+  if [[ -z "${FLASHINFER_CUBIN_DIR:-}" && -n "${HF_HOME:-}" ]]; then
+    if _fpm_writable_dir "${HF_HOME}/flashinfer-cubins"; then
+      export FLASHINFER_CUBIN_DIR="${HF_HOME}/flashinfer-cubins"
+    else
+      FLASHINFER_CUBIN_DIR="$(_fpm_scratch_dir flashinfer-cubins)" ||
+        { echo "run.sh: no writable directory for FlashInfer cubins" >&2; exit 2; }
+      export FLASHINFER_CUBIN_DIR
+      echo "run.sh: HF_HOME is not writable; caching FlashInfer cubins in $FLASHINFER_CUBIN_DIR (not reused across runs)." >&2
+    fi
+  fi
+
+  # The engine caches the decode KV warm-up dataset in
+  # DYN_BENCH_KV_WARMUP_CACHE_DIR, defaulting to
+  # os.path.abspath(HF_HOME/../fpm_datasets); dirname is the same lexical
+  # parent, so a symlinked HF_HOME is probed at the engine's path. On a
+  # read-only shared model cache that default cannot be created, warm-up is
+  # skipped as dataset_unavailable, and readiness rejects warm-required
+  # strategies. Apply the same scratch fallback; an explicit
+  # DYN_BENCH_KV_WARMUP_CACHE_DIR always wins.
+  if [[ -z "${DYN_BENCH_KV_WARMUP_CACHE_DIR:-}" && -n "${HF_HOME:-}" ]]; then
+    if ! _fpm_writable_dir "$(dirname -- "${HF_HOME%/}")/fpm_datasets"; then
+      DYN_BENCH_KV_WARMUP_CACHE_DIR="$(_fpm_scratch_dir fpm_datasets)" ||
+        { echo "run.sh: no writable directory for the KV warm-up dataset" >&2; exit 2; }
+      export DYN_BENCH_KV_WARMUP_CACHE_DIR
+      echo "run.sh: fpm_datasets next to HF_HOME is not writable; caching the KV warm-up dataset in $DYN_BENCH_KV_WARMUP_CACHE_DIR (not reused across runs)." >&2
+    fi
+  fi
+
+  export DYN_FPM_WORKER_ID="${DYN_FPM_WORKER_ID:-${FPM_RUN_ID:-fpm}-node${FPM_NODE_RANK}}"
+  engine_command=(python3 -m dynamo.vllm --model example-org/fake-moe-model --served-model-name example-org/fake-moe-model --tensor-parallel-size 1 --pipeline-parallel-size 1 --data-parallel-size 2 --enable-expert-parallel --kv-cache-dtype bfloat16 --distributed-executor-backend mp --distributed-timeout-seconds 1800 --no-enable-log-requests --no-async-scheduling --worker-cls fpm_memory_worker.FpmExecutionWorker --scheduler-cls fpm_memory_scheduler.FpmExecutionInstrumentedScheduler --benchmark-timeout 10800 --benchmark-mode prefill --benchmark-warmup-iterations 5 --max-model-len -1 --compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512,544,576,608,640,672,704,736,768,800,832,864,896,928,960,992,1024,1056,1088,1120,1152,1184,1216,1248,1280,1312,1344,1376,1408,1440,1472,1504,1536,1568,1600,1632,1664,1696,1728,1760,1792,1824,1856,1888,1920,1952,1984,2016,2048],"max_cudagraph_capture_size":2048}' --prefill-max-new-token-samples 199 --prefill-max-kv-read-token-samples 29 --max-num-batched-tokens 8192 --benchmark-power-window-s 2.0 --data-parallel-backend mp --dump-config-to /results/resolved-config-node0.json --benchmark-output-path /results/benchmark.json)
+  for index in "${!engine_command[@]}"; do
+    engine_command[$index]="${engine_command[$index]//__FPM_NODE_RANK__/$FPM_NODE_RANK}"
+  done
+
+  if (( FPM_NODE_COUNT > 1 )); then
+    if (( FPM_DATA_PARALLEL_SIZE > 1 )); then
+      engine_command+=(--data-parallel-size-local "$FPM_LOCAL_DATA_PARALLEL_SIZE")
+      engine_command+=(--data-parallel-start-rank "$((FPM_NODE_RANK * FPM_LOCAL_DATA_PARALLEL_SIZE))")
+      engine_command+=(--data-parallel-address "$FPM_MASTER_ADDR" --data-parallel-rpc-port 29510)
+      engine_command+=(--data-parallel-hybrid-lb)
+    else
+      engine_command+=(--nnodes "$FPM_NODE_COUNT" --node-rank "$FPM_NODE_RANK")
+      engine_command+=(--master-addr "$FPM_MASTER_ADDR" --master-port 29500)
+      if (( FPM_NODE_RANK > 0 )); then
+        # Headless followers never write results; classifying their exit
+        # against the leader's teardown belongs to the collector runtime.
+        engine_command+=(--headless)
+      fi
+    fi
+  fi
+
+  # Multinode transport profiles rewrite PATH to load the fabric-patched
+  # libfabric first; a profile that drops /usr/local/cuda/bin silently
+  # starves deep_gemm's runtime nvcc JIT, which only surfaces minutes
+  # later as an opaque DG_HOST_ASSERT(!cubin.empty()) engine crash. Fail
+  # fast with an actionable message instead. Single-node runs keep the
+  # image default PATH and skip the check.
+  if (( FPM_NODE_COUNT > 1 )) && ! command -v nvcc >/dev/null 2>&1; then
+    echo "run.sh: nvcc is not on PATH (PATH=$PATH); deep_gemm JIT will fail. Ensure the transport PATH keeps /usr/local/cuda/bin." >&2
+    exit 2
+  fi
+
+  # Replace this shell so run.sh's exit code is the engine's exit code;
+  # setsid makes the engine its process-group leader so the collector
+  # runtime can terminate the whole group.
+  exec python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "${engine_command[@]}"
+collector-runtime-env.sh: |
+  # Generated Collector deployment environment.
+  export DYN_BENCH_KV_WARMUP=on
+  export DYN_BENCH_PREFILL_REAL_SEED=on
+  export DYN_FPM_BENCHMARK_OUTPUT_PATH=/results/benchmark.json
+  export FPM_RUN_ID=fpm-1c424a0fb2938c1f
+  export DYN_BENCH_PREFILL_CONTENT=sharegpt_chain
+  export FPM_POWER_WINDOW_REQUIRED=1
+  export FPM_READINESS_TIMEOUT_SECONDS=900

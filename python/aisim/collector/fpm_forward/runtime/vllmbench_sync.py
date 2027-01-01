@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Modified from ai-dynamo/dynamo (Apache-2.0, https://github.com/ai-dynamo/dynamo),
 # components/src/dynamo/vllm/instrumented_scheduler.py at 77723136624bbcb3270725443f9026dcd6f45d27:
-# ``_BenchmarkSynchronizer``. Its power-window rounds are removed. See THIRD_PARTY_NOTICES.md.
+# ``_BenchmarkSynchronizer``. Its power-window rounds and its TCP address are removed. See THIRD_PARTY_NOTICES.md.
 
 """Attention-DP synchronizer of AISim's vLLM self-benchmark.
 
@@ -10,10 +10,11 @@ This module runs inside the vLLM pod, in the EngineCore process of every attenti
 installed: standard library, ``zmq`` and the sibling module ``vllmbench_types`` by flat name. It uses no vLLM
 name itself and is used only when ``data_parallel_size`` is above 1.
 
-Rank 0 binds a ROUTER socket on ``DYN_FORWARDPASS_METRIC_PORT + dp_size`` and every other rank connects a
-DEALER socket to it. The messages are JSON. Every call blocks on the engine loop thread: capacity negotiation,
-grid digest comparison, the KV warm-up stage rounds, the READY/PREPARE/ARM/GO barrier before the first forward
-pass of a point, the result exchange, the soft-timeout boundary decision, cleanup and abort.
+Rank 0 binds a ROUTER socket on the endpoint the launcher chose, an ``ipc://`` file of the run, and every other
+rank connects a DEALER socket to it. The messages are JSON. Every call blocks on the engine loop thread: capacity
+negotiation, grid digest comparison (once the launcher has released the run: the common start of the ranks), the KV
+warm-up stage rounds, the READY/PREPARE/ARM/GO barrier before the first forward pass of a point, the result
+exchange, the soft-timeout boundary decision, cleanup and abort.
 
 The capacity negotiation, the result exchange and the cleanup round also carry the state of GPU iteration
 timing: a rank says with its capacity whether it times on the GPU, a rank whose timing became invalid reports
@@ -25,20 +26,19 @@ from __future__ import annotations
 import json
 import logging
 import time
-import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
+from typing import Any
 
 import zmq
 from vllmbench_types import (
-    BenchmarkPoint,
     _benchmark_point_digest,
     _BenchmarkCapacityEnvelope,
     _BenchmarkGroupResult,
     _BenchmarkStageRound,
 )
 
-# A child of vLLM's logger; see ``vllmbench_types``.
+# A child of vLLM's logger, the only tree vLLM configures.
 logger = logging.getLogger(f"vllm.{__name__}")
 
 
@@ -63,11 +63,10 @@ class _BenchmarkSynchronizer:
     MAX_SYNC_TIMEOUT_SECONDS = 10
     FINAL_GO_GRACE_SECONDS = 1
     # Wait budget of the capacity phase alone. A rank reports its capacity
-    # only after proving the host-local inputs of the KV warm-up (dataset
-    # download, hash and parse, tokenizer load, content probe), and that
-    # work takes far longer on a cold host than the protocol timeout allows
-    # between ranks. The phase precedes every measurement, so a long wait
-    # costs startup time only.
+    # in its first scheduler pass, once its own engine has started, and the
+    # engines of a group finish loading and capturing graphs further apart
+    # than the protocol timeout allows between ranks. The phase precedes
+    # every measurement, so a long wait costs startup time only.
     CAPACITY_TIMEOUT_SECONDS = 300
     # Stage status a rank reports in a warm-up round (``stage_round``).
     STAGE_PHASES = ("none", "building", "done")
@@ -77,10 +76,9 @@ class _BenchmarkSynchronizer:
         *,
         dp_rank: int,
         dp_size: int,
-        master_ip: str,
-        port: int,
         timeout: float,
-        endpoint: str | None = None,
+        endpoint: str,
+        run_id: str,
     ) -> None:
         if dp_size < 2:
             raise ValueError("benchmark synchronization requires dp_size >= 2")
@@ -89,31 +87,24 @@ class _BenchmarkSynchronizer:
 
         self.dp_rank = dp_rank
         self.dp_size = dp_size
-        self.port = port
         self._timeout_ms = max(
             1,
             min(int(timeout * 1000), self.MAX_SYNC_TIMEOUT_SECONDS * 1000),
         )
-        self._run_id = uuid.uuid4().hex if dp_rank == 0 else None
+        self._run_id = run_id
         self._ctx = zmq.Context.instance()
 
         if dp_rank == 0:
             self._socket = self._ctx.socket(zmq.ROUTER)
             self._socket.setsockopt(zmq.ROUTER_MANDATORY, 1)
-            self._endpoint = endpoint or f"tcp://*:{port}"
-            self._socket.bind(self._endpoint)
+            self._socket.bind(endpoint)
         else:
             self._socket = self._ctx.socket(zmq.DEALER)
             self._socket.setsockopt(zmq.IDENTITY, str(dp_rank).encode())
-            self._endpoint = endpoint or f"tcp://{master_ip}:{port}"
-            self._socket.connect(self._endpoint)
+            self._socket.connect(endpoint)
         self._socket.setsockopt(zmq.LINGER, 0)
         self._cleanup_complete = False
         self._flush_on_close = False
-
-    @property
-    def run_id(self) -> str | None:
-        return self._run_id
 
     @property
     def timeout_seconds(self) -> float:
@@ -131,18 +122,12 @@ class _BenchmarkSynchronizer:
         )
         self._socket.close(linger=linger)
 
-    def negotiate_capacity(
-        self, local_capacity: _BenchmarkCapacityEnvelope, *, require_gpu_timing: bool = False
-    ) -> _BenchmarkCapacityEnvelope:
+    def negotiate_capacity(self, local_capacity: _BenchmarkCapacityEnvelope) -> _BenchmarkCapacityEnvelope:
         """Agree on the minimum capacity that every attention-DP rank can run.
 
         The wait for the peers' reports (rank 0 for every follower's capacity,
         a follower for rank 0's result) runs on the capacity budget; the
-        acknowledgement round after it keeps the protocol timeout.
-
-        ``require_gpu_timing`` counts on rank 0, which makes the common
-        envelope: a group that requires GPU timing is refused there when its
-        ranks differ in it (``_BenchmarkCapacityEnvelope.common``)."""
+        acknowledgement round after it keeps the protocol timeout."""
         message = {
             "type": "capacity",
             "benchmark_id": 0,
@@ -150,7 +135,7 @@ class _BenchmarkSynchronizer:
             "capacity": asdict(local_capacity),
         }
         if self.dp_rank == 0:
-            return self._coordinate_capacity(message, require_gpu_timing=require_gpu_timing)
+            return self._coordinate_capacity(message)
 
         deadline = time.monotonic() + self.capacity_timeout_seconds
         self._socket.send_json(message)
@@ -174,7 +159,7 @@ class _BenchmarkSynchronizer:
         expected_points: int,
         missing_phases: Sequence[str],
     ) -> None:
-        """Verify that all ranks built the same complete grid before warmup."""
+        """Verify that all ranks built the same complete grid, and start them together, before warmup."""
         message = {
             "type": "grid",
             "benchmark_id": 0,
@@ -202,41 +187,37 @@ class _BenchmarkSynchronizer:
 
     def synchronize(
         self,
-        point: BenchmarkPoint,
+        point: Mapping[str, Any],
         output_summary: dict | None = None,
         validation_error: str | None = None,
-    ) -> str:
+    ) -> None:
+        """Hold this rank until every rank is ready to run its first step of ``point``, the planned point."""
+        benchmark_id = point["benchmark_id"]
         ready = {
             "type": "ready",
             "dp_rank": self.dp_rank,
-            "benchmark_id": point.benchmark_id,
+            "benchmark_id": benchmark_id,
             "point_digest": _benchmark_point_digest(point),
             "output_summary": output_summary or {},
             "validation_error": validation_error,
         }
         if self.dp_rank == 0:
-            return self._coordinate(ready)
+            self._coordinate(ready)
+            return
 
         deadline = time.monotonic() + self.timeout_seconds
         self._socket.send_json(ready)
-        self._follower_phase(deadline, point.benchmark_id, "prepare", "prepared")
+        self._follower_phase(deadline, benchmark_id, "prepare", "prepared")
         deadline = time.monotonic() + self.timeout_seconds
-        self._follower_phase(deadline, point.benchmark_id, "arm", "armed")
+        self._follower_phase(deadline, benchmark_id, "arm", "armed")
         go_deadline = time.monotonic() + self.timeout_seconds + self.FINAL_GO_GRACE_SECONDS
-        reply = self._recv_follower(go_deadline, point.benchmark_id, "go")
-        run_id = reply.get("run_id")
-        if not isinstance(run_id, str) or not run_id:
-            raise RuntimeError("attention-DP benchmark GO did not include run_id")
-        if self._run_id is not None and self._run_id != run_id:
+        reply = self._recv_follower(go_deadline, benchmark_id, "go")
+        if reply.get("run_id") != self._run_id:
             raise RuntimeError(
-                f"attention-DP benchmark run_id changed during the sweep: expected={self._run_id} actual={run_id}"
+                f"attention-DP benchmark GO is of another run: expected={self._run_id} actual={reply.get('run_id')}"
             )
-        self._run_id = run_id
-        return run_id
 
-    def _coordinate_capacity(
-        self, local_message: dict, *, require_gpu_timing: bool = False
-    ) -> _BenchmarkCapacityEnvelope:
+    def _coordinate_capacity(self, local_message: dict) -> _BenchmarkCapacityEnvelope:
         capacities = {0: _BenchmarkCapacityEnvelope.from_dict(local_message.get("capacity"))}
         identities: dict[int, bytes] = {}
         seen_identities: set[bytes] = set()
@@ -258,9 +239,7 @@ class _BenchmarkSynchronizer:
                 identities[rank] = identity
 
             # In rank order, whatever the order of arrival: the common envelope names a rank by its place.
-            common_capacity = _BenchmarkCapacityEnvelope.common(
-                [capacities[rank] for rank in range(self.dp_size)], require_gpu_timing=require_gpu_timing
-            )
+            common_capacity = _BenchmarkCapacityEnvelope.common([capacities[rank] for rank in range(self.dp_size)])
             self._send_to_all(
                 identities,
                 {
@@ -356,25 +335,25 @@ class _BenchmarkSynchronizer:
 
     def collect_result(
         self,
-        point: BenchmarkPoint,
+        point: Mapping[str, Any],
         fpms: list[dict],
         *,
-        stop_requested: bool = False,
         stop_deadline_monotonic: float | None = None,
         gpu_timing_invalid: str | None = None,
     ) -> _BenchmarkGroupResult:
-        """Gather one completed iteration and agree whether to stop the sweep.
+        """Gather one completed point and agree whether to stop the sweep.
 
+        ``fpms`` holds the step record of this rank, or nothing when it has none.
         ``gpu_timing_invalid`` is why GPU iteration timing is invalid on this rank, or None. The group result
         names the lowest rank that reported a reason, the same on every rank.
         """
+        benchmark_id = point["benchmark_id"]
         result = {
             "type": "result",
             "dp_rank": self.dp_rank,
-            "benchmark_id": point.benchmark_id,
+            "benchmark_id": benchmark_id,
             "point_digest": _benchmark_point_digest(point),
             "fpms": fpms,
-            "stop_requested": stop_requested,
             "gpu_timing_invalid": gpu_timing_invalid,
         }
         if self.dp_rank == 0:
@@ -382,18 +361,17 @@ class _BenchmarkSynchronizer:
 
         deadline = time.monotonic() + self.timeout_seconds
         self._socket.send_json(result)
-        self._recv_follower(deadline, point.benchmark_id, "group_prepare")
-        stop_requested = stop_requested or self._deadline_elapsed(stop_deadline_monotonic)
+        self._recv_follower(deadline, benchmark_id, "group_prepare")
         self._socket.send_json(
             {
                 "type": "group_prepared",
                 "dp_rank": self.dp_rank,
-                "benchmark_id": point.benchmark_id,
-                "stop_requested": stop_requested,
+                "benchmark_id": benchmark_id,
+                "stop_requested": self._deadline_elapsed(stop_deadline_monotonic),
             }
         )
         deadline = time.monotonic() + self.timeout_seconds
-        reply = self._recv_follower(deadline, point.benchmark_id, "group")
+        reply = self._recv_follower(deadline, benchmark_id, "group")
         rank_results = reply.get("rank_results")
         if not isinstance(rank_results, list):
             raise RuntimeError("attention-DP benchmark group has no rank results")
@@ -405,11 +383,11 @@ class _BenchmarkSynchronizer:
             {
                 "type": "group_ack",
                 "dp_rank": self.dp_rank,
-                "benchmark_id": point.benchmark_id,
+                "benchmark_id": benchmark_id,
             }
         )
         deadline = time.monotonic() + self.timeout_seconds + self.FINAL_GO_GRACE_SECONDS
-        self._recv_follower(deadline, point.benchmark_id, "group_commit")
+        self._recv_follower(deadline, benchmark_id, "group_commit")
         return _BenchmarkGroupResult(rank_results, group_stop_requested, group_gpu_timing_invalid)
 
     def abort(self, error: str) -> None:
@@ -642,7 +620,7 @@ class _BenchmarkSynchronizer:
             )
         return reply
 
-    def _coordinate(self, local_ready: dict) -> str:
+    def _coordinate(self, local_ready: dict) -> None:
         expected_id = local_ready["benchmark_id"]
         expected_digest = local_ready["point_digest"]
         expected_summary = local_ready["output_summary"]
@@ -702,7 +680,6 @@ class _BenchmarkSynchronizer:
             self._notify_error(identities.values(), validation_message)
             raise RuntimeError(validation_message)
 
-        assert self._run_id is not None
         try:
             self._send_to_all(
                 identities,
@@ -735,7 +712,6 @@ class _BenchmarkSynchronizer:
         except Exception as error:
             self._notify_error(self._all_follower_identities(), str(error))
             raise
-        return self._run_id
 
     def _coordinate_phase(
         self,
@@ -769,7 +745,6 @@ class _BenchmarkSynchronizer:
         point_digest = local_result["point_digest"]
         deadline = time.monotonic() + self.timeout_seconds
         identities: dict[int, bytes] = {}
-        stop_requested = local_result["stop_requested"]
         rank_results = [
             {"dp_rank": 0, "fpms": local_result["fpms"]},
         ]
@@ -789,10 +764,6 @@ class _BenchmarkSynchronizer:
                 fpms = message.get("fpms")
                 if not isinstance(fpms, list):
                     raise RuntimeError(f"attention-DP benchmark rank {rank} sent invalid FPMs")
-                rank_stop_requested = message.get("stop_requested")
-                if not isinstance(rank_stop_requested, bool):
-                    raise RuntimeError(f"attention-DP benchmark rank {rank} sent invalid stop decision")
-                stop_requested = stop_requested or rank_stop_requested
                 gpu_timing_reasons[rank] = self._read_gpu_timing_invalid(message, f"rank {rank} result")
                 identities[rank] = identity
                 rank_results.append({"dp_rank": rank, "fpms": fpms})
@@ -806,11 +777,11 @@ class _BenchmarkSynchronizer:
                     "benchmark_id": benchmark_id,
                 },
             )
-            stop_requested = stop_requested or self._deadline_elapsed(stop_deadline_monotonic)
-            stop_requested = self._coordinate_group_prepared(
+            stop_requested = self._coordinate_prepared(
                 identities,
                 benchmark_id,
-                stop_requested,
+                self._deadline_elapsed(stop_deadline_monotonic),
+                "group_prepared",
             )
             self._send_to_all(
                 identities,
@@ -837,12 +808,14 @@ class _BenchmarkSynchronizer:
             self._notify_error(self._all_follower_identities(), str(error))
             raise
 
-    def _coordinate_group_prepared(
+    def _coordinate_prepared(
         self,
         identities: dict[int, bytes],
         benchmark_id: int,
         stop_requested: bool,
+        expected_type: str,
     ) -> bool:
+        """Gather the answer of every follower to a prepare message; whether any rank wants to stop the sweep."""
         deadline = time.monotonic() + self.timeout_seconds
         pending = set(identities)
         identity_to_rank = {identity: dp_rank for dp_rank, identity in identities.items()}
@@ -853,12 +826,14 @@ class _BenchmarkSynchronizer:
                 rank is None
                 or message.get("dp_rank") != rank
                 or rank not in pending
-                or message.get("type") != "group_prepared"
+                or message.get("type") != expected_type
             ):
-                raise RuntimeError("attention-DP benchmark group prepare phase mismatch")
+                raise RuntimeError(f"attention-DP benchmark {expected_type} phase mismatch")
             rank_stop_requested = message.get("stop_requested")
             if not isinstance(rank_stop_requested, bool):
-                raise RuntimeError(f"attention-DP benchmark rank {rank} prepared an invalid stop decision")
+                raise RuntimeError(
+                    f"attention-DP benchmark rank {rank} sent an invalid stop decision ({expected_type})"
+                )
             stop_requested = stop_requested or rank_stop_requested
             pending.remove(rank)
         return stop_requested
@@ -893,10 +868,11 @@ class _BenchmarkSynchronizer:
                 {"type": "boundary_prepare", "benchmark_id": benchmark_id},
             )
             stop_requested = stop_requested or self._deadline_elapsed(stop_deadline_monotonic)
-            stop_requested = self._coordinate_boundary_prepared(
+            stop_requested = self._coordinate_prepared(
                 identities,
                 benchmark_id,
                 stop_requested,
+                "boundary_prepared",
             )
             # Re-sample rank 0 immediately before the decision broadcast so
             # time spent gathering prepared followers cannot release a point.
@@ -923,32 +899,6 @@ class _BenchmarkSynchronizer:
         except Exception as error:
             self._notify_error(self._all_follower_identities(), str(error))
             raise
-
-    def _coordinate_boundary_prepared(
-        self,
-        identities: dict[int, bytes],
-        benchmark_id: int,
-        stop_requested: bool,
-    ) -> bool:
-        deadline = time.monotonic() + self.timeout_seconds
-        pending = set(identities)
-        identity_to_rank = {identity: dp_rank for dp_rank, identity in identities.items()}
-        while pending:
-            identity, message = self._recv_router(deadline, benchmark_id)
-            rank = identity_to_rank.get(identity)
-            if (
-                rank is None
-                or message.get("dp_rank") != rank
-                or rank not in pending
-                or message.get("type") != "boundary_prepared"
-            ):
-                raise RuntimeError("attention-DP benchmark boundary prepare phase mismatch")
-            rank_stop_requested = message.get("stop_requested")
-            if not isinstance(rank_stop_requested, bool):
-                raise RuntimeError(f"attention-DP benchmark rank {rank} prepared an invalid boundary decision")
-            stop_requested = stop_requested or rank_stop_requested
-            pending.remove(rank)
-        return stop_requested
 
     def _coordinate_cleanup(self, local_ready: dict) -> str | None:
         benchmark_id = local_ready["benchmark_id"]

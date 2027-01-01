@@ -6,12 +6,13 @@
 """Real-GPU run of AISim's vLLM self-benchmark launcher. Opt-in.
 
 The test starts ``collector/fpm_forward/runtime/vllmbench_launcher.py`` by path, as a pod does, with the
-interpreter that runs pytest, and reads the result files. It is skipped unless all of these hold:
+interpreter that runs pytest, and holds the result files with the validators of the contract, the rules of the
+backend and the check of the gate. It is skipped unless all of these hold:
 
 * ``AISIM_VLLMBENCH_GPU_TEST=1`` is set;
 * vLLM is installed for this interpreter and CUDA is available;
-* the model (``AISIM_VLLMBENCH_GPU_MODEL``, default ``Qwen/Qwen3-0.6B``) is in the local Hugging Face cache,
-  or the variable names a local directory. The engine is started with ``HF_HUB_OFFLINE=1``.
+* the model (``AISIM_VLLMBENCH_GPU_MODEL``, default ``Qwen/Qwen3-0.6B``; a dense model) is in the local Hugging
+  Face cache, or the variable names a local directory. The engine is started with ``HF_HUB_OFFLINE=1``.
 
 Run it with the interpreter of a vLLM environment, one engine at a time on the GPU::
 
@@ -23,6 +24,7 @@ Run it with the interpreter of a vLLM environment, one engine at a time on the G
 
 from __future__ import annotations
 
+import collections
 import importlib.metadata
 import itertools
 import json
@@ -49,28 +51,29 @@ except ImportError:
 pytestmark = [pytest.mark.e2e, *_TIMEOUT]
 
 RUNTIME = Path(__file__).resolve().parents[3] / "collector/fpm_forward/runtime"
+if str(RUNTIME) not in sys.path:
+    sys.path.append(str(RUNTIME))
+
+import selfbench_contract as contract
+import vllmbench_grid as grid
+import vllmbench_record as record
+import vllmbench_reports as reports
+import vllmbench_rules as rules
+import vllmbench_timing as timing
+
 LAUNCHER = RUNTIME / "vllmbench_launcher.py"
 MODEL = os.environ.get("AISIM_VLLMBENCH_GPU_MODEL", "Qwen/Qwen3-0.6B")
-GPU_TIMING_KEYS = {"requested", "status", "reason", "source", "timing_scope", "clock", "span"}
+CAPTURE_SIZES = [1, 2, 4, 8]
 
-# A small engine and a small grid: CUDA graphs for one to eight requests, sixteen sequences, 512 tokens.
+# A small engine and a small grid: CUDA graphs for one to eight requests, sixteen sequences, 128 tokens.
 ENGINE_FLAGS = [
-    "--model",
-    MODEL,
-    "--compilation-config",
-    '{"cudagraph_capture_sizes":[1,2,4,8]}',
-    "--max-num-seqs",
-    "16",
-    "--max-num-batched-tokens",
-    "128",
-    "--gpu-memory-utilization",
-    "0.45",
-    "--max-model-len",
-    "512",
-    "--benchmark-warmup-iterations",
-    "2",
-    "--benchmark-timeout",
-    "240",
+    *("--model", MODEL),
+    *("--kv-cache-dtype", "auto"),
+    *("--compilation-config", json.dumps({"cudagraph_capture_sizes": CAPTURE_SIZES})),
+    *("--max-num-seqs", "16"),
+    *("--max-num-batched-tokens", "128"),
+    *("--gpu-memory-utilization", "0.45"),
+    *("--max-model-len", "512"),
 ]
 
 
@@ -122,133 +125,164 @@ def _left_on_gpu(before: set[str] | None) -> set[str]:
     return set() if before is None or after is None else after - before
 
 
-def _launch(
-    tmp_path: Path, mode: str, *flags: str, cache_root: Path | None = None
-) -> tuple[subprocess.CompletedProcess, Path]:
-    """Start the launcher by path from a directory that holds nothing of AISim, and wait for it."""
-    output = tmp_path / "results" / "benchmark.json"
-    cwd = tmp_path / "cwd"
-    cwd.mkdir()
+def _running_vllm() -> str:
+    import vllm
+
+    return vllm.__version__
+
+
+def _running_vllm_times_iterations() -> bool:
+    return timing.supports_gpu_timing(_running_vllm())
+
+
+def _request(tmp_path: Path, *phases: str, clock: str = "auto", budget: int = 600, options: dict | None = None) -> Path:
+    """Write the request of one run and return its path."""
+    document = {
+        "schema": contract.REQUEST_SCHEMA,
+        "schema_version": contract.REQUEST_SCHEMA_VERSION,
+        "run": {
+            "cell_id": "gpu-test",
+            "plan_sha256": "0" * 64,
+            "attempt_id": "attempt-0",
+            "output_path": str(tmp_path / "results" / "benchmark.json"),
+            "time_budget_seconds": budget,
+        },
+        "target": {
+            "backend": rules.BACKEND,
+            "backend_version": _running_vllm(),
+            "model": {"path": MODEL, "served_name": MODEL, "revision": None, "has_expert_layers": False},
+            "layout": dict.fromkeys(("tp", "pp", "dp", "cp", "moe_tp", "moe_ep", "nodes"), 1),
+        },
+        "engine": {
+            "limits": {"max_num_batched_tokens": 128, "max_num_seqs": 16, "context_length": 512},
+            "kv_cache_dtype": "auto",
+            "graphs": {"policy": "explicit", "decode_batch_sizes": CAPTURE_SIZES},
+            "options": {rules.BACKEND: options or {}},
+        },
+        "workload": {"phases": list(phases)},
+        "state": {"prefill_prefix": "real"},
+        "measurement": {"clock": clock, "warmup_iterations": 2},
+    }
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(document))
+    return path
+
+
+def _command(request: Path, *flags: str) -> list[str]:
+    return [sys.executable, str(LAUNCHER), "--request", str(request), "--", *ENGINE_FLAGS, *flags]
+
+
+def _environment(cache_root: Path) -> dict[str, str]:
     environment = {**os.environ, "HF_HUB_OFFLINE": "1"}
     # The pod has no AISim on its path; the launcher makes its own directory importable.
     environment.pop("PYTHONPATH", None)
     # Keep the compiled model with the test's own files and out of the user's cache.
-    environment["VLLM_CACHE_ROOT"] = str(cache_root or tmp_path / "vllm-cache")
-    completed = subprocess.run(
-        [
-            sys.executable,
-            str(LAUNCHER),
-            *ENGINE_FLAGS,
-            "--benchmark-mode",
-            mode,
-            "--benchmark-output-path",
-            str(output),
-            *flags,
-        ],
+    environment["VLLM_CACHE_ROOT"] = str(cache_root)
+    return environment
+
+
+def _output_path(request: Path) -> Path:
+    return Path(json.loads(request.read_text())["run"]["output_path"])
+
+
+def _launch(request: Path, *flags: str, cache_root: Path | None = None) -> subprocess.CompletedProcess:
+    """Start the launcher by path from a directory that holds nothing of AISim, and wait for it."""
+    cwd = request.parent / "cwd"
+    cwd.mkdir()
+    return subprocess.run(
+        _command(request, *flags),
         cwd=cwd,
-        env=environment,
+        env=_environment(cache_root or request.parent / "vllm-cache"),
         capture_output=True,
         text=True,
         timeout=840,
         check=False,
     )
-    return completed, output
 
 
-def _check_points(data: dict, mode: str) -> list[dict]:
-    """What Dynamo's GPU test asserts on a rank file: every point produced a real forward-pass measurement."""
-    assert data["schema_version"] == 2
-    assert data["config"]["mode"] == mode
-    assert data["valid"] is True, (data["coverage"], data["skipped_points"], data["missing_phases"])
-    assert (data["status"], data["usable"]) == ("complete", True)
-    results = data["results"]
-    assert results
-    assert [result["point"]["benchmark_id"] for result in results] == list(range(1, len(results) + 1))
-    for result in results:
-        point = result["point"]
-        (fpm,) = result["fpms"]
-        assert fpm["counter_id"] == point["benchmark_id"]
-        assert fpm["wall_time"] > 0
-        scheduled = fpm["scheduled_requests"]
-        if point["point_type"] == "prefill":
-            assert scheduled["num_prefill_requests"] == point["batch_size"]
-            assert scheduled["sum_prefill_tokens"] == point["total_prefill_tokens"]
-            assert scheduled["sum_prefill_kv_tokens"] == point["total_kv_read_tokens"]
-        else:
-            assert scheduled["num_decode_requests"] == point["batch_size"]
-            assert scheduled["sum_decode_kv_tokens"] == point["total_kv_read_tokens"]
-    expected_types = {"prefill": {"prefill"}, "decode": {"decode"}, "agg": {"prefill", "decode"}}[mode]
-    assert {result["point"]["point_type"] for result in results} == expected_types
-    return results
+def _read(request: Path) -> dict:
+    """The rank file of a run, held with the validators of the contract and the rules of the backend."""
+    output = _output_path(request)
+    data = output.read_bytes()
+    result = json.loads(data)
+    contract.validate_rank_set([result], rules.RULES)
+    assert result["request"] == json.loads(request.read_text())
+    merged_path = output.with_name("benchmark_merged.json")
+    names = {"benchmark.json", reports.REPORTS_FOLDER}
+    if result["status"] != contract.STATUS_FAILED:
+        merged = json.loads(merged_path.read_text())
+        contract.validate_merged(merged, [result], [contract.file_entry(output.name, data)], rules.RULES)
+        names.add(merged_path.name)
+    assert {path.name for path in output.parent.iterdir()} <= names
+    if "grid" in result:
+        inputs = result["grid"]["inputs"]
+        # The host plans the same points from the request and from what the engine reported.
+        planned = grid.grid_inputs(result["request"], result["engine"]["native"]["planning"])
+        assert planned == inputs
+        points = rules.RULES.grid(planned)["points"]
+        record.check_rows(
+            record.measurements_of([result]),
+            ranks=1,
+            gpu_time=result["protocol"]["timing"]["clock"] == contract.CLOCK_GPU,
+            repeats=inputs["workload"]["decode_repeats"],
+        )
+        assert [row["point"]["benchmark_id"] for row in result["results"]] == [
+            point["benchmark_id"] for point in points[: len(result["results"])]
+        ]
+    return result
 
 
-def _check_result_files(output: Path, data: dict) -> dict:
-    merged_path = output.with_name(f"{output.stem}_merged{output.suffix}")
-    merged = json.loads(merged_path.read_text())
-    assert merged["artifact_type"] == "merged"
-    assert merged["run_id"] == data["run_id"]
-    assert len(merged["iteration_groups"]) == len(data["results"])
-    assert merged["dp"]["ranks"] == [0]
-    assert merged["producer"] == data["producer"]
-    assert data["producer"]["name"] == "aisim_vllmbench"
-    assert data["producer"]["written_by"] == "scheduler"
-    sidecar = json.loads(Path(merged["worker_probe_path"]).read_text())
-    assert sidecar["schema"] == "dynamo.fpm.benchmark_worker_probe"
-    assert sidecar["run_id"] == data["run_id"]
-    assert sorted(path.name for path in output.parent.iterdir()) == [
-        "benchmark.json",
-        "benchmark_merged.json",
-        "benchmark_merged_worker_probe.json",
-    ]
-    return merged
+def _check_complete(request: Path) -> dict:
+    """What the gate accepts, and what Dynamo's GPU test asserts on a rank file: every point was measured as planned."""
+    result = _read(request)
+    phases = result["request"]["workload"]["phases"]
+    mode = phases[0] if len(phases) == 1 else "agg"
+    assert contract.check_results(0, mode, [str(_output_path(request))]) == 0
+    rows = result["results"]
+    assert len(rows) == result["grid"]["expected_points"] > 0
+    assert {row["point"]["point_type"] for row in rows} == set(phases)
+    for row in rows:
+        (step,) = row["fpms"]
+        assert step["counter_id"] == row["point"]["benchmark_id"]
+        assert step["wall_time"] > 0
+        assert step["scheduled_requests"] == contract.expected_scheduled_requests(row["point"])
+    assert result["engine"]["version"] == _running_vllm()
+    assert result["engine"]["native"]["unobserved_ranks"] == []
+    return result
 
 
-def _check_gpu_timed(data: dict, merged: dict, requested: str) -> None:
+def _check_gpu_timed(result: dict, requested: str) -> None:
     """Every recorded sample of every point has the GPU time of its own model step."""
-    block = data["gpu_timing"]
-    assert set(block) == GPU_TIMING_KEYS
-    assert (block["requested"], block["status"], block["reason"]) == (requested, "complete", None)
-    assert (block["source"], block["timing_scope"], block["clock"]) == (
-        "vllm_iteration_record",
-        "model_step_cuda",
-        "cuda_event",
-    )
-    previous_index = -1
+    native = result["engine"]["native"]
+    assert result["protocol"]["timing"] == {
+        "metric": "gpu_time",
+        "clock": "gpu",
+        "requested": requested,
+        "status": "complete",
+        "reason": None,
+    }
+    assert native["timing"] == {"requested": requested, "enabled": True, "reason": None, **rules.TIMING_IDENTITY}
+    assert native["launcher"]["iteration_details"] is True
     # Per point, how far the worker's index of its steps is ahead of the scheduler's forward index.
     ahead = []
-    for result in data["results"]:
-        (fpm,) = result["fpms"]
-        assert math.isfinite(fpm["gpu_time"]) and fpm["gpu_time"] > 0
-        assert "benchmark_sample" not in fpm
-        measurement = fpm["benchmark_measurement"]
-        samples = measurement["raw_fpms"]
-        assert len(samples) == (1 if result["point"]["point_type"] == "prefill" else 2)
-        offsets = set()
-        for sample in samples:
-            record = sample["benchmark_sample"]["gpu_timing"]
-            assert set(record) == {"iteration_index", "elapsed_ms"}
-            assert record["iteration_index"] > previous_index
-            previous_index = record["iteration_index"]
-            offsets.add(record["iteration_index"] - sample["benchmark_sample"]["forward_index"])
-            assert sample["gpu_time"] == record["elapsed_ms"] / 1000.0
-            assert sample["wall_time"] > 0
+    for row in result["results"]:
+        (step,) = row["fpms"]
+        passes = step["vllm"]
+        assert len(step["samples"]) == (1 if row["point"]["point_type"] == "prefill" else 2)
         # The flush steps of a point run after its samples, so its samples share one offset.
-        assert len(offsets) == 1
-        ahead.append(offsets.pop())
-        reduced = sorted(samples[index]["gpu_time"] for index in measurement["estimate"]["raw_sample_indices"])
-        assert fpm["gpu_time"] == reduced[len(reduced) // 2]
-    groups = data["iteration_groups"]
-    assert [group["gpu_time"] for group in groups] == [result["fpms"][0]["gpu_time"] for result in data["results"]]
-    assert math.isclose(data["timing"]["measured_gpu_iteration_seconds"], sum(group["gpu_time"] for group in groups))
-    assert data["timing"]["measured_gpu_iteration_seconds"] <= data["timing"]["benchmark_elapsed_seconds"]
-    # Host-clock fields stay what they are.
-    assert data["measurement_protocol"]["timing_metric"] == "scheduler_wall_time"
-    assert math.isclose(data["timing"]["measured_iteration_seconds"], sum(group["wall_time"] for group in groups))
-    diagnostics = data["gpu_timing_diagnostics"]
-    assert diagnostics["counters"]["dummy_records"] == 0
-    assert diagnostics["counters"]["issued_steps"] == diagnostics["counters"]["completed_steps"]
+        (offset,) = {
+            index - forward for index, forward in zip(passes["iteration_index"], passes["forward_index"], strict=True)
+        }
+        ahead.append(offset)
+    run = result["run"]
+    assert math.isclose(run["measured_seconds"], sum(row["fpms"][0]["wall_time"] for row in result["results"]))
+    assert run["measured_seconds"] <= run["elapsed_seconds"]
+    ended = native["ranks"][0]["end"]["timing"]
+    assert (ended["status"], ended["reason"]) == ("complete", None)
+    assert ended["counters"]["dummy_records"] == 0
+    assert ended["counters"]["issued_steps"] == ended["counters"]["completed_steps"]
     # A waiting point needed a small number of flush steps, none of them recorded as a sample.
-    flush = diagnostics["flush"]
+    flush = ended["flush"]
     assert all(int(steps) <= 4 for steps in flush["steps_per_point"])
     # One rank and no dummy batch: the worker's index of a step is its ordinal among the non-empty steps, and
     # the forward index is that ordinal without the flush steps, which take none. So the offset of a point is
@@ -259,71 +293,57 @@ def _check_gpu_timed(data: dict, merged: dict, requested: str) -> None:
     assert all(steps >= 0 for steps in taken)
     assert {str(steps): taken.count(steps) for steps in set(taken) if steps} == flush["steps_per_point"]
     assert sum(1 for steps in taken if steps) == flush["points"]
-    assert merged["gpu_timing"] == block
-    assert merged["timing"]["measured_gpu_iteration_seconds"] == data["timing"]["measured_gpu_iteration_seconds"]
-    assert merged["launcher"]["timing"] == {"requested": requested, "enabled": True, "reason": None}
-    assert merged["launcher"]["engine"]["iteration_details"] is True
 
 
-def _check_host_clock(data: dict, merged: dict, output: Path, requested: str, reason: str) -> None:
-    block = data["gpu_timing"]
-    assert set(block) == GPU_TIMING_KEYS
-    assert (block["requested"], block["status"], block["reason"]) == (requested, "unavailable", reason)
-    text = output.read_text()
-    assert '"gpu_time"' not in text
-    assert '"elapsed_ms"' not in text
-    assert "measured_gpu_iteration_seconds" not in data["timing"]
-    assert "gpu_timing_diagnostics" not in data
-    assert merged["launcher"]["timing"] == {"requested": requested, "enabled": False, "reason": reason}
-    assert merged["launcher"]["engine"]["iteration_details"] is False
+def _check_host_clock(result: dict, requested: str, reason: str) -> None:
+    assert result["protocol"]["timing"] == {
+        "metric": "wall_time",
+        "clock": "host",
+        "requested": requested,
+        "status": "unavailable",
+        "reason": reason,
+    }
+    native = result["engine"]["native"]
+    assert (native["timing"]["enabled"], native["timing"]["reason"]) == (False, reason)
+    assert native["launcher"]["iteration_details"] is False
+    assert native["ranks"][0]["end"]["timing"]["counters"] is None
+    for row in result["results"]:
+        (step,) = row["fpms"]
+        assert "gpu_time" not in step and step["vllm"]["elapsed_ms"] is None
 
 
-def _check_process(completed: subprocess.CompletedProcess, output: Path, before: set[str] | None) -> None:
-    lines = completed.stderr.splitlines()
-    merged_path = output.with_name(f"{output.stem}_merged{output.suffix}")
-    assert f"[vllmbench] complete: wrote {merged_path}" in lines
+def _check_process(completed: subprocess.CompletedProcess, request: Path, before: set[str] | None) -> None:
+    output = _output_path(request)
+    merged = output.with_name("benchmark_merged.json")
+    assert f"[vllmbench] complete: wrote {output}, {merged}" in completed.stderr.splitlines()
     # The engine collects stats without vLLM's logging stat logger: no line per iteration.
     assert not re.search(r"Iteration\(\d+\)", completed.stdout + completed.stderr)
     assert "Traceback" not in completed.stderr
     assert not _left_on_gpu(before)
 
 
-def _running_vllm_times_iterations() -> bool:
-    sys.path.append(str(RUNTIME))
-    try:
-        import vllm
-        import vllmbench_timing
-
-        return vllmbench_timing.supports_gpu_timing(vllm.__version__)
-    finally:
-        sys.path.remove(str(RUNTIME))
-
-
-def test_agg_run_times_every_point_on_the_gpu_and_on_the_host_clock(tmp_path):
+def test_a_run_of_both_phases_times_every_point_on_the_gpu_and_on_the_host_clock(tmp_path):
     before = _gpu_processes()
-    completed, output = _launch(tmp_path, "agg")
+    request = _request(tmp_path, "prefill", "decode")
+    completed = _launch(request)
 
     assert completed.returncode == 0, completed.stderr[-4000:]
-    data = json.loads(output.read_text())
-    _check_points(data, "agg")
-    merged = _check_result_files(output, data)
+    result = _check_complete(request)
     if _running_vllm_times_iterations():
-        _check_gpu_timed(data, merged, "auto")
+        _check_gpu_timed(result, "auto")
     else:
-        _check_host_clock(data, merged, output, "auto", "vllm_version_below_0.35.0")
-    _check_process(completed, output, before)
+        _check_host_clock(result, "auto", "vllm_version_below_0.35.0")
+    _check_process(completed, request, before)
 
 
 def test_decode_run_on_the_host_clock_carries_no_gpu_field(tmp_path):
     before = _gpu_processes()
-    completed, output = _launch(tmp_path, "decode", "--benchmark-timing-source", "host")
+    request = _request(tmp_path, "decode", clock="host")
+    completed = _launch(request)
 
     assert completed.returncode == 0, completed.stderr[-4000:]
-    data = json.loads(output.read_text())
-    _check_points(data, "decode")
-    merged = _check_result_files(output, data)
-    _check_host_clock(data, merged, output, "host", "disabled_by_flag")
-    _check_process(completed, output, before)
+    _check_host_clock(_check_complete(request), "host", "disabled_by_flag")
+    _check_process(completed, request, before)
 
 
 def test_the_execution_observers_run_beside_the_benchmark(tmp_path, monkeypatch):
@@ -333,17 +353,12 @@ def test_the_execution_observers_run_beside_the_benchmark(tmp_path, monkeypatch)
     monkeypatch.setenv("FPM_EXECUTION_PROVENANCE_FILE", str(provenance))
     monkeypatch.setenv("FPM_EXECUTION_OUTPUT_DIR", str(observed))
     before = _gpu_processes()
-    completed, output = _launch(
-        tmp_path,
-        "prefill",
-        *("--worker-cls", "fpm_memory_worker.FpmExecutionWorker"),
-        *("--scheduler-cls", "fpm_memory_vllmbench_scheduler.FpmExecutionVllmBenchScheduler"),
-    )
+    request = _request(tmp_path, "prefill", options={"observer": "execution"})
+    worker, scheduler = rules.OBSERVERS["execution"]
+    completed = _launch(request, "--worker-cls", worker, "--scheduler-cls", scheduler)
 
     assert completed.returncode == 0, completed.stderr[-4000:]
-    data = json.loads(output.read_text())
-    _check_points(data, "prefill")
-    _check_result_files(output, data)
+    _check_complete(request)
     records = {path.name: json.loads(path.read_text()) for path in observed.glob("fpm-*.json")}
     assert set(records) == {
         "fpm-cpu-scheduler-dp0.json",
@@ -351,79 +366,100 @@ def test_the_execution_observers_run_beside_the_benchmark(tmp_path, monkeypatch)
         "fpm-execution-worker-dp0-tp0-pp0.json",
     }
     # On a release that the observers are not audited for, such as 0.34.0, the record says so.
-    sys.path.append(str(RUNTIME))
     from fpm_memory_observer import EXECUTION_SUPPORTED_VERSIONS, audited_release
 
     audited = audited_release(importlib.metadata.version("vllm"), EXECUTION_SUPPORTED_VERSIONS)
     assert records["fpm-execution-worker-dp0-tp0-pp0.json"]["status"] == ("observed" if audited else "unresolved")
-    _check_process(completed, output, before)
+    _check_process(completed, request, before)
 
 
 def test_a_run_with_another_output_path_loads_the_compiled_model(tmp_path):
     """The settings of the benchmark are in no key of vLLM's compile cache."""
     root = tmp_path / "vllm-cache"
     compiled = []
-    for name, mode in (("first", "prefill"), ("second", "decode")):
+    for name, phase in (("first", "prefill"), ("second", "decode")):
         (tmp_path / name).mkdir()
-        completed, output = _launch(tmp_path / name, mode, cache_root=root)
+        request = _request(tmp_path / name, phase)
+        completed = _launch(request, cache_root=root)
         assert completed.returncode == 0, completed.stderr[-4000:]
-        _check_points(json.loads(output.read_text()), mode)
+        _check_complete(request)
         compiled.append({path.name for path in (root / "torch_compile_cache").iterdir()})
     assert compiled[0] and compiled[0] == compiled[1]
 
 
 def test_required_gpu_timing_is_kept_or_refused(tmp_path):
     before = _gpu_processes()
-    completed, output = _launch(tmp_path, "prefill", "--benchmark-timing-source", "cuda-event")
+    request = _request(tmp_path, "prefill", clock="gpu")
+    completed = _launch(request)
 
     if _running_vllm_times_iterations():
         assert completed.returncode == 0, completed.stderr[-4000:]
-        data = json.loads(output.read_text())
-        _check_points(data, "prefill")
-        _check_gpu_timed(data, _check_result_files(output, data), "cuda-event")
-        _check_process(completed, output, before)
+        _check_gpu_timed(_check_complete(request), "gpu")
+        _check_process(completed, request, before)
     else:
-        # Known before the engine is built: refused, with a failed artifact of the launcher.
+        # Known before the engine is built: refused by the table of the release.
         assert completed.returncode == 64
-        failed = json.loads(output.read_text())
-        assert (failed["status"], failed["producer"]["written_by"]) == ("failed", "launcher")
-        assert "gpu_timing_unavailable:vllm_version_below_0.35.0" in failed["error"]
+        result = _read(request)
+        assert result["error"]["reason"] == "rejected"
+        assert "its GPU iteration timing starts with release 0.35.0" in result["error"]["detail"]
+        assert "engine" not in result
         assert not _left_on_gpu(before)
 
 
-def test_a_stop_of_the_launcher_alone_ends_the_sweep_where_it_is(tmp_path):
-    """SIGTERM to the launcher process and to none of its children, in the middle of the sweep.
+def test_a_budget_that_ends_in_the_engine_build_leaves_a_partial_result_without_rows(tmp_path):
+    """The budget counts from the start of the process. The points are planned, and the engine is never released."""
+    before = _gpu_processes()
+    request = _request(tmp_path, "decode", budget=1)
+    completed = _launch(request)
+
+    assert completed.returncode == 66, completed.stderr[-4000:]
+    result = _read(request)
+    assert (result["status"], result["stop_reason"], result["results"]) == ("partial", "timeout", [])
+    assert result["grid"]["expected_points"] > 0
+    (folder,) = (_output_path(request).parent / reports.REPORTS_FOLDER).iterdir()
+    assert not (folder / reports.GO_FILE).exists()
+    assert not _left_on_gpu(before)
+
+
+def _reported(request: Path) -> collections.Counter:
+    """How many reports of each kind the engine of the running launch has written."""
+    seen: collections.Counter = collections.Counter()
+    for path in (_output_path(request).parent / reports.REPORTS_FOLDER).glob("*/rank0.jsonl"):
+        lines = path.read_text().splitlines(keepends=True)
+        seen.update(json.loads(line)["kind"] for line in lines if line.endswith("\n"))
+    return seen
+
+
+@pytest.mark.parametrize(("moment", "kind", "count"), [("hold", "plan", 1), ("sweep", "measured", 40)])
+def test_a_stop_of_the_launcher_alone_ends_the_run_where_it_is(tmp_path, moment, kind, count):
+    """SIGTERM to the launcher process and to none of its children, before the release and in the middle of the sweep.
 
     The launcher shuts the engine down, and vLLM's EngineCore then finishes every request and keeps stepping for
-    as long as the scheduler says it has requests. The benchmark must end at that moment with a failed rank file
-    of the points done so far, and not run on to a complete one while the launcher reports the stop.
+    as long as the scheduler says it has requests. The benchmark must end at that moment, and the result holds the
+    points done so far; it must not run on to a complete one while the launcher reports the stop.
     """
     before = _gpu_processes()
-    output = tmp_path / "results" / "benchmark.json"
+    request = _request(tmp_path, "prefill", "decode")
+    output = _output_path(request)
     cwd = tmp_path / "cwd"
     cwd.mkdir()
-    environment = {**os.environ, "HF_HUB_OFFLINE": "1", "VLLM_CACHE_ROOT": str(tmp_path / "vllm-cache")}
-    environment.pop("PYTHONPATH", None)
     log = tmp_path / "launcher.log"
-    command = [sys.executable, str(LAUNCHER), *ENGINE_FLAGS, "--benchmark-mode", "agg"]
     with open(log, "w") as stream:
         # A session of its own, so that the signal below reaches the launcher alone and whatever is left of
         # the run can be found and ended.
         process = subprocess.Popen(
-            [*command, "--benchmark-output-path", str(output)],
+            _command(request),
             cwd=cwd,
-            env=environment,
+            env=_environment(tmp_path / "vllm-cache"),
             stdout=stream,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
         try:
             give_up = time.monotonic() + 600
-            started_points = 0
-            while process.poll() is None and started_points < 40:
+            while process.poll() is None and _reported(request)[kind] < count:
                 assert time.monotonic() < give_up, log.read_text(errors="replace")[-4000:]
-                time.sleep(0.05)
-                started_points = len(re.findall(r"Benchmark (?:prefill|decode):", log.read_text(errors="replace")))
+                time.sleep(0.01)
             assert process.poll() is None, log.read_text(errors="replace")[-4000:]
             stopped_at = time.time()
             process.send_signal(signal.SIGTERM)
@@ -435,29 +471,34 @@ def test_a_stop_of_the_launcher_alone_ends_the_sweep_where_it_is(tmp_path):
     text = log.read_text(errors="replace")
 
     assert returncode == 65, text[-4000:]
-    assert "[vllmbench] FAILED: stopped: signal SIGTERM" in text
+    assert "[vllmbench] FAILED: stopped" in text
     # EngineCore left its loop by itself; vLLM did not have to kill it at the end of its shutdown window.
     assert "force killing" not in text
-    rank = json.loads(output.read_text())
-    assert (rank["status"], rank["valid"], rank["usable"]) == ("failed", False, False)
-    assert rank["producer"]["written_by"] == "scheduler"
-    assert rank["error"].startswith("engine_shutdown:")
-    # The sweep ended where the stop came: the file holds the points done by then and was written at once.
-    assert 0 < len(rank["results"]) < rank["coverage"]["expected_points"]
+    assert "Traceback" not in text
+    result = _read(request)
+    assert (result["status"], result["stop_reason"]) == ("failed", "signal")
+    assert (result["error"]["reason"], result["error"]["detail"]) == ("stopped", "signal SIGTERM")
+    # The run ended where the stop came: the file holds the points done by then and was written at once.
+    if moment == "sweep":
+        assert 0 < len(result["results"]) < result["coverage"]["expected_points"]
+    else:
+        assert result["results"] == []
     assert output.stat().st_mtime - stopped_at < 10
-    assert [path.name for path in output.parent.iterdir()] == ["benchmark.json"]
+    seen = _reported(request)
+    assert (seen["aborted"], seen["failed"], seen["end"]) == (1, 0, 0)
     assert not _left_on_gpu(before)
     # No process of the run is left in its session.
     with pytest.raises(ProcessLookupError):
         os.killpg(process.pid, 0)
 
 
-def test_a_refused_flag_leaves_a_failed_artifact_and_starts_no_engine(tmp_path):
-    completed, output = _launch(tmp_path, "decode", "--benchmark-power-window-s", "2")
+def test_a_refused_flag_leaves_a_failed_result_and_starts_no_engine(tmp_path):
+    request = _request(tmp_path, "decode")
+    completed = _launch(request, "--benchmark-mode", "decode")
 
     assert completed.returncode == 64
-    assert "[vllmbench] FAILED: rejected: --benchmark-power-window-s is not supported" in completed.stderr
-    failed = json.loads(output.read_text())
-    assert (failed["schema_version"], failed["status"]) == (2, "failed")
-    assert failed["producer"]["written_by"] == "launcher"
-    assert [path.name for path in output.parent.iterdir()] == ["benchmark.json"]
+    result = _read(request)
+    assert result["error"]["reason"] == "rejected"
+    assert "workload.phases of the request takes its place" in result["error"]["detail"]
+    assert "engine" not in result
+    assert [path.name for path in _output_path(request).parent.iterdir()] == ["benchmark.json"]

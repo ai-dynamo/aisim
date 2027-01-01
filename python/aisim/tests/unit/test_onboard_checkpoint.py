@@ -22,7 +22,7 @@ import aisim.main as cli
 from aisim.support import checkpoint
 from aisim.support.schema import SupportRequest
 
-pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
+pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
@@ -242,6 +242,7 @@ def test_partial_approval_and_affected_changes(tmp_path, capsys, monkeypatch, re
     assert not (tmp_path / "request.yaml").exists()
 
 
+@pytest.mark.usefixtures("dynamo_vllm_producer")
 @pytest.mark.parametrize(
     "edit",
     [

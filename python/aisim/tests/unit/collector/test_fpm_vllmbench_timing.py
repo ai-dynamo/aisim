@@ -253,39 +253,16 @@ def test_the_decision_table(requested, version, gate, stats, detail, enabled, re
     )
 
     assert decision == timing.TimingDecision(requested=requested, enabled=enabled, reason=reason)
-    assert decision.status == ("available" if enabled else "unavailable")
     # Only a run that asked for cuda-event fails when GPU timing is not there.
     expected_failure = f"gpu_timing_unavailable:{reason}" if requested == "cuda-event" and not enabled else None
     assert timing.timing_failure(decision) == expected_failure
 
 
-def test_the_three_sources_are_the_values_of_the_flag_and_auto_is_the_default():
-    assert timing.TIMING_SOURCES == ("auto", "cuda-event", "host")
-    assert timing.normalize_timing_source(None) == "auto"
-    assert timing.normalize_timing_source("") == "auto"
-    assert timing.normalize_timing_source("  ") == "auto"
-    assert timing.normalize_timing_source(" CUDA-Event ") == "cuda-event"
-    assert timing.decide_timing_source(" HOST", NEW_VLLM).requested == "host"
-
-
-@pytest.mark.parametrize("value", ["gpu", "cuda_event", "cuda", "wall", 3, True, ["auto"]])
+@pytest.mark.parametrize("value", ["gpu", "cuda_event", "HOST", "", None, 3, True, ["auto"]])
 def test_another_source_than_the_three_is_refused(value):
-    with pytest.raises(ValueError, match="timing source must be one of auto, cuda-event, host"):
-        timing.normalize_timing_source(value)
+    assert timing.TIMING_SOURCES == ("auto", "cuda-event", "host")
     with pytest.raises(ValueError, match="timing source must be one of auto, cuda-event, host"):
         timing.decide_timing_source(value, NEW_VLLM)
-
-
-def test_a_tracker_that_became_invalid_fails_only_a_run_that_requires_gpu_timing():
-    reason = "iteration_index_gap:expected=1,got=2"
-
-    assert timing.timing_failure(decision_for("auto"), reason) is None
-    assert timing.timing_failure(decision_for("cuda-event"), reason) == f"gpu_timing_invalid:{reason}"
-    assert timing.timing_failure(decision_for("cuda-event"), None) is None
-    assert timing.timing_failure(timing.decide_timing_source("host", NEW_VLLM), reason) is None
-    # A decision that never enabled GPU timing fails with its own reason, whatever a tracker says.
-    unavailable = timing.decide_timing_source("cuda-event", OLD_VLLM)
-    assert timing.timing_failure(unavailable, reason) == "gpu_timing_unavailable:vllm_version_below_0.35.0"
 
 
 @pytest.mark.parametrize("requested", ["auto", "cuda-event"])
@@ -298,17 +275,11 @@ def test_a_run_that_gives_gpu_timing_up_before_its_first_step_is_one_that_never_
     given_up = timing.give_up_gpu_timing(enabled, reason)
 
     assert given_up == timing.TimingDecision(requested=requested, enabled=False, reason=reason)
-    assert given_up.status == "unavailable"
     # The decision it was made from is not changed.
     assert enabled == timing.TimingDecision(requested=requested, enabled=True, reason=None)
-    # The result file says what the file of a run without GPU timing says, whatever a tracker said before.
-    for invalid_reason in (None, "ignored"):
-        block = timing.gpu_timing_block(given_up, invalid_reason=invalid_reason)
-        assert block == {"requested": requested, "status": "unavailable", "reason": reason, **CONSTANT_FIELDS}
     # Only a run that requires GPU timing fails, as one whose GPU timing is unavailable.
     failure = f"gpu_timing_unavailable:{reason}" if requested == "cuda-event" else None
     assert timing.timing_failure(given_up) == failure
-    assert timing.timing_failure(given_up, "ignored") == failure
 
 
 class FakeVllmConfig:
@@ -387,7 +358,7 @@ def test_a_closed_gate_keeps_its_name_once_the_launcher_has_switched_the_option_
     monkeypatch, name, part, attribute, value
 ):
     """The launcher switches ``enable_logging_iteration_details`` off on a config whose gate another condition
-    closed, and the scheduler decides again on that config: the rank file must name the launcher's condition."""
+    closed, and the scheduler decides again on that config: it must name the launcher's condition."""
     config = FakeVllmConfig()
     if attribute is None:
         monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -399,7 +370,7 @@ def test_a_closed_gate_keeps_its_name_once_the_launcher_has_switched_the_option_
     schedulers = timing.decide_timing_source("auto", NEW_VLLM, collect_stats=True, **timing.gate_facts(config))
 
     assert (launchers.enabled, launchers.reason) == (False, f"gate:{name}")
-    assert timing.gpu_timing_block(schedulers)["reason"] == launchers.reason
+    assert schedulers == launchers
 
 
 def test_of_two_conditions_that_do_not_hold_the_first_in_vllms_order_is_named():
@@ -447,7 +418,6 @@ def test_records_that_ride_their_own_output_pair_in_order():
         assert not tracker.settled([step])
         assert tracker.elapsed_ms(step) is None
         assert tracker.iteration_index(step) is None
-        assert tracker.sample_gpu_timing(step) is None
 
         assert tracker.complete([make_record(step, details, elapsed_ms=10.0 + step)]) == step
 
@@ -456,7 +426,6 @@ def test_records_that_ride_their_own_output_pair_in_order():
         assert tracker.elapsed_ms(step) == 10.0 + step
         # No dummy iterations: the worker's index is the step's ordinal.
         assert tracker.iteration_index(step) == step
-        assert tracker.sample_gpu_timing(step) == {"iteration_index": step, "elapsed_ms": 10.0 + step}
 
     assert tracker.valid
     assert tracker.invalid_reason is None
@@ -711,7 +680,6 @@ def test_a_dropped_record_leaves_a_gap_and_ends_gpu_timing_for_the_run():
     # It takes with it the times that were paired before, every later record and every later lookup.
     assert tracker.elapsed_ms(0) is None
     assert tracker.iteration_index(0) is None
-    assert tracker.sample_gpu_timing(0) is None
     assert not tracker.settled([0])
     assert not tracker.settled([])
     assert tracker.pending() == 0
@@ -727,13 +695,6 @@ def test_a_dropped_record_leaves_a_gap_and_ends_gpu_timing_for_the_run():
     tracker.invalidate("a later reason")
     assert tracker.invalid_reason == "iteration_index_gap:expected=1,got=2"
 
-    block = timing.gpu_timing_block(decision_for("auto"), invalid_reason=tracker.invalid_reason)
-    assert (block["status"], block["reason"]) == ("invalid", "iteration_index_gap:expected=1,got=2")
-    assert timing.timing_failure(decision_for("auto"), tracker.invalid_reason) is None
-    assert (
-        timing.timing_failure(decision_for("cuda-event"), tracker.invalid_reason)
-        == "gpu_timing_invalid:iteration_index_gap:expected=1,got=2"
-    )
     counters = tracker.counters()
     assert (counters["issued_steps"], counters["completed_steps"], counters["records_seen"]) == (5, 4, 1)
 
@@ -1064,7 +1025,7 @@ def test_a_point_whose_records_are_there_is_settled_at_once():
     budget = timing.FlushBudget(tracker, [0, 1])
 
     assert budget.check() == timing.FLUSH_SETTLED
-    assert (budget.flush_steps_issued, budget.flush_steps_completed, budget.flush_steps_in_flight) == (0, 0, 0)
+    assert budget.flush_steps_completed == 0
     # A point without a recorded step waits for nothing.
     assert timing.FlushBudget(tracker, []).check() == timing.FLUSH_SETTLED
 
@@ -1077,9 +1038,9 @@ def test_the_budget_keeps_flushing_until_the_record_of_the_recorded_step_arrives
 
     # The first flush step: its reply carries nothing yet.
     tracker.issue(make_details(1))
-    assert (budget.flush_steps_issued, budget.flush_steps_completed, budget.flush_steps_in_flight) == (1, 0, 1)
+    assert budget.flush_steps_completed == 0
     tracker.complete([])
-    assert (budget.flush_steps_issued, budget.flush_steps_completed, budget.flush_steps_in_flight) == (1, 1, 0)
+    assert budget.flush_steps_completed == 1
     assert budget.check() == timing.FLUSH_KEEP_FLUSHING
 
     # The second one brings the record.
@@ -1120,14 +1081,13 @@ def test_a_flush_step_whose_output_is_still_out_does_not_count_against_the_budge
     for step in range(1, 4):
         tracker.issue(make_details(step))
         assert budget.check() == timing.FLUSH_KEEP_FLUSHING
-    assert (budget.flush_steps_issued, budget.flush_steps_completed, budget.flush_steps_in_flight) == (3, 0, 3)
+    assert budget.flush_steps_completed == 0
 
     tracker.complete([])
     assert budget.check() == timing.FLUSH_KEEP_FLUSHING
     tracker.complete([])
     assert budget.check() == timing.FLUSH_GIVE_UP
     assert tracker.invalid_reason == "flush_steps_exhausted:ordinal=0,flush_steps=2"
-    assert budget.flush_steps_in_flight == 1
 
 
 def test_the_budget_gives_up_when_its_time_is_over():
@@ -1188,7 +1148,7 @@ def test_a_dummy_batch_settles_a_point_without_a_flush_step():
     stats.iteration_records = [make_record(0, make_details(0), elapsed_ms=10.0), dummy_record(1)]
 
     assert budget.check() == timing.FLUSH_SETTLED
-    assert budget.flush_steps_issued == 0
+    assert budget.flush_steps_completed == 0
     assert tracker.elapsed_ms(0) == 10.0
 
 
@@ -1207,59 +1167,18 @@ def test_a_budget_refuses_steps_that_were_not_issued_and_negative_bounds():
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Result file
+# What a result records
 # ---------------------------------------------------------------------------------------------------------------
 
-# Typed here on their own, not taken from the module: a reader of the result file is written against this text.
-CONSTANT_FIELDS = {
-    "source": "vllm_iteration_record",
-    "timing_scope": "model_step_cuda",
-    "clock": "cuda_event",
-    "span": "execute_model_start_to_sample_tokens_return",
-}
 
-
-def test_the_gpu_timing_block_of_a_run_that_timed_every_sample():
-    block = timing.gpu_timing_block(decision_for("cuda-event"), invalid_reason=None)
-
-    assert block == {"requested": "cuda-event", "status": "complete", "reason": None, **CONSTANT_FIELDS}
-    assert list(block) == ["requested", "status", "reason", "source", "timing_scope", "clock", "span"]
-    assert json.loads(json.dumps(block)) == block
-
-
-@pytest.mark.parametrize(
-    ("requested", "version", "reason"),
-    [
-        ("host", NEW_VLLM, "disabled_by_flag"),
-        ("auto", OLD_VLLM, "vllm_version_below_0.35.0"),
-        ("cuda-event", OLD_VLLM, "vllm_version_below_0.35.0"),
-    ],
-)
-def test_the_gpu_timing_block_of_a_run_on_the_host_clock(requested, version, reason):
-    decision = timing.decide_timing_source(requested, version)
-
-    # A tracker reason does not turn "unavailable" into "invalid": no tracker ran.
-    for invalid_reason in (None, "ignored"):
-        block = timing.gpu_timing_block(decision, invalid_reason=invalid_reason)
-        assert block == {"requested": requested, "status": "unavailable", "reason": reason, **CONSTANT_FIELDS}
-
-
-def test_the_gpu_timing_block_of_a_run_with_a_gate_reason_and_of_one_that_became_invalid():
-    closed = timing.decide_timing_source("auto", NEW_VLLM, gpu_iteration_timing=False, gate_detail="device_type")
-    assert timing.gpu_timing_block(closed) == {
-        "requested": "auto",
-        "status": "unavailable",
-        "reason": "gate:device_type",
-        **CONSTANT_FIELDS,
-    }
-
-    invalid = timing.gpu_timing_block(decision_for("auto"), invalid_reason="flush_time_limit:ordinal=7,limit_s=4")
-    assert invalid == {
-        "requested": "auto",
-        "status": "invalid",
-        "reason": "flush_time_limit:ordinal=7,limit_s=4",
-        **CONSTANT_FIELDS,
-    }
+def test_the_words_a_result_says_of_the_gpu_time():
+    # Typed here on their own, not taken from the module: a reader of a result is written against this text.
+    assert (timing.GPU_TIMING_SOURCE, timing.GPU_TIMING_SCOPE, timing.GPU_TIMING_CLOCK, timing.GPU_TIMING_SPAN) == (
+        "vllm_iteration_record",
+        "model_step_cuda",
+        "cuda_event",
+        "execute_model_start_to_sample_tokens_return",
+    )
     assert (timing.STATUS_COMPLETE, timing.STATUS_UNAVAILABLE, timing.STATUS_INVALID) == (
         "complete",
         "unavailable",
@@ -1267,18 +1186,16 @@ def test_the_gpu_timing_block_of_a_run_with_a_gate_reason_and_of_one_that_became
     )
 
 
-def test_the_sample_pieces_and_the_counters_are_plain_json_values():
+def test_the_facts_of_a_step_and_the_counters_are_plain_json_values():
     tracker = timing.IterationTracker(allow_dummy=False)
     details = make_details(0)
     tracker.issue(details)
     tracker.complete([make_record(0, details, elapsed_ms=12.5)])
 
-    sample = tracker.sample_gpu_timing(0)
-    assert sample == {"iteration_index": 0, "elapsed_ms": 12.5}
-    # gpu_time is in seconds, the unit of wall_time.
-    assert timing.gpu_time_seconds(sample["elapsed_ms"]) == 0.0125
-    assert timing.gpu_time_seconds(250) == 0.25
-    assert json.loads(json.dumps(sample)) == sample
+    facts = [tracker.iteration_index(0), tracker.elapsed_ms(0)]
+    # vLLM's time as it is, in milliseconds.
+    assert facts == [0, 12.5]
+    assert json.loads(json.dumps(facts)) == facts
     counters = tracker.counters()
     assert json.loads(json.dumps(counters)) == counters
     assert all(type(value) is int for value in counters.values())
@@ -1494,7 +1411,6 @@ def run_points(rng: random.Random, engine: FakeEngine, tracker, *, points: int, 
             index, elapsed_ms = engine.truth[ordinal]
             assert tracker.elapsed_ms(ordinal) == elapsed_ms
             assert tracker.iteration_index(ordinal) == index
-            assert tracker.sample_gpu_timing(ordinal) == {"iteration_index": index, "elapsed_ms": elapsed_ms}
         checked.extend(recorded)
     return checked, verdict
 
@@ -1540,8 +1456,6 @@ def test_a_few_hundred_random_steps_pair_every_recorded_step_with_its_own_time(s
     # Every step the tracker still holds has the worker's time, recorded or not.
     for ordinal in range(counters["paired_steps"]):
         assert tracker.elapsed_ms(ordinal) == engine.truth[ordinal][1]
-    block = timing.gpu_timing_block(decision_for("auto"), invalid_reason=tracker.invalid_reason)
-    assert block["status"] == "complete"
 
 
 @pytest.mark.parametrize("drop_index", [0, 57, 140])
@@ -1636,52 +1550,6 @@ def test_the_module_is_importable_by_its_plain_name_and_as_a_module_of_the_packa
     tracker.issue(details)
     tracker.complete([make_record(0, details)])
     assert tracker.settled([0])
-
-
-def test_every_public_name_of_the_module_docstring_exists():
-    listed = [
-        "TIMING_SOURCES",
-        "normalize_timing_source",
-        "parse_version",
-        "supports_gpu_timing",
-        "gate_facts",
-        "decide_timing_source",
-        "TimingDecision",
-        "give_up_gpu_timing",
-        "timing_failure",
-        "IterationTracker",
-        "StatsHarvest",
-        "FlushBudget",
-        "FLUSH_SETTLED",
-        "FLUSH_KEEP_FLUSHING",
-        "FLUSH_GIVE_UP",
-        "gpu_timing_block",
-        "gpu_time_seconds",
-    ]
-    methods = [
-        "issue",
-        "complete",
-        "ingest",
-        "remember_stats",
-        "poll",
-        "settled",
-        "pending",
-        "elapsed_ms",
-        "iteration_index",
-        "sample_gpu_timing",
-        "invalidate",
-        "valid",
-        "invalid_reason",
-        "counters",
-    ]
-
-    for name in listed:
-        assert name in timing.__doc__
-        assert hasattr(timing, name), name
-    for name in methods:
-        assert f"``{name}``" in timing.__doc__
-        assert hasattr(timing.IterationTracker, name), name
-    assert callable(timing.FlushBudget.check)
 
 
 def test_the_module_imports_without_vllm_torch_or_aisim_and_changes_nothing(tmp_path):

@@ -234,12 +234,15 @@ their supported counts do not describe this stricter current admission rule.
 
 ## Collection boundary
 
-Whole-forward collection uses the text backbone, pure TP4, native checkpoint
-precision, GPU-resident Engram, eager execution, and DSpark disabled. Token
-history affects Engram, so cached-prefill/decode qualification requires real
-model-computed KV and a reproducible tokenizer-generated corpus. Producers
-must earn `real_kv` through execution; fake fallback, skipped warmup, and legacy
-warm provenance are rejected for these phases.
+Whole-forward collection on vLLM runs Dynamo's vLLM worker
+(`--fpm-vllm-producer dynamo`, or `onboard init --vllm-producer dynamo`); the
+default producer, AISim's own launcher, refuses this model. Collection uses the
+text backbone, pure TP4, native checkpoint precision, GPU-resident Engram, eager
+execution, and DSpark disabled. Token history affects Engram, so
+cached-prefill/decode qualification requires real model-computed KV and a
+reproducible tokenizer-generated corpus. Producers must earn `real_kv` through
+execution; fake fallback, skipped warmup, and legacy warm provenance are
+rejected for these phases.
 
 Keep the checkpoint/config hash, image/instrumentation revisions, corpus hash,
 resolved runtime settings, and native artifacts with the data. The experimental

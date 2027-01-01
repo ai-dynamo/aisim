@@ -13,7 +13,13 @@ from collector.fpm_forward.repeatability import load_repeatability_source
 
 from .test_fpm_profile_collection import _argv, _plan, _profile
 
-pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True, params=["aisim", "dynamo"])
+def _producer(request, monkeypatch):
+    """Hold the policy for the plans of either vLLM producer: each one is the default once."""
+    monkeypatch.setattr("aisim.fpm_contract.FPM_DEFAULT_VLLM_PRODUCER", request.param)
 
 
 def _options(*extra):
@@ -31,8 +37,13 @@ def _options(*extra):
     )
 
 
+def _frozen(options):
+    """A plan of ``options``. Either producer runs its vLLM release."""
+    return _plan(_profile(), options=options, collector_config={"runtime_backend_version": "0.35.0"})
+
+
 def _archive(tmp_path, options):
-    plan = _plan(_profile(), options=options)
+    plan = _frozen(options)
     root = tmp_path / "artifacts" / plan.sha256[:16]
     root.mkdir(parents=True)
     (root / "collection-plan.json").write_text(json.dumps(plan.to_dict()))
@@ -87,7 +98,7 @@ def test_partial_collection_resume_inherits_only_omitted_cpu_fields(tmp_path, pr
         *provided, resume=True, checkpoint_dir=checkpoint, artifact_root=root.parent
     )
     assert (cpus, binding) == (provided[0] if provided[0] is not None else 32, provided[1] or "none")
-    resumed = _plan(_profile(), options=replace(options, slurm_cpus_per_task=cpus, slurm_cpu_bind=binding))
+    resumed = _frozen(replace(options, slurm_cpus_per_task=cpus, slurm_cpu_bind=binding))
     if (cpus, binding) == (32, "none"):
         assert runner._load_checkpoint(checkpoint_path, resumed, True)["plan_sha256"] == plan.sha256
     else:

@@ -208,9 +208,9 @@ class ProfileDraft:
 
 
 class ProfileRequestError(ValueError):
-    """Config facts conflict with a correctable onboarding request field."""
+    """Config facts conflict with a correctable onboarding request field, or with one of several (None)."""
 
-    def __init__(self, field: str, message: str):
+    def __init__(self, field: str | None, message: str):
         super().__init__(message)
         self.field = field
 

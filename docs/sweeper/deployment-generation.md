@@ -378,7 +378,7 @@ image settings belong to generator overrides.
 | `dynamo-j2`, `dynamo-python` | Dynamo worker launch scripts, backend flags/configuration and deployment resources |
 | `llm-d-helm` | llm-d ModelService Helm values with explicitly selected runtime images |
 | `llm-d-kustomize` | llm-d kustomize overlay: router and prerequisites are separate; the overlay patches one model-server base (see below) |
-| `fpm` | Reusable vLLM resource workload, `fpm_env.sh` and `run.sh` |
+| `fpm` | Reusable resource workload, `fpm_env.sh` and `run.sh`, for a vLLM worker or for a backend that declares its launch |
 | `slurm` | Single-node Dynamo service/benchmark bundle for Slurm with Pyxis/Enroot |
 
 The candidate bridge preserves evaluated worker counts, GPU use, backend/data
@@ -446,9 +446,14 @@ model. The resolved default names match their guides and need no guard.
 
 ## FPM resource workload
 
-The FPM target supports exactly one aggregated vLLM worker replica, which may
-span nodes. It emits only `k8s_deploy.yaml`, `fpm_env.sh` and `run.sh`. A single
-node uses a Pod; multiple nodes use LeaderWorkerSet by default or Grove when
+Without a launch description, the FPM target supports exactly one aggregated
+replica of Dynamo's vLLM worker, which may span nodes. That is the cell of the
+collector's `--fpm-vllm-producer dynamo`, not of its default
+[vLLM producer](../perf-model/fpm-self-service/implementation.md#vllm-producers).
+With one, it supports the single aggregated worker of the backend that declares
+its launch, on one node (see the last paragraph before "FPM generator input").
+It emits only `k8s_deploy.yaml`, `fpm_env.sh` and `run.sh`. A single node uses a
+Pod; multiple nodes use LeaderWorkerSet by default or Grove when
 `K8sConfig.fpm_orchestrator: grove` is selected. Runtime collection phase
 (`--benchmark-mode agg|prefill|decode`) does not change this topology.
 
@@ -463,13 +468,35 @@ so retrieve results before deleting the workload or configure a persistent mount
 The complete resource, overlay, multinode and completion contracts belong to
 [FPM self-service](../perf-model/fpm-self-service/implementation.md).
 
-The FPM target renders the cell of Dynamo's vLLM worker: the Dynamo scheduler
-class and the `python3 -m dynamo.vllm` command below are its output. The
-collector's default vLLM producer is AISim's own launcher in a stock vLLM
-image, without Dynamo. For such a cell, and for an SGLang cell, the collector
-takes this render and replaces the engine command of `run.sh` with the command
-of its staged launcher; the reserved resources and mounts stay as rendered. See
-[vLLM producers](../perf-model/fpm-self-service/implementation.md#vllm-producers).
+A library caller can pass a launch description, an
+`aisim.fpm_contract.FpmLaunchSpec`, as `EmitTargets.fpm_launch` of a typed
+request or as the `fpm_launch` argument of `generate_backend_artifacts` and
+`render_backend_templates`. With it a backend declares the launch of its own
+cell: the phase, the output path, the wait, the parallel layout, the complete
+engine command, whether the engine exits by itself when it is done, the
+discovery service it needs and the result versions its checker accepts.
+`sglang` and `vllm` are accepted. The target then takes the image, resources,
+volumes and environment of that backend's worker, leaves out the worker's
+working directory (also one the request sets), writes the declared command into
+`run.sh` unchanged and the declared values into `fpm_env.sh`, and exports
+`FPM_EXITS_WHEN_DONE` and `FPM_DISCOVERY` beside them. Of the four variables
+that the FPM part of `run.sh` chooses for the engine of a request without a
+launch description (`DYN_FPM_BENCHMARK_OUTPUT_PATH`, `FLASHINFER_CUBIN_DIR`,
+`DYN_BENCH_KV_WARMUP_CACHE_DIR`, `DYN_FPM_WORKER_ID`), the
+target keeps `FLASHINFER_CUBIN_DIR` alone: it adds no
+`DYN_FPM_BENCHMARK_OUTPUT_PATH`, no block that chooses
+`DYN_BENCH_KV_WARMUP_CACHE_DIR` and no export of `DYN_FPM_WORKER_ID`. It
+reads no engine
+flag, so `extra_cli_args` and the argument rules under "FPM generator input"
+below are not applied: a request with a non-empty `extra_cli_args` is refused,
+and so are a layout whose GPU count differs from the worker's GPU limit and a
+cell on more than one node. A vLLM request without a description is rendered
+as this section and its subsections say. TRT-LLM stays refused: its
+worker takes the engine configuration from a YAML file that the worker script
+writes or a ConfigMap mounts, and the target keeps neither. `render-artifacts`
+cannot pass a description. The FPM collector passes one for each cell of an
+SGLang plan (`--backend sglang`) and of a vLLM plan of AISim's own producer
+(`--fpm-vllm-producer aisim`), and none for any other cell.
 
 ### FPM generator input
 
@@ -519,8 +546,8 @@ include `--benchmark-mode` with one of `agg`, `prefill`, or `decode`.
 rule, mapping, and versioned-template pipeline still builds the base command
 before the extra arguments are appended. If both `--benchmark-output-path` and
 `DYN_FPM_BENCHMARK_OUTPUT_PATH` are supplied, they must be identical. If neither
-is supplied, the generator adds `/results/benchmark.json` to both the command
-and environment.
+is supplied and the request has no launch description, the generator adds
+`/results/benchmark.json` to both the command and environment.
 
 When the FPM collector drives these artifacts, its runtime also accepts this
 `K8sConfig.extra_env` entry:

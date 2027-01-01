@@ -863,6 +863,8 @@ def test_formal_collection_rejects_observed_runtime_drift_from_frozen_pin(tmp_pa
 def test_formal_collection_preserves_custom_version_and_runtime_evidence_on_resume(
     tmp_path, monkeypatch, capsys, smoke, declared, observed, timing_ready
 ):
+    # The first process that looks for a model configuration says this notice once on stderr, whichever test it runs.
+    monkeypatch.setattr("aisim_core.data._external_materials._shown", True)
     executions = _synthetic_collector(monkeypatch, observed)
     command = _local_collection_command(tmp_path, framework_version=declared, observed_version=observed)
     root = tmp_path / "plan"

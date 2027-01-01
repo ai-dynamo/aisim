@@ -4,7 +4,7 @@
 # components/src/dynamo/vllm/tests/test_vllm_benchmark_worker.py, test_gc_policy.py and (the tests of the
 # worker extension) test_vllm_worker_factory.py at 77723136624bbcb3270725443f9026dcd6f45d27, joined into one
 # module. See THIRD_PARTY_NOTICES.md.
-"""Unit tests of ``runtime/vllmbench_worker.py``: the benchmark worker, the GC policy and the worker extensions.
+"""Unit tests of ``runtime/vllmbench_worker.py``: the benchmark worker, the GC policy and the worker extension.
 
 They need vLLM and skip as a whole where it is not installed. No engine is started and no GPU is used. The
 runtime module is loaded flat from the runtime directory, as the pod loads it.
@@ -41,10 +41,17 @@ if str(RUNTIME) not in sys.path:
     sys.path.append(str(RUNTIME))
 
 import vllmbench_points
-from vllmbench_points import RANDOM_KDA_BOUND, RANDOM_KDA_REQUEST_PREFIX
+from vllmbench_points import ENV_GC_FREEZE_INTERVAL, ENV_GC_POLICY, RANDOM_KDA_BOUND, RANDOM_KDA_REQUEST_PREFIX
 from vllmbench_worker import BenchmarkWorker, Worker, fill_recurrent_states
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _no_policy_of_the_shell(monkeypatch):
+    """Importing the worker module starts the policy that the environment names."""
+    monkeypatch.delenv(ENV_GC_POLICY, raising=False)
+    monkeypatch.delenv(ENV_GC_FREEZE_INTERVAL, raising=False)
 
 
 def test_random_state_is_finite_reproducible_and_preserves_rng_and_other_blocks():
@@ -142,10 +149,6 @@ def test_worker_initializes_only_private_kda_after_zeroing_and_disables_before_s
     steady = SimpleNamespace(scheduled_new_reqs=[])
     assert worker.execute_model(steady) == "steady"
     assert torch.equal(pool, before)
-    worker.finish_benchmark_kda_state()
-    worker.execute_model(output)
-    assert torch.equal(pool, before)
-    assert worker._benchmark_kda_layers == []
 
 
 @pytest.mark.parametrize("kv_api", ["group_spec", "layer_specs"])
@@ -194,34 +197,46 @@ def test_worker_binds_only_recurrent_layers_from_runtime_cache_groups(monkeypatc
 # ---------------------------------------------------------------------------
 
 
-def _fresh_module(monkeypatch, policy: str | None):
+def _fresh_module(monkeypatch):
     # Reload with the policy disabled: the module-tail autostart firing
     # during import/reload would rebuild the module globals and leak the
     # previously started daemon thread plus the disabled gen2 threshold
     # when a freeze test runs in isolation. Tests start the policy
     # explicitly after the reload.
-    monkeypatch.delenv("DYN_FPM_GC_POLICY", raising=False)
+    monkeypatch.delenv(ENV_GC_POLICY, raising=False)
     import vllmbench_worker as gc_policy
 
     gc_policy.stop_gc_policy()
-    gc_policy = importlib.reload(gc_policy)
-    if policy is not None:
-        monkeypatch.setenv("DYN_FPM_GC_POLICY", policy)
-    return gc_policy
+    return importlib.reload(gc_policy)
+
+
+def _set_policy(monkeypatch, policy: str, interval: str | None = "3600"):
+    monkeypatch.setenv(ENV_GC_POLICY, policy)
+    if interval is not None:
+        monkeypatch.setenv(ENV_GC_FREEZE_INTERVAL, interval)
+
+
+def _start_of_a_worker(gc_policy) -> bool:
+    """What the import of the module does in a model worker."""
+    return gc_policy.start_gc_policy(*gc_policy._policy_of_environment())
 
 
 def test_policy_off_by_default(monkeypatch):
-    gc_policy = _fresh_module(monkeypatch, None)
-    assert gc_policy.start_gc_policy() is False
+    gc_policy = _fresh_module(monkeypatch)
+    assert gc_policy.start_gc_policy("default", 60.0) is False
+    assert _start_of_a_worker(gc_policy) is False
+    # The launcher sets the interval for every run, also where the policy is off.
+    _set_policy(monkeypatch, "default")
+    assert _start_of_a_worker(gc_policy) is False
+    assert gc_policy._started is False
 
 
 def test_policy_starts_and_is_idempotent(monkeypatch):
-    monkeypatch.setenv("DYN_FPM_GC_FREEZE_INTERVAL_S", "3600")
     thresholds = gc.get_threshold()
-    gc_policy = _fresh_module(monkeypatch, "freeze")
+    gc_policy = _fresh_module(monkeypatch)
     try:
-        assert gc_policy.start_gc_policy() is True
-        assert gc_policy.start_gc_policy() is True
+        assert gc_policy.start_gc_policy("freeze", 3600.0) is True
+        assert gc_policy.start_gc_policy("freeze", 3600.0) is True
         assert gc.get_threshold()[2] == 1 << 30, "auto gen2 must be disabled"
     finally:
         gc_policy.stop_gc_policy()
@@ -229,16 +244,15 @@ def test_policy_starts_and_is_idempotent(monkeypatch):
 
 
 def test_stop_is_idempotent_and_allows_restart(monkeypatch):
-    monkeypatch.setenv("DYN_FPM_GC_FREEZE_INTERVAL_S", "3600")
     thresholds = gc.get_threshold()
-    gc_policy = _fresh_module(monkeypatch, "freeze")
+    gc_policy = _fresh_module(monkeypatch)
     try:
-        assert gc_policy.start_gc_policy() is True
+        assert gc_policy.start_gc_policy("freeze", 3600.0) is True
         gc_policy.stop_gc_policy()
         assert gc.get_threshold() == thresholds
         gc_policy.stop_gc_policy()  # no-op when already stopped
         assert gc.get_threshold() == thresholds
-        assert gc_policy.start_gc_policy() is True, "restart after stop"
+        assert gc_policy.start_gc_policy("freeze", 3600.0) is True, "restart after stop"
     finally:
         # An assertion failure above must not leak the daemon thread or the
         # disabled gen2 threshold into subsequent tests.
@@ -246,42 +260,9 @@ def test_stop_is_idempotent_and_allows_restart(monkeypatch):
     assert gc.get_threshold() == thresholds
 
 
-def test_gc_maintain_reclaims_cycles_frozen_by_earlier_ticks(monkeypatch):
-    gc_policy = _fresh_module(monkeypatch, None)
-
-    class Node:
-        pass
-
-    gc.disable()
-    try:
-        node = Node()
-        node.self_ref = node
-        ref = weakref.ref(node)
-        del node
-        # Simulate a periodic tick freezing the still-uncollected cycle
-        # into the permanent generation.
-        gc.freeze()
-        gc_policy.gc_maintain()
-        assert ref() is None, "cycles frozen by a tick must still be reclaimed"
-    finally:
-        gc.enable()
-        gc.unfreeze()
-
-
-def test_worker_extension_methods(monkeypatch):
-    gc_policy = _fresh_module(monkeypatch, None)
-    ext = gc_policy.FpmGcWorkerExtension()
-    assert ext.fpm_gc_start() is False
-    gc.unfreeze()
-    try:
-        assert ext.fpm_gc_maintain() > 0
-    finally:
-        gc.unfreeze()
-
-
 def _assert_gc_equivalent_to_never_benchmarked(gc_policy, thresholds):
-    """The bar for both completion paths: a worker that ran the policy must
-    be indistinguishable from one that never did."""
+    """A process that ran the policy and stopped it must be indistinguishable
+    from one that never did."""
     assert gc.get_threshold() == thresholds
     assert gc.isenabled()
     assert gc_policy._started is False
@@ -299,17 +280,15 @@ def _assert_gc_equivalent_to_never_benchmarked(gc_policy, thresholds):
     assert ref() is None, "cyclic garbage must be reclaimable again"
 
 
-def test_worker_lifecycle_normal_completion_restores_gc(monkeypatch):
-    """Normal completion path: the launcher's collective_rpc reaches
-    ``FpmGcWorkerExtension.fpm_gc_stop`` in each worker; afterwards the
-    worker must be GC-equivalent to one that never benchmarked, including
-    reclamation of cycles frozen while the policy was active."""
-    monkeypatch.setenv("DYN_FPM_GC_FREEZE_INTERVAL_S", "3600")
+def test_stop_restores_gc_and_reclaims_what_the_ticks_froze(monkeypatch):
+    """After the stop the process is GC-equivalent to one that never
+    benchmarked, including reclamation of cycles frozen while the policy was
+    active."""
     thresholds = gc.get_threshold()
-    gc_policy = _fresh_module(monkeypatch, "freeze")
-    ext = gc_policy.FpmGcWorkerExtension()
+    gc_policy = _fresh_module(monkeypatch)
+    _set_policy(monkeypatch, "freeze")
     try:
-        assert ext.fpm_gc_start() is True
+        assert _start_of_a_worker(gc_policy) is True
         assert gc.get_threshold()[2] == 1 << 30
 
         class Node:
@@ -326,24 +305,33 @@ def test_worker_lifecycle_normal_completion_restores_gc(monkeypatch):
         gc.collect()
         assert ref() is not None, "policy must pin the frozen cycle"
 
-        ext.fpm_gc_stop()
+        gc_policy.stop_gc_policy()
         assert ref() is None, "stop must reclaim cycles frozen by ticks"
     finally:
         gc_policy.stop_gc_policy()
     _assert_gc_equivalent_to_never_benchmarked(gc_policy, thresholds)
 
 
-def test_invalid_interval_falls_back(monkeypatch):
-    monkeypatch.setenv("DYN_FPM_GC_FREEZE_INTERVAL_S", "not-a-number")
-    gc_policy = _fresh_module(monkeypatch, None)
-    assert gc_policy._interval_seconds() == 60.0
+def test_the_environment_of_the_launcher_starts_the_policy(monkeypatch):
+    gc_policy = _fresh_module(monkeypatch)
+    _set_policy(monkeypatch, "freeze", "1.5")
+    assert gc_policy._policy_of_environment() == ("freeze", 1.5)
 
 
-def test_non_finite_interval_falls_back(monkeypatch):
-    gc_policy = _fresh_module(monkeypatch, None)
-    for raw in ("inf", "-inf", "nan"):
-        monkeypatch.setenv("DYN_FPM_GC_FREEZE_INTERVAL_S", raw)
-        assert gc_policy._interval_seconds() == 60.0
+@pytest.mark.parametrize("interval", [None, "", "not-a-number", "inf", "-inf", "nan", "0.5", "-3"])
+def test_a_bad_interval_is_no_reason_to_measure_with_another_one(monkeypatch, interval):
+    gc_policy = _fresh_module(monkeypatch)
+    _set_policy(monkeypatch, "freeze", interval)
+    with pytest.raises(ValueError, match=ENV_GC_FREEZE_INTERVAL):
+        _start_of_a_worker(gc_policy)
+    assert gc_policy._started is False
+
+
+def test_an_unknown_policy_is_refused(monkeypatch):
+    gc_policy = _fresh_module(monkeypatch)
+    _set_policy(monkeypatch, "frozen")
+    with pytest.raises(ValueError, match="frozen"):
+        _start_of_a_worker(gc_policy)
 
 
 def test_stop_reestablishes_vllm_serving_freeze(monkeypatch):
@@ -351,14 +339,13 @@ def test_stop_reestablishes_vllm_serving_freeze(monkeypatch):
     so gen2 never scans model, KV-cache, or CUDA-graph objects. Stopping
     the policy must reclaim benchmark garbage and then put that baseline
     freeze back, not leave the whole heap unfrozen."""
-    monkeypatch.setenv("DYN_FPM_GC_FREEZE_INTERVAL_S", "3600")
     thresholds = gc.get_threshold()
-    gc_policy = _fresh_module(monkeypatch, "freeze")
-    ext = gc_policy.FpmGcWorkerExtension()
+    gc_policy = _fresh_module(monkeypatch)
+    _set_policy(monkeypatch, "freeze")
     try:
-        # Worker ordering: the policy auto-starts on extension import, and
+        # Ordering in a process of vLLM: the policy starts first, and
         # vLLM's post-warmup freeze lands afterwards.
-        assert ext.fpm_gc_start() is True
+        assert _start_of_a_worker(gc_policy) is True
 
         # A GC-tracked stand-in for a static serving object. Plain object()
         # instances and atomic-only dicts are untracked in CPython and would
@@ -382,13 +369,12 @@ def test_stop_reestablishes_vllm_serving_freeze(monkeypatch):
         with gc_policy._lock:
             gc.freeze()  # a tick pins the benchmark-era cycle
 
-        ext.fpm_gc_stop()
+        gc_policy.stop_gc_policy()
 
         assert ref() is None, "benchmark garbage must be reclaimed"
         # gc.get_objects() walks generations 0-2 only, never the permanent
         # generation: a live baseline object that is absent from it has been
-        # re-frozen. The pre-fix stop (unfreeze without re-freeze) leaves the
-        # sentinel visible here.
+        # re-frozen. A stop that only unfreezes leaves the sentinel visible here.
         assert not any(obj is sentinel for obj in gc.get_objects()), "serving freeze was not re-established after stop"
     finally:
         gc_policy.stop_gc_policy()
@@ -399,13 +385,12 @@ def test_stop_reestablishes_vllm_serving_freeze(monkeypatch):
 _LIFECYCLE_CHILD = r"""
 import gc, json, os, sys, weakref
 sys.path.append(sys.argv[1])  # the runtime directory
-os.environ["DYN_FPM_GC_POLICY"] = "freeze"
-os.environ["DYN_FPM_GC_FREEZE_INTERVAL_S"] = "3600"
+os.environ["VLLMBENCH_GC_POLICY"] = "freeze"
+os.environ["VLLMBENCH_GC_FREEZE_INTERVAL_S"] = "3600"
 baseline_thresholds = gc.get_threshold()
 
 # Worker semantics: importing the extension module auto-starts the policy.
 import vllmbench_worker as gc_policy
-ext = gc_policy.FpmGcWorkerExtension()
 thread = gc_policy._freeze_thread
 assert thread is not None and thread.is_alive()
 
@@ -429,7 +414,7 @@ del node
 with gc_policy._lock:
     gc.freeze()  # periodic tick pins the benchmark-era cycle
 
-ext.fpm_gc_stop()  # what the launcher's collective_rpc("fpm_gc_stop") runs
+gc_policy.stop_gc_policy()
 
 probe = Node()
 probe.self_ref = probe
@@ -450,15 +435,14 @@ print(json.dumps({
 """
 
 
-def test_worker_process_gc_equivalent_after_stop():
-    """Process-level equivalence check in a fresh interpreter mirroring a
-    model worker (policy auto-started on import, vLLM serving freeze applied
-    afterwards): after ``fpm_gc_stop`` the worker's GC state matches a process
-    that never benchmarked (thresholds, enabled flag, dead freeze thread,
-    serving freeze at least as large as the baseline) and both benchmark-era
-    garbage and new cycles are collectible. The normal-vs-abort distinction
-    lives in the launcher."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("DYN_FPM_GC")}
+def test_process_gc_equivalent_after_stop():
+    """Process-level equivalence check in a fresh interpreter (policy started
+    by the import as in a model worker, vLLM serving freeze applied
+    afterwards): after ``stop_gc_policy`` the GC state matches a process that
+    never benchmarked (thresholds, enabled flag, dead freeze thread, serving
+    freeze at least as large as the baseline) and both benchmark-era garbage
+    and new cycles are collectible."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("VLLMBENCH_")}
     result = subprocess.run(
         [sys.executable, "-c", _LIFECYCLE_CHILD, str(RUNTIME)],
         capture_output=True,
@@ -477,6 +461,12 @@ def test_worker_process_gc_equivalent_after_stop():
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def gpu_name(monkeypatch):
+    """The name torch gives for a device, without a GPU."""
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: f"GPU of {device}")
+
+
 def test_class_paths_resolve_to_this_module():
     """The class paths of ``vllmbench_points`` are what vLLM resolves in the processes it spawns."""
     import vllmbench_worker
@@ -487,12 +477,10 @@ def test_class_paths_resolve_to_this_module():
         resolve_obj_by_qualname(vllmbench_points.BENCHMARK_WORKER_EXTENSION)
         is vllmbench_worker.FpmBenchmarkWorkerExtension
     )
-    assert resolve_obj_by_qualname(vllmbench_points.GC_WORKER_EXTENSION) is vllmbench_worker.FpmGcWorkerExtension
-    assert issubclass(vllmbench_worker.FpmGcWorkerExtension, vllmbench_worker.FpmBenchmarkWorkerExtension)
     assert issubclass(vllmbench_worker.BenchmarkWorker, Worker)
 
 
-def test_worker_extension_reports_what_the_worker_resolved():
+def test_worker_extension_reports_what_the_worker_resolved(gpu_name):
     """The probe the launcher calls by name reads the layer registry and the parallel sizes of the worker."""
     import vllmbench_worker
 
@@ -507,6 +495,7 @@ def test_worker_extension_reports_what_the_worker_resolved():
 
     worker = vllmbench_worker.FpmBenchmarkWorkerExtension()
     worker.rank = 5
+    worker.device = torch.device("cuda:1")
     worker.vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(
             static_forward_context={
@@ -523,7 +512,6 @@ def test_worker_extension_reports_what_the_worker_resolved():
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
         ),
-        observability_config=SimpleNamespace(cudagraph_metrics=True),
     )
 
     assert worker.fpm_engine_probe() == {
@@ -537,15 +525,15 @@ def test_worker_extension_reports_what_the_worker_resolved():
         "cudagraph_mode_resolved": None,
         "cudagraph_capture_sizes_resolved": [1, 2, 4],
         "capture_errors": {"broken": "RuntimeError: no backend"},
+        "host": {"gpu_model": "GPU of cuda:1", "torch": str(torch.__version__), "cuda": torch.version.cuda},
     }
-    assert worker.fpm_disable_cudagraph_metrics() == {"cudagraph_metrics": False}
-    assert worker.vllm_config.observability_config.cudagraph_metrics is False
+    # vLLM carries the answer to the launcher as msgpack; ``torch.__version__`` is a subclass of str.
+    assert type(worker.fpm_engine_probe()["host"]["torch"]) is str
 
 
 # ---------------------------------------------------------------------------
-# The worker extension: the engine probe and the cudagraph-metrics switch. Ported from Dynamo's
-# test_vllm_worker_factory.py (the five test_engine_probe_* tests of the extension and
-# test_engine_cudagraph_metrics_worker_extension_turns_the_option_off) at the revision the header names.
+# The worker extension: the engine probe. Ported from Dynamo's test_vllm_worker_factory.py (the five
+# test_engine_probe_* tests of the extension) at the revision the header names.
 # ---------------------------------------------------------------------------
 
 
@@ -589,6 +577,7 @@ def _fake_worker(
         data_parallel_index = data_parallel_rank
     return SimpleNamespace(
         rank=rank,
+        device=torch.device("cuda:0"),
         vllm_config=SimpleNamespace(
             compilation_config=SimpleNamespace(
                 static_forward_context=layers,
@@ -623,6 +612,7 @@ class _ExplodingAttentionLayer:
         raise RuntimeError("backend selector exploded")
 
 
+@pytest.mark.usefixtures("gpu_name")
 def test_engine_probe_reads_backends_off_the_attention_layers():
     layers = {
         # vLLM stores an *instance* on MLAAttention.prefill_backend (layer
@@ -665,6 +655,7 @@ def test_engine_probe_reads_backends_off_the_attention_layers():
     assert result["pcp_rank"] == 0
 
 
+@pytest.mark.usefixtures("gpu_name")
 @pytest.mark.parametrize(
     "tp_size, pp_size, worker_rank, tp_rank, pp_rank, pcp_rank",
     [
@@ -696,6 +687,7 @@ def test_engine_probe_derives_ranks_with_prefill_context_parallelism(
     assert result["dp_rank"] == 3
 
 
+@pytest.mark.usefixtures("gpu_name")
 def test_engine_probe_prefers_data_parallel_index_over_zeroed_rank():
     """vLLM zeroes parallel_config.data_parallel_rank on every engine for a
     dense (non-MoE) model under external DP, keeping the true rank only in
@@ -708,6 +700,7 @@ def test_engine_probe_prefers_data_parallel_index_over_zeroed_rank():
     assert result["dp_rank"] == 3
 
 
+@pytest.mark.usefixtures("gpu_name")
 def test_engine_probe_reports_unresolved_graph_settings_as_none_and_empty():
     """vLLM leaves cudagraph_mode and cudagraph_capture_sizes None until it has
     resolved them; the probe reports that, not a made-up mode or size."""
@@ -732,35 +725,11 @@ def test_engine_probe_reports_unresolved_graph_settings_as_none_and_empty():
     ],
 )
 def test_engine_probe_fails_the_call_when_the_parallel_config_lacks_a_field(missing):
-    """No fallback reply: the call fails, which the launcher records as a
-    failed probe, instead of answering with a guessed rank or the raw global
+    """No fallback reply: the call fails, which ends the run, instead of
+    answering with a guessed rank or the raw global
     rank in place of the TP-local one."""
     worker = _fake_worker({}, rank=7, tensor_parallel_size=4)
     delattr(worker.vllm_config.parallel_config, missing)
 
     with pytest.raises(AttributeError, match=missing):
         _engine_probe(worker)
-
-
-def test_engine_cudagraph_metrics_worker_extension_turns_the_option_off(monkeypatch):
-    monkeypatch.delenv("DYN_FPM_GC_POLICY", raising=False)
-    # Local, after the delenv: importing the module starts the GC policy if it is set.
-    from vllmbench_worker import FpmBenchmarkWorkerExtension, FpmGcWorkerExtension
-
-    # vLLM takes one extension class; the GC one replaces the benchmark one
-    # when DYN_FPM_GC_POLICY is set, so it must carry the method too.
-    assert issubclass(FpmGcWorkerExtension, FpmBenchmarkWorkerExtension)
-
-    class Worker(FpmBenchmarkWorkerExtension):
-        """vLLM appends the extension to the worker class's bases."""
-
-        def __init__(self, observability_config):
-            self.vllm_config = SimpleNamespace(observability_config=observability_config)
-
-    worker = Worker(SimpleNamespace(cudagraph_metrics=True))
-    assert worker.fpm_disable_cudagraph_metrics() == {"cudagraph_metrics": False}
-    assert worker.vllm_config.observability_config.cudagraph_metrics is False
-    # No fallback reply: a worker without the config fails the call, which the
-    # launcher reports, instead of answering as if the option had been turned off.
-    with pytest.raises(AttributeError):
-        Worker(None).fpm_disable_cudagraph_metrics()

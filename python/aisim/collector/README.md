@@ -194,21 +194,21 @@ Use the dedicated `python3 -m collector.fpm_forward` entry point for
 whole-forward campaigns. `--backend` selects the engine: `vllm`, the default of
 this entry point, runs vLLM's engine as described here, and `sglang` runs
 SGLang's own engine as described under [SGLang cells](#sglang-cells). A vLLM
-cell is produced by AISim's own launcher in a stock vLLM image by default, or by
-Dynamo's vLLM worker with `--fpm-vllm-producer dynamo`, which needs a Dynamo
-vLLM runtime image whose worker has `--benchmark-mode`; see
-[vLLM producers](#vllm-producers). The
+cell is measured by AISim's own launcher in a stock vLLM image. With
+`--fpm-vllm-producer dynamo` Dynamo's vLLM worker measures it in a Dynamo image;
+[vLLM producers](#vllm-producers) compares the two. The
 compatibility route
 `python3 collector/collect.py --ops fpm_forward` remains supported and must be
-selected alone. Both routes require a resolved model, `--gpu`, and
+selected alone; it has no default engine and refuses a command without
+`--backend`. Both routes require a resolved model, `--gpu`, and
 `--fpm-max-gpus`. The campaign derives a latency-blind prefill/decode
 design from the model's AIC attention cases, asks Generator for three rendered
 artifacts per cell — a keepalive Pod, LeaderWorkerSet, or Grove PodCliqueSet
 manifest plus `fpm_env.sh` and a thin engine-launch `run.sh` — stages them with
-its own in-pod runtime `fpm_exec.sh` (etcd lifecycle for Dynamo's worker,
-result gate and checker, completion barrier, exit-code policy), and publishes
-the formal table only after every frozen cell passes.
-For multinode runs, which need Dynamo's vLLM worker, select the installed
+its own in-pod runtime `fpm_exec.sh` (etcd lifecycle for Dynamo's worker, result
+gate and checker, completion barrier, exit-code policy), and publishes the formal
+table only after every frozen cell passes.
+A cell of several nodes needs Dynamo's vLLM worker; select the installed
 controller with `--fpm-orchestrator lws|grove`. Start with `--plan-only` or a one-cell
 `--smoke --limit 1` run. `--smoke` without `--limit` runs the first cell of
 each phase that the plan collects, and `--smoke --limit N` runs the first
@@ -219,6 +219,10 @@ python3 -m collector.fpm_forward \
   --model-path nvidia/GLM-5.2-NVFP4 \
   --gpu b200_sxm \
   --fpm-max-gpus 8 \
+  --fpm-runtime-backend-version 0.35.0 \
+  --fpm-backend-version 0.35.0 \
+  --generator-set K8sConfig.k8s_image=vllm/vllm-openai:v0.35.0 \
+  --fpm-database-root <systems data root> \
   --plan-only
 ```
 
@@ -228,7 +232,7 @@ match the installed vLLM package version. The collector retains the actual
 container version separately in `collector-provenance.json` under
 `runtime.backend_version`; runtime capability, benchmark-schema, topology and
 precision checks still apply. An optional Dynamo version is provenance of a
-Dynamo-producer campaign only and does not select FPM templates or resolve the
+campaign of Dynamo's worker only and does not select FPM templates or resolve the
 backend version. See the
 [onboarding version contract](../../../docs/perf-model/fpm-self-service/implementation.md#plan-preview-and-explicitly-execute)
 for guided setup, omitted-version detection inside the target image, and
@@ -261,12 +265,13 @@ or source revisions still fail the checkpoint check. Keep the original archived
 The low-level entry point also accepts `--fpm-backend-version LABEL` for dataset
 identity and `--fpm-runtime-backend-version VERSION` for an independently observed
 package-version pin. Guided onboarding supplies that pin after its image
-preflight. The low-level collector does not launch this separate CPU preflight:
-without an observed pin it can collect timings and record actual package
-provenance, but it cannot select audited version-specific memory/execution hooks.
-Supply the observed pin or accepted runtime instrumentation when those hooks are
-required. The op-level collector's runtime manifest and version-routing rules
-below are unchanged.
+preflight. The low-level collector does not launch this separate CPU preflight.
+AISim's vLLM launcher and SGLang need the pin: a plan without it is refused. With
+Dynamo's vLLM worker the collector can collect timings without it and record
+actual package provenance, but it cannot select audited version-specific
+memory/execution hooks. Supply the observed pin or accepted runtime
+instrumentation when those hooks are required. The op-level collector's runtime
+manifest and version-routing rules below are unchanged.
 
 Generation-time admission may omit a topology only when a concrete AIC
 size-vs-capacity estimate proves its configured token envelope cannot fit.
@@ -294,20 +299,21 @@ registered model cases do not change this. With one of these options, the
 collector gives the layout the `native_runtime` capability. Precision then comes
 from the checkpoint, and the runtime measures every cell.
 
-Generator and Collector share the accepted Dynamo-native benchmark result
-schema versions (2, and 3 with a power window) through the rendered
-`fpm_env.sh`; the staged `fpm_exec.sh` checks each rank result's schema version
-and completion in-pod without a Collector-side text patch. It does not inspect
-the power block: the pod preflight rejects an image that does not record window
-step timings, and the Collector's native artifact reader rejects a schema-3
-power block without `step_wall_times_s`. `--fpm-measure-power` (default on for Dynamo's vLLM worker
-only; off and refused for [AISim's vLLM launcher](#vllm-producers); off by
-default and opt-in with `--backend sglang`, for the points that
-[SGLang cells](#sglang-cells) names; never run by `--smoke`) requests the per-point power window and publishes `power_w`; see the
+Generator and Collector share the accepted benchmark result schema versions
+through the rendered `fpm_env.sh`: 4 for a cell of AISim's launchers, and 2, or 3
+with a power window, for a cell of Dynamo's vLLM worker. The staged
+`fpm_exec.sh` checks each rank result's schema version and completion in-pod
+without a Collector-side text patch. It does not inspect the power block of a
+Dynamo cell: the pod preflight rejects an image that does not record window step
+timings, and the Collector's native artifact reader rejects a schema-3
+power block without `step_wall_times_s`. `--fpm-measure-power` (on by default with
+`--fpm-vllm-producer dynamo`, refused with AISim's vLLM launcher, opt-in with
+`--backend sglang`; never run by `--smoke`) requests the per-point power window and publishes `power_w`; see the
 [onboarding guide](../../../docs/perf-model/fpm-self-service/implementation.md#how-the-collection-grid-is-determined)
 for its requirements and publication rules. Formal
 `fpm_forward_perf.parquet` output uses metadata schema 7, or schema 8 once any
-row comes from a power-window (schema-3 artifact) run, even if every
+row comes from a power-window run (a schema-3 artifact, or for SGLang a
+result whose request asks for the window), even if every
 `power_w` is null (see the
 [schema-8 contract](../../../docs/perf-model/methods/whole-forward.md#measured-power-schema-8)), and records
 `collector_attempt_id`, `runtime_run_id`, `runtime_grid_digest`, and
@@ -315,12 +321,19 @@ row comes from a power-window (schema-3 artifact) run, even if every
 an approved `skip:<reason>`, `legacy`, or `n/a`; non-benign warm-up skips
 remain `fake_fallback` rather than acceptable evidence. For a cache layout that
 `config.json` cannot describe, a cached prefill needs real prefix seeding.
-Planning refuses `DYN_BENCH_PREFILL_REAL_SEED` set to `off`, `0` or `false`, and
-publication refuses a cached prefill without the native `real_prefix` regime.
-Decode rows keep the classification above. Republishing the same
-attempt is idempotent. If a cell already exists under a different attempt or
-runtime identity, first publisher wins: that entire cell is skipped while
-non-overlapping cells in the same publication still land.
+Planning refuses `DYN_BENCH_PREFILL_REAL_SEED` set to `off`, `0` or `false` and
+`--fpm-state synthetic`, and publication refuses a cached prefill without the
+native `real_prefix` regime. Decode rows keep the classification above.
+Republishing the same attempt is idempotent. If a cell already exists under a
+different attempt or runtime identity, first publisher wins: that entire cell is
+skipped while non-overlapping cells in the same publication still land.
+
+The library writer accepts vLLM settled-TGP measurements from a dedicated
+campaign and writes the `dynamo_native_settled_tgp_window_v1` policy with
+`tgp_limits` in the sidecar. The campaign producer is tracked in
+[AISIM-2656](https://linear.app/nvidia/issue/AISIM-2656).
+The `--fpm-measure-power` path publishes the standard power-window policy.
+See the [cap-aware schema-8 contract](../../../docs/perf-model/methods/whole-forward.md#cap-aware-vllm-profiles).
 
 The default publication gate requires every frozen cell to pass.
 `--fpm-publish-partial` explicitly publishes passed cells, records the exact
@@ -341,8 +354,8 @@ them to a clean destination.
 
 To resume a campaign created before power collection was introduced, pass
 `--no-fpm-measure-power` along with its original arguments and `--resume`.
-Such a campaign is a Dynamo-producer campaign, for which the default now
-enables power; that changes the frozen plan and produces
+Dynamo's vLLM worker collected such a campaign, and with that worker the default
+now enables power, which changes the frozen plan and produces
 `FPM checkpoint does not match the current frozen plan` for that archived
 campaign. Keep power enabled only in a new campaign; do not edit the old
 plan or checkpoint to bypass the mismatch.
@@ -353,206 +366,263 @@ attempts; a no-op resume writes no historical attempts.
 
 ### vLLM producers
 
-One of two producers measures a vLLM cell. `--fpm-vllm-producer` selects it:
+Two programs can measure a vLLM cell. A new campaign takes AISim's own
+launcher, in a stock vLLM image, without Dynamo and without etcd:
 
-| | `aisim` (default) | `dynamo` |
-| --- | --- | --- |
-| What a cell starts | `runtime/vllmbench_preflight.py`, then `runtime/vllmbench_launcher.py`, by path, with every `runtime/vllmbench_*.py` staged beside them. The launcher builds vLLM's engine in its own process and runs the benchmark through its own scheduler class. No Dynamo worker, no etcd. | `python3 -m dynamo.vllm` in benchmark mode, with etcd and the Dynamo preflight. |
-| Image | A stock vLLM image. The plan must name it: `--generator-set K8sConfig.k8s_image=<image>` on Kubernetes, `--fpm-slurm-container-image` on Slurm. Without one the cell is refused, because the Generator's default is a Dynamo image. On Slurm the archived `k8s_deploy.yaml` of an AISim cell names the image of `--fpm-slurm-container-image` (the manifest is not applied there); a Dynamo cell keeps the manifest as the Generator renders it. The launcher starts on release 0.33.0 or later and refuses an older one. **Tested: 0.34.0 and 0.35.0** (`TESTED_VERSIONS` in `runtime/vllmbench_artifact.py`): real engines ran on 0.35.0 with the GPU time and on the host clock, and on 0.34.0 on the host clock. Release 0.33 was not run. On a release outside the tested set the launcher prints `not a tested version`, writes `producer.vllm_version_tested: false` into the rank file and goes on; the collector then logs a warning and records `producer_vllm_version_tested: false` in the cell's collection summary. On such a release the decode rows of a dense model are published as `fake_fallback`, which blocks onboarding readiness, unless the reader knows its cache groups ([dense decode](../../../docs/perf-model/fpm-self-service/implementation.md#check-timing-readiness-before-full-collection)). Every run used the vLLM package without Dynamo, in a virtual environment or in a container made from one; no published vLLM container image was pulled ([evidence record](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md)). | A Dynamo vLLM runtime image whose worker has `--benchmark-mode`, the vLLM self-benchmark of Dynamo (`python3 -m dynamo.vllm --benchmark-mode`). The in-pod preflight refuses any other image before the model loads. |
-| Executor | Every cell passes `--distributed-executor-backend mp`: each model worker is a process of its own. | The same flag. |
-| What a row's `latency_ms` is | GPU step time on vLLM 0.35.0 and later, host-clock wall time below; see the clock below. | Host-clock wall time of the iteration. |
-| Power | Not measured. `--fpm-measure-power` is off by default and refused. | Measured by default (`--fpm-measure-power`). |
-| Nodes per cell | One. | One or several. |
-| Attention DP | The ranks of a cell step together through the launcher's own synchronizer, and a row holds the largest rank value. The ranks share one clock. Under `auto`, when one rank has no GPU timing from the start, the others give theirs up before the first step, and every rank file says `gpu_timing.status: unavailable` with a reason (the rank's own, or `rank N: gpu_timing_unavailable` on a rank that gave it up); when a rank loses its GPU timing during the run, every rank file says `invalid`. Either way every rank finishes on the host clock, the launcher merges the rank files, and the collector reads them as host-clock files. Under `cuda-event` the run fails in both cases. The ranks of one launcher, which is what a cell starts, get one configuration and decide alike; ranks of launchers started by hand can differ from the start. Real engines ran attention DP with two ranks on one node, with and without expert parallelism, last with the files of 11 December 2026 ([evidence record](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md#two-gpus-on-the-later-states)). Not run: more than two ranks, attention DP together with tensor parallelism above 1, ranks of several launchers or nodes, and a DP cell exactly as the collector renders it ([limits of those runs](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md#limits-of-the-later-two-gpu-runs)). | Dynamo's synchronizer, on one or several nodes. |
+```bash
+python3 -m collector.fpm_forward \
+  --model-path Qwen/Qwen3-0.6B \
+  --gpu h200_sxm \
+  --fpm-max-gpus 1 \
+  --fpm-runtime-backend-version 0.35.0 \
+  --fpm-backend-version 0.35.0 \
+  --generator-set K8sConfig.k8s_image=vllm/vllm-openai:v0.35.0 \
+  --fpm-database-root <systems data root> \
+  --plan-only
+```
 
-The producer is part of the frozen plan. A plan of `aisim` records
-`options.vllm_producer`, `point_source: aisim_vllm_self_benchmark` and the
-launcher's scheduler class as `point_generation.owner`, so its hash and its
-cell IDs differ from those of a Dynamo plan of the same configuration. A plan
-that was saved before the option existed holds none of these keys and is a
-Dynamo plan: `--resume` without `--fpm-vllm-producer` keeps the producer of the
-archived plan, and a changed producer is a new campaign. When the archived plan
-of an existing checkpoint cannot be read, the default producer is planned and a
-warning says so; a checkpoint that does not match a plan of the AISim producer
-is then refused with `FPM checkpoint does not match the current frozen plan:
-the plan was built for the vLLM producer 'aisim'; when the campaign of the
-checkpoint was collected by the other producer, resume it with
---fpm-vllm-producer`. The refusal under a Dynamo plan carries no such hint.
-The option does not apply to `--backend sglang` and is refused there.
+Read the plan, then run the command with `--smoke` in the place of
+`--plan-only`, and without either for the formal collection. Such a plan needs:
 
-**The clock of an AISim plan.** One plan collects on one clock. The plan
-derives it from its vLLM version (`--fpm-runtime-backend-version`, else the
-`--fpm-backend-version` label), freezes it as `options.timing_source` and
-passes it to the preflight and to every cell (`--benchmark-timing-source`).
-`--fpm-timing-source` overrides the derived value and requires the `aisim`
-producer. A plan whose runtime version (`--fpm-runtime-backend-version`) is a
-release below 0.35.0 refuses `--fpm-timing-source cuda-event` when the plan is
-made; a plan that names a label only is planned, and its pods fail when the
-image has no GPU iteration timing. The collector holds every rank file against
-the clock of its plan: a cell whose launcher ran with another
-`--benchmark-timing-source` than the plan freezes, or whose rank files carry no
-`gpu_timing` block, fails when it is collected and is not published.
+| Option | Why |
+|---|---|
+| `--fpm-runtime-backend-version` | The vLLM version of the image, 0.33.0 or later, as `vllm.__version__` gives it (for example `0.35.0`, or `0.35.0+cu130` for a local build). The plan takes its clock from it, and the pod refuses an image with another version before the engine starts. A plan without it is refused. |
+| An image | On Kubernetes `K8sConfig.k8s_image`, through `--generator-config` or `--generator-set`; on Slurm `--fpm-slurm-container-image`. The Generator's default is a Dynamo image, so a Kubernetes cell without an image of its own is refused when it is rendered. |
+| `--fpm-backend-version` | The data label: the table directory and the version of every row. Without it precision is checked against the newest curated vLLM version, and the rows carry the release of the pod. One label takes cells of several releases; `runtime_backend_version` of each row names the release that ran. Give a new image a new label if their rows are to stay apart. |
+| `--fpm-database-root` | A systems data root of your own. Publication into the packaged data tree refuses a data label that has no measured data there. |
 
-| Clock | Derived for | What the cell records and publishes |
-| --- | --- | --- |
-| `cuda-event` | vLLM 0.35.0 and later | vLLM's own CUDA-event time of each engine step, from the start of the worker's `execute_model` to the return of `sample_tokens`. The two events are recorded on the CUDA stream of the worker that returns the output, and the time is the distance between them as the GPU reaches them: the forward pass and sampling with the gaps in which the host submits the step, without scheduling, hand-over or detokenization. The launcher writes it as `gpu_time` beside the unchanged host-clock `wall_time`, and the row's `latency_ms` is the maximum `gpu_time` over the ranks. The pair carries `measurement_policy: vllm_selfbench_ar_model_step_cuda_v1` and `timing_scope: model_step_cuda` ([contract](../../../docs/perf-model/methods/whole-forward.md#native-cuda-measured-rows)). A cell fails when the engine does not provide the GPU time. |
-| `host` | vLLM below 0.35.0, pre-releases of 0.35.0 included | The host-clock wall time only, as Dynamo's worker records it. The rows are published as those of a latency-only Dynamo cell (`dynamo_native_single_sample_v1`, schema 7). |
-| `auto` | A version label that is no release number, such as `my-vllm-patch-3`, or a plan that names no version | The GPU time when the engine provides it, else the host clock, with the reason in the rank file (`gpu_timing.reason`). |
+What differs between the two producers:
 
-A cell is published on the GPU time only when every rank file of the cell
-reports `gpu_timing.status: complete`. The reader also holds the GPU time
-against the host interval that encloses it: the GPU time of a recorded step
-whose host interval runs from `schedule()` to the step's output (timing basis
-`schedule_to_output`: every prefill step and the admission step of a decode
-point) may not exceed that interval by more than 1 ms; an `inter_output` step
-has no such bound. One published pair holds one measurement
-policy, so the collector refuses to put GPU-timed rows into a pair of
-host-clock rows, or the other way round, and leaves the pair unchanged. The
-refusal names both policies and the ways out: collect every cell of the pair
-on one clock (`--fpm-timing-source`), or keep both tables. There are two ways
-to keep both: `--resume` with another `--fpm-database-root` publishes the
-collected cells as they are into another tree, and another
-`--fpm-backend-version` label is a new plan, which collects every cell again.
-The rule is one of the
-timing scope: a published pair of another model-step CUDA policy (sidecar
-`timing_scope: model_step_cuda`), of the power window or of a median policy
-takes no row of this producer on either clock; the refusal then names both
-policies and the two ways to keep both tables, and advises no clock. The
-advice to collect on the clock of the pair is given to a plan of the AISim
-producer only, and only when the plan brings a cell that the pair does not
-hold. The collector also refuses a cell whose configuration the other
-producer has already published into the pair; that refusal comes first,
-whatever the clock of the incoming rows and the policy of the pair.
-Repeatability compares a GPU-timed source collection on the GPU time
-(`timing_metric: gpu_time`).
+| | `--fpm-vllm-producer aisim` (default) | `--fpm-vllm-producer dynamo` |
+|---|---|---|
+| What a cell starts | `runtime/vllmbench_launcher.py` with the request file of the cell. It builds vLLM's engine and runs the benchmark as vLLM's scheduler class. No Dynamo, no etcd. | `python3 -m dynamo.vllm --benchmark-mode`, with etcd. |
+| Image | A stock vLLM image of release 0.33.0 or later. It was run on 0.33.0, 0.34.0, 0.35.0 and 0.36.0 (`TESTED_RELEASES` in `runtime/vllmbench_rules.py`). On any other release from 0.33.0 on, the launcher prints `is not a tested release` and goes on, and the readiness and repeatability reports of the cell carry a warning. Not every release gives decode rows that direct timing takes; the decode contexts below say which. | A Dynamo vLLM runtime image whose worker has `--benchmark-mode`. The preflight of the pod refuses an image without it before the model is loaded. |
+| `latency_ms` of a row | vLLM 0.35.0 and later: the GPU time of the step. Older releases: the host-clock time of the step. | The host-clock time of the step. |
+| Power | Not measured. `--fpm-measure-power` is refused. | Measured by default. |
+| Models that planning refuses | DeepSeek-V4.1, GLM-5.3-Flash, Kimi K3.1 and every other model with an FPM execution identity. Collect them with Dynamo's worker. | Those that no vLLM collection serves. |
+| Layouts | One node. TP, and for a model with expert layers pure TP, TEP and DEP. | The same layouts, on one node or several. |
+| Options of this producer only | `--fpm-timing-source`, `--fpm-content`, `--fpm-content-seed`, `--fpm-state`, `--fpm-time-budget`, `--fpm-engine-option` | `--fpm-measure-power`, `--fpm-runtime-instrumentation`, `--fpm-runtime-launch`, `--fpm-runtime-configuration`, `--fpm-moe-backend`, `--fpm-enable-eplb`, `--fpm-decoder-replay`, `--fpm-attention-backend` for Kimi K3.1 and `--fpm-enforce-eager` for DeepSeek-V4.1 |
+| Result files | Schema `aisim.selfbench.result`, version 4 | Result version 2, or 3 with a power window |
 
-**The executor of a launcher run.** The host clock of a decode point depends
-on the executor. With vLLM's in-process executor (`UniProcExecutor`, vLLM's
-choice for one worker when no backend is named) the engine thread submits
-every step itself, and the last step of a decode point, the one its
-`wall_time` is taken from, has no submission after it: its host-clock interval
-can read short, by no more than the host time that submits a step. With worker
-processes the interval is the step
-([two clocks](../../../docs/perf-model/methods/whole-forward.md#native-cuda-measured-rows)).
-A collector cell always names `mp`. The launcher started by hand does the
-same: a command without `--distributed-executor-backend` is run with `mp`, and
-a backend that the command names is kept. The backend of the engine is
-recorded as `engine.distributed_executor_backend` in the `launcher` entry of
-the merged file and of every rank file that the launcher accepted, with
-`engine.distributed_executor_backend_defaulted`; the rank file of a run that
-the launcher refuses stays as the scheduler wrote it, without the entry; a run
-that fails while the launcher writes its files can leave rank files that
-already carry it; and a failed rank file that the launcher writes itself holds
-the same facts under `producer.engine`. When the engine runs the worker inside
-EngineCore (`uni`, `external_launcher`, or the import path of vLLM's
-`UniProcExecutor` or of a subclass) the launcher prints one `WARNING`: the
-host-clock `wall_time` of the last step of a decode point can then read short,
-and `gpu_time`, where the run has it, is not affected. The points, the steps
-and the step a point's time is taken from are the same with every backend, so
-host rows stay comparable with those of Dynamo's worker. Because the launcher
-sets `mp` before vLLM builds its config, vLLM's own choice for a command that
-names no backend does not run: a command whose tensor-parallel and
-pipeline-parallel workers outnumber the GPUs of the node is not refused when
-the config is built but fails at the engine build (`engine_failed`, exit code
-65), and vLLM does not pick its Ray executor by itself, so a command that
-wants it names `--distributed-executor-backend ray`.
+**To choose the other producer**, give `--fpm-vllm-producer dynamo` and a Dynamo
+image. The producer is part of the frozen plan and of every cell id, so
+another producer is a new campaign. `--resume` without the option keeps the
+producer of the archived plan. A plan from before the option names none and is
+one of Dynamo's worker. When the archived plan of a checkpoint cannot be read,
+the collector plans the default producer and logs a warning; a checkpoint that
+does not match is then refused, and the refusal says to name the producer with
+`--fpm-vllm-producer`. The option is for `--backend vllm` only.
 
-**The compiled model.** vLLM keeps the model that it compiled under
-`VLLM_CACHE_ROOT` (`~/.cache/vllm` by default). The settings of the benchmark are
-in no key of that cache, so cells and runs with the same engine settings share one
-compiled model when the directory outlives the pod. A run by hand that picks its
-GPUs with `--device-ids` or runs on Ray keeps a model of its own output path,
-because vLLM compiles the index of the GPU into it. vLLM finds a few percent more
-room for the KV cache in a launch that loads the model than in the one that
-compiles it, so `limits.num_gpu_blocks` can differ between the two
-([evidence record](../../../benchmarks/evidence/fpm_vllmbench_compile_cache_20261228/README.md)).
-The launcher switches vLLM's startup plan (`VLLM_ENABLE_STARTUP_PLAN`) off, which
-would give a launch the KV cache size that another one measured.
+**The clock.** `--fpm-timing-source` takes three words. A plan always holds
+`cuda-event` or `host`, and all its cells run on that clock:
 
-**How a launcher run ends.** The launcher exits with 0 for a complete run, 64
-for a command that it refuses before the engine is built, 65 for a failed run,
-66 when the soft deadline left a partial merged file and 70 for an internal
-error. A failure leaves one line `[vllmbench] FAILED: <reason>` on stderr and
-a failed rank file at every rank path that holds none (a few refusals of the
-command itself, such as an unknown benchmark mode, leave no file); a rank file
-that the scheduler wrote is kept as it is. When the engine ends early and a
-scheduler has left a failed rank file, the line names the file and its reason
-(`Failed rank files: ...`); under `cuda-event` a rank whose scheduler finds no
-GPU timing writes such a file before it fails. The launcher's own lines name
-the timing source that it asked the engine for and no clock at the end. The
-clock a run ended on is in its files: `gpu_timing.status` of every rank file
-and of the merged file says `complete` for GPU timing, and `unavailable` or
-`invalid` with the reason for the host clock; `timing` of the `launcher` entry
-keeps what the launcher decided before the engine was built. A rank file that is JSON and
-not a rank artifact is a failed run as well, and the launcher prints the
-traceback of what the file broke, so that a defect of the merge can be told
-from a damaged file. The preflight that a cell runs before the launcher
-refuses an image before the model is loaded when its vLLM lacks a name that
-the benchmark uses. That includes a vLLM in which `SchedulerOutput`,
-`NewRequestData` or `CachedRequestData`, which the scheduler builds by hand,
-has a field without a default that the scheduler does not pass. The launcher
-sets vLLM's `--scheduler-cls` itself: a value that does not name
-`VllmBenchScheduler` is refused; one that does must be a subclass of that
-class, which the launcher cannot check, and a class that is no subclass ends
-the run with `benchmark_timeout` (exit code 65) once `--benchmark-timeout` and
-the grace after it have passed. A positive `--shutdown-timeout` does not put
-the engine into vLLM's drain mode: the launcher builds EngineCore to abort at
-a shutdown, so that a stop ends the sweep at once with a failed rank file, and
-keeps the value as the time the engine processes get to exit.
+| Word | Effect |
+|---|---|
+| `auto` (default) | `cuda-event` when `--fpm-runtime-backend-version` is 0.35.0 or later, else `host`. A pre-release of 0.35.0 counts as older. The data label is not read. |
+| `cuda-event` | vLLM's own GPU iteration timing. Refused for an older release when the plan is made. |
+| `host` | The time between two events of vLLM's engine process, as Dynamo's worker records it. Takes every release. |
 
-**What the AISim producer does not do yet.** Each of these is refused when the
-plan is made, with a message that names `--fpm-vllm-producer dynamo`. That way
-out needs a Dynamo vLLM runtime image whose worker has `--benchmark-mode`
-(the Image row above):
+A cell never changes its clock. A `cuda-event` cell fails when vLLM gives no GPU
+time for its engine or loses it during the run, on any attention-DP rank. The
+reason is then `vllm:gpu_timing_unavailable`, `vllm:gpu_timing_invalid`, or a
+refusal that names `measurement.clock`. To collect such a cell on the host clock,
+plan again with `--fpm-timing-source host`.
 
-- power (`--fpm-measure-power`);
-- an instrumentation bundle (`--fpm-runtime-instrumentation`,
-  `--fpm-runtime-launch`, `--fpm-runtime-configuration`), whose scheduler class
-  is a subclass of Dynamo's vLLM scheduler;
-- the DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed producer adapters,
-  Kimi K3.1, and any other model with an FPM execution identity;
-- a pinned backend identity (`--fpm-moe-backend`, `--fpm-enable-eplb`), which
-  the collector verifies against the resolved-config dump that only Dynamo's
-  worker writes. An attention-backend pin (`--fpm-attention-backend`) is
-  planned for Kimi K3.1 alone and eager execution (`--fpm-enforce-eager`) for
-  DeepSeek V4.1 alone, the models of the item above; on any other model
-  planning refuses them for either producer, with a message that names no
-  producer;
-- a vLLM runtime version (`--fpm-runtime-backend-version`) older than 0.33.0.
-  A plan that names no runtime version is planned, and the launcher refuses
-  an older vLLM in the pod;
-- a cell with more GPUs than one node of the system holds, which the
-  Generator would spread over several nodes. The builder refuses such a cell
-  again when it is rendered.
+**The published rows** have metadata schema 7 and no `power_w`. A row holds the
+time of the slowest attention-DP rank:
 
-The execution observers, and the memory observers of a profile with pending
-memory, run in a cell of either producer when the observed vLLM version
-(`--fpm-runtime-backend-version`) is a release that they are audited for
-(`fpm_forward/runtime/fpm_memory_observer.py`).
-A speculative execution profile is refused for either producer.
+| Clock | `measurement_policy` | More columns |
+|---|---|---|
+| `cuda-event` | `vllm_selfbench_ar_model_step_cuda_v1` | `timing_scope` (`model_step_cuda`), `measurement_reduction` (`single_sample` or `actual_upper_median`) and `source_sample_count` |
+| `host` | `dynamo_native_single_sample_v1`, the policy of a latency-only Dynamo cell | none |
+
+[Whole-forward FPM](../../../docs/perf-model/methods/whole-forward.md#native-cuda-measured-rows)
+says what each clock times and how the estimator reads the rows. One table holds one
+measurement policy, and each configuration from one producer. The
+collector refuses a publication that would mix two clocks, or that brings a
+configuration which the other producer has already published, and leaves the
+table as it was. The refusal names the ways on: collect on the clock of the
+table, publish into another tree (`--resume` with another `--fpm-database-root`),
+or collect again under another `--fpm-backend-version`.
+
+Decode contexts are made as Dynamo's worker makes them, and the
+`kv_seed_regime` of a row says how. Direct timing leaves `fake_fallback` rows out:
+
+- **A dense model** gets fabricated contexts. Its rows are
+  `skip:dense_model_content_insensitive` where the collector can verify that every
+  layer attends to the whole context: by the cache that the engine reports on a
+  release before 0.35.0, and on the version `0.35.0` for llama, qwen3 and a
+  `config.json` with `is_causal: true` and a `layer_types` entry `full_attention`
+  for every layer. Everywhere else, such as on 0.36.0 or on a local build like
+  `0.35.0+cu130`, they are `fake_fallback`.
+- **A model with expert layers on more than one GPU** gets computed contexts
+  (`real_kv`). A point whose warm-up does not fit the KV cache is published as
+  `fake_fallback`, and a cell for which no context was computed at all fails.
+- **A model with expert layers on one GPU** runs without prefix caching. When all
+  its layers keep the whole context, its contexts are fabricated and its rows are
+  `fake_fallback`. Measure decode on two or more GPUs.
+
+Where that is known beforehand for all decode rows of a cell, planning logs a
+warning that says so, and guided onboarding does not start the collection.
+
+The cells of a model with expert layers, and the decode cells of one with
+recurrent state, send text from a public dataset, which the launcher downloads in
+the pod. For a pod without access to the internet give the file or its folder by
+the entries `DYN_BENCH_KV_WARMUP_DATASET` and `DYN_BENCH_KV_WARMUP_CACHE_DIR`, as
+[MoE cells](#moe-cells) describes.
+
+**What a cell runs.** The collector writes the whole task of a cell into
+`request.json` of the cell folder (schema `aisim.selfbench.request`, version 1):
+phase, points or caps, limits, content, state, clock and time budget. Beside it
+`launch.json` records vLLM's arguments. The pod gets the gate `fpm_exec.sh` and
+every `selfbench_*.py` and `vllmbench_*.py` file of `runtime/`. The order of the
+run, its stop signals, its result files and its exit code are those of the
+SGLang cells (`runtime/selfbench_driver.py`). The gate runs:
+
+```text
+python3 vllmbench_preflight.py --request request.json
+python3 vllmbench_launcher.py --request request.json -- <vLLM arguments>
+```
+
+1. The preflight fails before the model is loaded when the image lacks a module
+   or a vLLM name that the benchmark uses.
+2. The launcher checks the request, the release and vLLM's own config, and builds
+   the engine with worker processes (`--distributed-executor-backend mp`).
+   Another executor is refused.
+3. The engine plans the points and then holds: it runs no step until the launcher
+   has checked its limits, its layout, its CUDA graphs, its clock and the plan
+   against the request.
+4. The engine warms up, measures point after point and reports each one. When the
+   engine has ended, the launcher writes `benchmark.json`, one more such file for
+   every further attention-DP rank, and `benchmark_merged.json`. Every file holds
+   the request that it answers and, under `engine`, what vLLM and its workers
+   resolved. The collector copies them to `raw/` of the cell folder.
+
+The launcher has no other option, so a run by hand needs a request file as well.
+Start from the `request.json` and the `engine_argv` of `launch.json` of a rendered
+cell. `run.output_path` of the request says where the results go.
+
+**How a run ends.** The launcher prints its outcome on a line that starts with
+`[vllmbench]` and exits with:
+
+| Code | Meaning |
+|---|---|
+| 0 | Complete. |
+| 64 | Refused before the first point: the request, the release, a variable of the pod, vLLM's own refusal, an engine that resolved another value than the request asks for, or a phase without a point that fits the engine. |
+| 65 | Failed or stopped. |
+| 66 | The time budget ended the run. The files have the status `partial` and hold the points measured so far, none when the engine build took the whole budget. |
+| 70 | An internal error of the launcher, with a traceback. |
+
+A cell passes only with complete result files.
+
+- **A failure** ends the run at once: no point is skipped. The rank files have
+  the status `failed`, `error.reason` and `error.detail`, and the points
+  measured so far; there is no merged file. A dataset or a tokenizer that a run
+  needs and cannot use fails it, with `dataset_unavailable`,
+  `dataset_digest_mismatch`, `dataset_empty`, `tokenizer_unavailable` or
+  `content_too_shallow`.
+- **A stop** (SIGTERM or SIGINT) fails the run with the reason `stopped`, also
+  while the engine shuts down after its last point.
+- **The time budget** is 11,400 seconds from the start of the launcher, so it
+  includes the build of the engine. `--fpm-time-budget` sets another one. After it
+  no further point starts. The gate of the pod waits 1,200 seconds longer than the
+  budget, and the collector another hour, and never less than four hours.
+  On Slurm the allocation needs that much time.
+- **Resume.** A cell that did not pass publishes no row.
+  `--resume --resume-retry-failed` collects it again from its first point; passed
+  cells are kept.
+
+The engine reports each measured point while it runs, to
+`vllmbench-reports/<run id>/rank<n>.jsonl` beside the result files. These files
+outlive a launcher that was killed. They are for diagnosis: no reader takes them
+for a result.
+
+**Settings of a cell.** Each option is part of the plan and of its hash:
+
+| Option | For a vLLM cell |
+|---|---|
+| `--fpm-content` | `auto` (default): dataset text for a model with expert layers, seeded token ids for a dense one. `seeded_token_ids` is refused for a plan with decode cells of a model with expert layers. |
+| `--fpm-content-seed` | The seed of every prompt, `0` by default. |
+| `--fpm-state` | How a cached prefix and a decode context come to exist. Without the option, prefixes are computed, and contexts are computed where the step depends on them. `auto` differs for prefixes alone: they are fabricated, except for a model with recurrent state on one rank. `synthetic` fabricates both, as the entries `DYN_BENCH_PREFILL_REAL_SEED=off` and `DYN_BENCH_KV_WARMUP=off` do one by one; its decode rows are published as `fake_fallback`, which direct timing leaves out. It is refused where a decode cell needs computed contexts and for a cache that `config.json` does not describe. For such a cache `auto` is refused too in a plan with prefill cells. `real` is refused for a plan with decode cells of a dense model, and for one with decode cells on one GPU of a model with expert layers, when every layer of it keeps the whole context. Leave the option out in each of these cases. |
+| `--fpm-time-budget` | Seconds, see above. |
+| `--fpm-engine-option repeat_threshold_tokens=N` | A fabricated decode point with at least `N` cached tokens is measured over three steady steps, as a computed one is, and not over one. `1000000` by default. |
+| `--fpm-engine-option gc_freeze_interval_seconds=N` | How often Python's garbage collection is frozen again under the policy `freeze`; `60` by default. Needs the entry `DYN_FPM_GC_POLICY=freeze`. |
+
+**`DYN_*` names.** The launcher reads none of the 37 `DYN_*` names of
+`RETIRED_ENV_NAMES` in `runtime/selfbench_contract.py`. An entry of
+`K8sConfig.extra_env` under one of them is taken into the request, refused when
+the plan is made, or has no effect and is named on stderr. The refusal says what
+to do instead:
+
+| What happens | Names |
+|---|---|
+| Taken into the request | Caps of a generated grid, each in the formal cells of its phase: `DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES` (with `--fpm-graph-policy engine` only; under the default policy the collector sets this cap), `DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES`, `DYN_DECODE_MAX_KV_READ_TOKEN_SAMPLES`, `DYN_DECODE_MAX_BATCH_SIZE_SAMPLES`, `DYN_BENCHMARK_MAX_BATCH_SIZE`. Content: `DYN_BENCH_CONTENT_SEED`, `DYN_BENCH_PREFILL_CONTENT` (`random` or `sharegpt_chain`; any other word is refused), and the text dataset `DYN_BENCH_KV_WARMUP_DATASET`, `DYN_BENCH_KV_WARMUP_SHA256`, `DYN_BENCH_KV_WARMUP_CACHE_DIR`. State: `DYN_BENCH_PREFILL_REAL_SEED`, `DYN_BENCH_KV_WARMUP`. Others: `DYN_BENCH_GIANT_KV_REPEATS` (the steady steps of a repeated decode point), `DYN_FPM_GC_POLICY`, `DYN_FPM_WORKER_ID` (the label of the run). |
+| Refused | `DYN_BENCHMARK_POINTS_FILE`, the five `DYN_BENCHMARK_*_GRANULARITY` names, `DYN_FPM_BENCHMARK_OUTPUT_PATH`, `DYN_BENCHMARK_POWER_WINDOW_S`, `DYN_BENCH_POOL_TAG`, `DYN_BENCH_GIANT_KV_THRESHOLD`, `DYN_FPM_GC_FREEZE_INTERVAL_S`; and, with a value that switches them on, `DYN_BENCHMARK_COLLECT_IMBALANCED`, `DYN_FPM_BENCH_COLLECT_IMBALANCED`, `DYN_BENCHMARK_RANDOMIZE_KDA_STATE`, `DYN_BENCHMARK_HYBRID_LIVE_STATE` |
+| No effect, reported | `DYN_BENCHMARK_MODE`, `DYN_BENCHMARK_WARMUP_ITERATIONS`, `DYN_BENCHMARK_OUTPUT_PATH`, `DYN_BENCHMARK_TIMEOUT`, `DYN_BENCHMARK_TIMING_SOURCE`, `DYN_FORWARDPASS_METRIC_PORT`, `DYN_PREFILL_MAX_KV_READ_TOKEN_SAMPLES`. So is a name of the first row in a cell that has no use for it, for example a prefill cap in a decode cell. |
+
+A name in the pod spec (`K8sConfig.worker_extra_pod_spec`) refuses the plan, and
+so do `args` and `command` of its `mainContainer`: the collector writes the whole
+command. On Slurm a cell inherits the environment of the collector. There the plan
+is refused while that environment holds one of 28 of the names; unset the name and
+give the setting by its option or entry. The other nine are only reported:
+`DYN_BENCHMARK_MODE`, `DYN_BENCHMARK_WARMUP_ITERATIONS`,
+`DYN_BENCHMARK_OUTPUT_PATH`, `DYN_FPM_BENCHMARK_OUTPUT_PATH`,
+`DYN_BENCHMARK_TIMEOUT`, `DYN_BENCHMARK_TIMING_SOURCE`,
+`DYN_FORWARDPASS_METRIC_PORT`, `DYN_BENCH_PREFILL_REAL_SEED` and
+`DYN_BENCH_KV_WARMUP`.
+
+**Refused when the plan is made**, each with a message that gives the reason:
+power; an instrumentation bundle; eager execution and disabled graphs; decoder
+replay; a pinned MoE or attention backend; EPLB and wide EP; a release below
+0.33.0; a cell with more GPUs than one node holds; speculative decoding. A points
+file is refused when a phase of the plan has no point in it, when a prefill point
+asks for a split of its own (`partition`, or `rows` that are not the balanced
+split), or when two decode points of it are measured at one coordinate. An entry of `K8sConfig.extra_env`
+that changes how vLLM computes a step (`VLLM_BATCH_INVARIANT`) refuses the cell
+when it is rendered.
+
+**The two producers do not always start the same engine.** The Generator holds
+vLLM arguments for a few models, such as `--trust-remote-code` and
+`--block-size 256` for DeepSeek-V4. A cell of AISim's launcher gets them by the
+name of the model. A cell of Dynamo's worker goes without them when its
+checkpoint lies on a volume (`--model-cache NAME:MOUNT:SUBPATH`), and on a
+system for which the Generator has no hardware facts, such as `a100_sxm`. Do not
+compare the two producers on such a cell.
+
+**Readiness and repeats.** `aisim onboard collect-fpm --check-readiness` checks a
+campaign of the guided route. `--readiness-source-campaign` reads SGLang campaigns
+only. `--repeatability-source-campaign` repeats the cells of a formal campaign of
+either vLLM producer and compares the time that the rows publish, which is the GPU
+time for a campaign on `cuda-event`. The workers of a cell record what they
+resolved only on a release that the execution observers were audited for
+(`EXECUTION_SUPPORTED_VERSIONS` in `runtime/fpm_memory_observer.py`). On another
+release, such as 0.34.0, the execution evidence of the cell stays `incomplete`, so
+no repeat qualifies the table.
 
 ### Prompt content
 
 `DYN_BENCH_PREFILL_CONTENT` selects prompts for the self-benchmark of both
-[vLLM producers](#vllm-producers) and for the SGLang launcher. Seeded random token IDs can distribute
+[vLLM producers](#vllm-producers) and for the SGLang launcher. For AISim's two
+launchers `--fpm-content` is the same setting. Seeded random token IDs can distribute
 tokens across experts differently from text. Dedicated producers supply
 their own prompts. GLM-5.3-Flash uses a fixed seeded token stream, and
 DeepSeek V4.1 uses a fixed text corpus.
 
-| Value | vLLM: [Dynamo's self-benchmark][dynamo-bench-content] and AISim's launcher, whose scheduler is a port of it | SGLang |
-|---|---|---|
-| Unset | Dataset text chains for MoE models. Seeded token IDs for dense models. | Dataset text chains for MoE models. Seeded token IDs for dense models. |
-| Empty string | Seeded token IDs. | Same as unset. |
-| `random` | Seeded token IDs for any model. | Seeded token IDs for dense models. Rejected for MoE models. |
-| `sharegpt` | A window of token IDs from the dataset. | Rejected. |
-| `sharegpt_chain` | Dataset text chains for any model. | Dataset text chains for any model. |
+| Value | [Dynamo vLLM self-benchmark][dynamo-bench-content] | AISim's vLLM launcher | SGLang |
+|---|---|---|---|
+| Unset | Dataset text chains for MoE models. Seeded token IDs for dense models. | Same as Dynamo's. | Dataset text chains for MoE models. Seeded token IDs for dense models. |
+| Empty string | Seeded token IDs. | Same as unset. | Same as unset. |
+| `random` | Seeded token IDs for any model. | Seeded token IDs, except in the decode cells of a model that may need computed contexts (experts, or a recurrent state): there the entry has no effect. | Seeded token IDs for dense models. Rejected for MoE models. |
+| `sharegpt` | A window of token IDs from the dataset. | Rejected. | Rejected. |
+| `sharegpt_chain` | Dataset text chains for any model. | Dataset text chains for any model. | Dataset text chains for any model. |
 
-The collector records the vLLM MoE default as `default_prefill_content` in
-the plan options. This field changes the plan hash. Explicit deployment
-values take precedence and are already part of the plan identity. If you
-rebuild an older vLLM MoE plan without an explicit setting, the new hash
-prevents `--resume` from using its checkpoint. Collect in a fresh directory.
-Repeatability runs that load the original plan keep its prompt settings.
+For a plan of Dynamo's worker the collector records the MoE default as
+`default_prefill_content` in the plan options. This field changes the plan hash.
+Explicit deployment values take precedence and are already part of the plan
+identity. If you rebuild an older MoE plan of that worker without an explicit
+setting, the new hash prevents `--resume` from using its checkpoint. Collect in
+a fresh directory. Repeatability runs that load the original plan keep its
+prompt settings.
 
 [dynamo-bench-content]: https://github.com/ai-dynamo/dynamo/blob/b20fe6fe94021b854597965c7305931175e8f482/components/src/dynamo/vllm/instrumented_scheduler.py
 
@@ -563,13 +633,30 @@ tensor-parallel cells of a dense model, and the one-GPU cell, the pure TP
 cells, the TEP cells and the DEP cells of an MoE model
 ([MoE cells](#moe-cells)). A cell starts
 `runtime/sglbench_launcher.py` in an SGLang image,
-with no Dynamo worker and no etcd. The launcher builds SGLang's engine in its
-own process, plans the points from the limits and CUDA graph sizes that engine
-reports, and writes the rank and merged artifacts of the same result schema as
-the vLLM producers. Staging, the in-pod gate, validation and publication are
-therefore the ones described above. Rows are published with `backend: sglang`.
-Latency-only rows use schema 7 with `dynamo_native_single_sample_v1`.
-Opt-in power rows use schema 8 with `sglbench_single_sample_power_window_v1`.
+with no Dynamo worker and no etcd. The collector writes what the cell
+measures into a request file, `request.json` in the cell folder (schema
+`aisim.selfbench.request`, version 1), and stages it with the launcher. The
+launcher is started with that file and SGLang's arguments, builds SGLang's
+engine in its own process, plans the points from the limits and CUDA graph
+sizes that engine reports, and writes a rank file for each attention-DP rank
+and a merged file. These are results of the schema `aisim.selfbench.result`,
+version 4, which AISim's vLLM launcher writes as well and Dynamo's vLLM worker
+does not, and each holds the request it answers under `request`. The staged `fpm_exec.sh` reads
+the version from `fpm_env.sh` and checks the files of a version-4 cell with
+`selfbench_contract.py check-results`. Validation holds the rank files and
+the merged file against `request.json` and against `launch.json`, the record
+of the launch that the render writes beside it; a cell without
+`request.json`, `launch.json` or its merged file is refused. Publication is
+the one described above, and the rows are published with `backend: sglang`.
+Rows without power are published with metadata schema 7 under
+`dynamo_native_single_sample_v1`, and the rows of a plan that measures
+power with metadata schema 8 under
+`sglbench_single_sample_power_window_v1`.
+
+Starting the launcher from a request file has run in the unit tests only,
+and with it the result files of schema version 4, the gate's check of them
+and their validation. The runs on GPUs that this section reports did not
+start the launcher in this way.
 
 Scope of the decode rows. An SGLang table predicts an engine that captures
 the decode graph sizes SGLang chooses by itself, with graph padding on. That
@@ -584,7 +671,10 @@ sizes, and for a generated deployment only at the batch sizes that both
 lists capture. The reader does not compare the two lists: the identity it
 matches a cell by holds no graph list. The cell passes no graph list of its
 own and the plan has no option that carries one; the first deviation note
-below says the same from the side of the cell.
+below says the same from the side of the cell. A table collected with
+`--fpm-measure-power` is another case: its cells run without CUDA graphs
+(the paragraph on power below), so its rows are those of an engine that
+captures none.
 
 ```bash
 python3 -m collector.fpm_forward \
@@ -606,19 +696,80 @@ An SGLang plan must give:
 |---|---|
 | `--fpm-runtime-backend-version` | The SGLang release of the image. The launcher accepts `0.5.22` and `0.5.23` (`TESTED_VERSIONS` in `runtime/sglbench_compat.py`), and the pod refuses any other installed release before the engine starts. |
 | `--fpm-backend-version` | The data label: the table directory and the `backend_version` and `aic_database_version` of every row. Without it the plan would take the newest curated SGLang version as its database version (`aic_database_version`) and check precision against that version's operator tables, while `backend_version` and the directory carried the pod's release. |
-| `--fpm-prefill-cudagraph-policy runtime` | The default policy passes a vLLM capture list. SGLang captures its own graph sizes, and the launcher reads them from the engine. |
-| An image | On Kubernetes `K8sConfig.k8s_image`, through `--generator-config` or `--generator-set`: the Generator's default is a Dynamo vLLM image. On Slurm `--fpm-slurm-container-image`. |
+| `--fpm-prefill-cudagraph-policy runtime`, or its second spelling `--fpm-graph-policy engine` | The default policy passes a vLLM capture list. SGLang captures its own graph sizes, and the launcher reads them from the engine. A plan that measures power gives `--fpm-enforce-eager` in its place (the paragraph on power below). |
+| An image | On Kubernetes `K8sConfig.k8s_image`, through `--generator-config` or `--generator-set`: the Generator's default is a runtime image of Dynamo. On Slurm `--fpm-slurm-container-image`. |
 
 It may not give `--fpm-model-profile`, `--fpm-runtime-instrumentation`,
 `--fpm-runtime-launch`, `--fpm-runtime-configuration`, `--fpm-cudagraph-mode`,
 `--fpm-cudagraph-capture-sizes`, `--fpm-max-cudagraph-capture-size`,
 `--fpm-decoder-replay`, or an explicit backend identity
 (`--fpm-moe-backend`, `--fpm-attention-backend`, `--fpm-enable-wideep true`,
-`--fpm-enable-eplb true`). Planning also refuses a model with an FPM execution
-identity (DeepSeek V4.1, GLM-5.3-Flash) and, for an MoE model, every cell
-other than the one-GPU cell, the pure TP cells, the TEP cells and the DEP
-cells ([MoE cells](#moe-cells)).
-Repeatability validation and the runtime probe remain vLLM only.
+`--fpm-enable-eplb true`). The second spellings of these settings are
+refused with them: `--fpm-graph-sizes` is `--fpm-cudagraph-capture-sizes`,
+and `--fpm-graph-policy explicit` is the default policy, which the table
+above rules out. `--fpm-enforce-eager`, or its second spelling
+`--fpm-graph-policy disabled`, is refused in a plan that measures no
+power. `--fpm-max-prefill-cudagraph-size` and its second spelling
+`--fpm-max-prefill-graph-size` are refused under the policy an SGLang plan
+must give. Planning also refuses a model with an FPM execution
+identity (DeepSeek V4.1, GLM-5.3-Flash), a model of the architecture
+`GlmMoeDsaForCausalLM`, whose cells the collector starts with vLLM flags
+that an SGLang cell has no translation for, a model that names one of five
+architectures of DeepSeek V4 and MiniMax-M3
+([MoE cells](#moe-cells)), a model that the planner takes
+for one with expert layers and in whose configuration SGLang's rule finds
+none, a cell with tensor parallelism of a model that the planner takes for
+one without expert layers and in whose configuration SGLang's rule finds
+them (its one-GPU cell is planned), a KV-cache dtype that SGLang
+does not take (`--fpm-kv-cache-dtypes int8`), and, for an MoE model, every
+cell other than the one-GPU cell, the pure TP cells, the TEP cells and the
+DEP cells ([MoE cells](#moe-cells)).
+The runtime probe remains vLLM only. The readiness check and the
+repeatability comparison of a collected campaign read an SGLang campaign
+through this command
+([below](#readiness-and-repeatability-of-an-sglang-campaign)).
+
+An SGLang plan may give the settings of the request of its cells. A given
+option is part of the plan and of its hash, also where it gives the default.
+
+| Option | What it sets |
+|---|---|
+| `--fpm-content` | `content.source`: what the prompts are made of, `auto`, `seeded_token_ids` or `dataset_text`. `auto`, the default, is dataset text for a model with expert layers and seeded token ids for any other. `seeded_token_ids` is refused for a model with expert layers ([MoE cells](#moe-cells)). |
+| `--fpm-content-seed` | `content.seed`: the seed of every prompt, as text; `0` by default. An empty seed is refused. |
+| `--fpm-state` | `state.prefill_prefix` and `state.decode_context`: how the cached state of a point comes to exist, `auto`, `real` or `synthetic`. The launcher stages real cached state only, so `synthetic` is refused. |
+| `--fpm-time-budget` | `run.time_budget_seconds`: the seconds after which a run starts no further point; see below. |
+| `--fpm-engine-option KEY=VALUE` | `engine.options.sglang.KEY`. `VALUE` is read as JSON where it is JSON and as plain text otherwise. An SGLang cell takes the key `local_control_broadcast` only ([DEP cells](#dep-cells)). |
+
+These five options are refused for a backend that is not run through the
+request (`--fpm-time-budget is not supported with --backend vllm and
+--fpm-vllm-producer dynamo: only the cells of a backend that is run through
+the self-benchmark request (sglang, vllm with --fpm-vllm-producer aisim)
+read what it sets`).
+
+Five settings have a second spelling, for every backend. The two spellings
+of a setting give the same plan, and the two with different values are
+refused.
+
+| Option | Second spelling |
+|---|---|
+| `--fpm-max-model-len` | `--fpm-context-length`, with `auto` in the place of `-1` |
+| `--fpm-gpu-memory-utilization` | `--fpm-memory-fraction` |
+| `--fpm-cudagraph-capture-sizes` | `--fpm-graph-sizes` |
+| `--fpm-max-prefill-cudagraph-size` | `--fpm-max-prefill-graph-size` |
+| `--fpm-prefill-cudagraph-policy explicit`, `runtime`; `--fpm-enforce-eager` | `--fpm-graph-policy explicit`, `engine`, `disabled` |
+
+`--fpm-context-length` and `--fpm-time-budget` take a positive whole number
+written as 1 to 18 digits, without a sign, a blank or an exponent;
+`--fpm-context-length` takes `auto` as well and refuses `-1`, and an SGLang
+plan refuses a time budget under 60 seconds (below).
+`--fpm-memory-fraction` takes a number above 0 and at most 1.
+
+In an SGLang cell `--fpm-max-num-batched-tokens` and `--fpm-max-num-seqs`
+are the limits of one attention-DP rank: a DEP cell writes SGLang's chunk
+size and its cap of running requests as the value times its number of
+ranks, and SGLang's prefill token budget as the value
+([DEP cells](#dep-cells)). The context
+length and the memory fraction are written as they are given.
 
 SGLang power collection is opt-in. The initial pilot path requires SGLang
 0.5.23, dense TP2/DP1, overlap scheduling, and
@@ -631,15 +782,57 @@ null for points without qualifying evidence. Use a separate destination
 from schema-7 latency tables. SGLang latency-only plans use the runtime's
 CUDA graph policy.
 
-With the default benchmark timeout of 10,800 seconds, SGLang can start points
-for 10,200 seconds, measured from launcher startup. A point started just before
-that cutoff can finish its seed, warm and measurement calls, including one
-cache-miss retry. The collector gives the result gate 16,980 seconds for
-prefill and 15,120 seconds for decode. Each additional second of configured
-benchmark time extends both the admission window and the gate by one second.
+Planning refuses `--fpm-measure-power` for any other release, a model
+with expert layers, a tensor-parallel size other than 2, more than one
+attention-DP rank, a plan with CUDA graphs and a plan without a points
+file, and each refusal names the setting and what to pass instead. Such
+a plan also refuses a deployment entry under `DYN_FPM_DSV41_REAL_KV` or
+`DYN_FPM_GLM53FLASH_REAL_KV`, the switches of two vLLM adapters that
+measure no power. The cell's request carries the length of the window
+(`measurement.power_window_seconds`, 2 seconds), and the launcher reads
+it there: a power cell has no smoke start, because a plan with a points
+file has none. Every step record of such a cell holds a power block, a
+measured window or the word `unavailable` with its cause, and validation
+refuses a cell whose blocks do not cover the GPUs of the cell exactly
+once or disagree on the window between ranks.
+
+A cell starts points for the time budget of its request
+(`run.time_budget_seconds`), which `--fpm-time-budget` sets; the default is
+10,200 seconds and the smallest accepted value 60. The budget is measured
+from launcher startup, so the build of the engine is inside it. A point
+started just before that cutoff can finish its seed, warm and measurement
+calls, including one cache-miss retry. A run that the budget ends before
+its last point writes result files of the status `partial` and exits with
+status 66. The gate takes complete results only, so the cell fails and
+publishes no row. This was read in the launcher and the gate and not run.
+With the default budget the collector gives the result gate 16,980 seconds
+for prefill and 15,120 seconds for decode, and each additional second of
+budget extends the gate by one second.
+The benchmark timeout of the vLLM worker has no part in the budget: the
+collector's argument list of a cell holds `--benchmark-timeout 10800`, which
+gives the request nothing, and a list with another value refuses the cell
+(`SGLang self-benchmark cell refused: the vLLM flag --benchmark-timeout has
+no SGLang translation`).
 The Kubernetes and Slurm execution timeout allows a further hour for
 preflight and teardown, with a minimum of four hours. On Slurm the enclosing
 allocation must have enough time remaining for the cell.
+
+Three kinds of run leave no result file, so that the exit status of the cell
+and the copy of the engine's stderr that the collector keeps
+(`engine.stderr.log` under the cell's `raw/`) are all there is. SGLang
+kills the launcher when a scheduler process ends, and a refusal that SGLang
+raises in a scheduler process can end in that way
+([Pure TP cells that SGLang refuses to build](#pure-tp-cells-that-sglang-refuses-to-build)
+has such a cell). A stop that arrives before the launcher has read its
+request and set up its run ends the process. A SIGTERM during the launcher's
+first engine call is taken by SGLang's own handler. Whether the launcher
+then writes a result file before the 30 seconds end that the gate gives a
+stopped engine (below) has not been run. And a run
+that measured every point shuts the engine down before it writes its files:
+the gate gives a stopped engine 30 seconds (`run.stop_grace_seconds` of the
+request, which takes no other value), so a stop during a shutdown that
+takes longer leaves no file. The second and the third kind were read in the
+launcher and not run.
 
 The points of a cell are those of its plan: the launcher's generated grid,
 or the file of `--fpm-benchmark-points-file`. Two rules keep them so.
@@ -648,51 +841,315 @@ or the file of `--fpm-benchmark-points-file`. Two rules keep them so.
   Dynamo's vLLM producer splits a total over the requests. A points file
   whose totals do not divide by the batch size is therefore refused when the
   plan is made, with the row (`prefill[0]: uniform requests only`), for the
-  phases the plan runs. Planning reads the file with the launcher's own
+  phases the plan runs. A file without a point for a phase the plan runs is
+  refused there as well, with the phase and the ways on (`decode: the file
+  holds no point for a phase that runs: add decode points to the file, or
+  plan the prefill phase alone with --fpm-worker-type prefill`). Planning
+  reads the file with the launcher's own
   parser, so a file the launcher could not read is refused there as well.
   Whether a point fits the engine is known in the pod only, and such a point
   is refused there.
-- The command of every cell names the source of its points
-  (`--benchmark-points-source generated` or `manifest`), and the launcher
-  then reads no points file from `DYN_BENCHMARK_POINTS_FILE`. A pod can
-  inherit that variable from its image or its deployment, and its launcher
-  would then run the points of that file and complete. Every rank file
-  records what was measured (`config.points_source` and
-  `producer.points_file`, with the SHA-256 of the file), and validation
-  refuses a file that does not record the points of the plan
-  (`_validate_sglang_points_source` in `native_artifact.py`), so such a
-  cell publishes no row. The other variables a pod can inherit, the sample
-  caps, the content seed and the prompt mode, are read as before, as for a
-  vLLM cell.
+- The request of every cell names the source of its points
+  (`workload.points.source`, `generated` or `manifest`; for a points file
+  `workload.points.manifest` holds its points and `workload.points.sha256`
+  their digest), and the launcher takes its points from the request alone.
+  It reads no variable under one of the 37 `DYN_*` names of
+  `RETIRED_ENV_NAMES` in `runtime/selfbench_contract.py`:
+  `DYN_BENCHMARK_POINTS_FILE`, the sample caps, the content seed and the
+  prompt mode are among them. A pod can inherit such a variable from its
+  image or its deployment; its launcher then runs the request all the same,
+  and every result file names the variable in `environment.retired_set`.
+  Every rank file holds the request it answers (`request`), and validation
+  refuses a cell whose rank files do not hold the request of `request.json`
+  (`hold_evidence` in `selfbench_host.py`, for the echo of the request and
+  its digest) or whose request does not name the points of the plan
+  (`SglangBackend.validate_evidence` in `sglang_backend.py`), so such a
+  cell publishes no row. The backend's check also refuses a rank file whose
+  `grid.inputs` are not those that its request and the limits it records
+  give: a file that records a smaller cap than its request is not read as
+  a complete run of the smaller grid. Those limits are the record under
+  SGLang's names (`engine.native.limits`), and the check refuses a rank
+  file whose `engine.limits` or `engine.graphs` state another value for a
+  limit of that record, so the limits held to the request are the limits
+  the grid is planned from.
 
 A cell whose engine runs one request at a time (`--fpm-max-num-seqs 1`)
 holds points of one request only, and the launcher's self-test then sends
 one request in each of its calls, where it otherwise sends a pair. This has
 run in the unit tests only.
 
-An SGLang cell runs on one node. Planning does not know how many GPUs a node
-holds, so a plan whose `--fpm-max-gpus` exceeds one node is admitted and each
-of its multi-node cells is refused when it is rendered, before a pod is
-scheduled. Such a campaign stays incomplete and publishes only with
-`--fpm-publish-partial`. A cell is refused in the same way when its KV-cache
-dtype is one SGLang does not take (`int8`), when `K8sConfig.extra_env`
-switches `DYN_BENCH_KV_WARMUP` or `DYN_BENCH_PREFILL_REAL_SEED` off (the
-launcher stages real cached state only), or when it sets
-`DYN_BENCH_PREFILL_CONTENT` to a word the launcher does not accept, or to
-`random` in the plan of an MoE model ([MoE cells](#moe-cells)).
+The settings of an SGLang cell reach its pod in the request. An operator
+gives them by an option of the collector or as an entry of
+`K8sConfig.extra_env`. An entry of `K8sConfig.extra_env` under one of the 37
+names is taken into the request, has no effect, or refuses the plan, by its
+name, its value and the kind of cell; the table below has every name. An
+entry under one of the names in the pod spec
+(`K8sConfig.worker_extra_pod_spec`, the `env` of `mainContainer`) refuses
+the plan:
+`K8sConfig.worker_extra_pod_spec.mainContainer.env sets
+DYN_BENCH_CONTENT_SEED: an SGLang cell takes no setting from the pod spec.
+Remove it; a setting that an SGLang cell takes is given as an entry of
+K8sConfig.extra_env or by --fpm-content, --fpm-content-seed or --fpm-state.`
+A variable under one of the names that the image sets is no input: the
+launcher does not read it, and the result files name it. The record of a
+passed cell in the checkpoint file lists such names under
+`retired_names_reported`, and the log of the collector names them once
+for the cell (`cell <cell_id>: the pod held DYN_BENCH_POOL_TAG, which no
+cell of the backend sglang reads`). The list holds what reached the pod
+from the image or, on Slurm, from the environment of the collector: a name
+that `run.sh` of the cell assigns, or that `K8sConfig.extra_env` holds an
+entry for, is left out, and so are `DYN_BENCH_KV_WARMUP` and
+`DYN_BENCH_PREFILL_REAL_SEED`: the campaign's `generator-overrides.json`
+holds an entry for each whether or not one was written. On Kubernetes a
+variable of the environment of the collector is no input either, unless an
+entry refers to it. On Slurm a cell inherits that environment, and the
+collector holds it against the names (below).
 
-The resource Pod and the environment of an SGLang cell come from the
-Generator's vLLM FPM render of the same cell. `sglang_fpm_builder.py` asks for
-that render, translates the worker command flag by flag into the launcher's and
-SGLang's flags, and switches the gate to its mode without etcd. A flag without
-a translation refuses the cell. The cell stages every `runtime/sglbench_*.py`
-file, which are the launcher's modules and `sglbench_preflight.py`, in the place
-of `preflight.py`.
+The entries are judged when the plan is made, for every phase the plan
+collects; `--limit`, alone or with `--smoke`, runs fewer cells and narrows
+nothing of this. An entry that has no effect is named on stderr, in one
+line for each place it comes from: `fpm_forward: no effect on an SGLang
+cell: K8sConfig.extra_env sets DYN_BENCHMARK_MODE. An SGLang cell reads none
+of them, and the result of a cell names each one its pod held.` A name that
+has no effect in the cells of one phase only is followed by `(in a prefill
+cell)` or `(in a decode cell)`.
+
+The command of an SGLang cell is the collector's own: it writes the whole
+command from the request of the cell, and the pod spec gives no part of it.
+Either of the keys `args` and `command` of `mainContainer` in the pod spec
+refuses the plan, whatever the key holds, an empty list, `null` and the
+command of Dynamo's vLLM worker included:
+`K8sConfig.worker_extra_pod_spec.mainContainer sets args: the collector
+writes the whole command of an SGLang cell from the request of the cell,
+and takes no word of it from the pod spec. Remove it; a setting of the
+engine is given by an option of the collector where there is one, the
+share of GPU memory by --fpm-gpu-memory-utilization, and a variable of the
+pod as an entry of K8sConfig.extra_env. No option gives another name for
+the file of the engine's resolved arguments, a served name other than the
+model of the plan, a cap on the new-token samples of a formal prefill cell
+other than its token budget, or a points file at a path of the image or of
+a volume; a cell runs with what the collector sets for each, which
+python/aisim/collector/README.md gives under "SGLang cells".`
+The rule is for these two keys of `mainContainer` alone; what any other
+key of the pod spec does is not changed by it. A `--generator-config`
+file that also serves a campaign of Dynamo's vLLM worker, whose cells take `args`
+and take a `command` that starts with `python3 -m dynamo.vllm`, cannot hold them
+for an SGLang plan or for a plan of AISim's vLLM launcher. No plan of Dynamo's
+worker is refused for them.
+
+The key is refused for being there and not for what its list asks for, so
+the refusal is the same for every list. It names four of the settings for
+which such a list can ask for a value that no option gives. A cell of a
+plan without the key runs with these:
+
+- The file of the engine's resolved arguments (`--dump-config-to` in such
+  a list) is `resolved-config-node0.json`, beside the result files of the
+  cell.
+- The served name (`--served-model-name`) is the model of the plan, the
+  name given with `--model-path` where the option is given. With the
+  weights on a volume (`--model-cache NAME:MOUNT:SUBPATH`) the engine
+  loads them from their path in the volume and serves them under the same
+  name, so the model of the plan is the way to choose the served name, and
+  the plan and its rows carry it.
+- The cap on the new-token samples of a prefill cell
+  (`--prefill-max-new-token-samples`) is the token budget of the cell
+  (`--fpm-max-prefill-isl`, or `--fpm-max-num-batched-tokens` without it;
+  `engine.limits.max_num_batched_tokens` of its request). In a `--smoke`
+  run it is 2. No option sets it to another number. With
+  `--fpm-benchmark-points-file` the points of a prefill cell are those of
+  the file, each within the budget, and no cap applies.
+- A points file (`--benchmark-points-file`) is the file of
+  `--fpm-benchmark-points-file`: the collector reads it where it runs and
+  sends its points in the request of the cell. A file at a path of the
+  image or of a volume is not read.
+
+An entry of `K8sConfig.extra_env` can stand for the variable of its own
+name in the environment of the collector, with the digest of its value in
+the place of the value
+(`value_from_env` and `value_sha256`, the form of the campaign's
+`generator-overrides.json`). Such an entry is a reference, and it holds no
+value when the plan is made. Where the name alone decides, a reference is
+judged with the plan. Where the value decides, it is judged when its cell
+is derived, before the cell is rendered: the cell is refused, or the
+collector logs `cell <cell id>: no effect on this cell: K8sConfig.extra_env
+sets <names>. An SGLang cell reads none of them, and its result names each
+one its pod held.` That line is a warning of the collector's log: under
+`python3 -m collector.fpm_forward` it goes to stderr, and under `collect.py`
+to stdout and to `collector.log`.
+
+The value that the request takes from an entry stands in clear in
+`request.json` and in the request that every result file holds, also where
+the entry is a reference, for example a seed or a cap. In the files under
+`logs/` and in the other files under `raw/` the collector masks the value
+of every entry that `generator-overrides.json` holds as a reference: an
+entry given as a reference, and a literal entry under a name that is no
+public control of the collector, for example a cap, a dataset address or a
+label.
+
+What an entry of `K8sConfig.extra_env` under each of the 37 names does in an
+SGLang cell:
+
+| Entry | In an SGLang cell |
+|---|---|
+| `DYN_BENCH_PREFILL_CONTENT` | `random` and `sharegpt_chain` go into `content.source`, as `seeded_token_ids` and `dataset_text`. An empty value has no effect. Any other value refuses the plan, and so does `random` for a model with expert layers ([MoE cells](#moe-cells)). |
+| `DYN_BENCH_CONTENT_SEED` | The value goes into `content.seed`. An empty value, or one with a character below U+0020 such as a tab or a line break, refuses the plan. |
+| `DYN_BENCH_PREFILL_REAL_SEED`, `DYN_BENCH_KV_WARMUP` | `on`, `1` and `true`, in upper or lower case, go into the request as `real`: `DYN_BENCH_PREFILL_REAL_SEED` into `state.prefill_prefix`, `DYN_BENCH_KV_WARMUP` into `state.decode_context`. Beside `--fpm-state auto` such an entry is not taken and the request keeps `auto`: the option leaves the state to the run, and the archive of a campaign holds an entry for each switch whether or not one was written. `off`, `0` and `false` refuse the plan, because the launcher stages real cached state only; any other value, an empty one included, is refused for every backend. |
+| `DYN_BENCH_KV_WARMUP_DATASET`, `DYN_BENCH_KV_WARMUP_SHA256`, `DYN_BENCH_KV_WARMUP_CACHE_DIR` | In a cell that sends dataset text the values go into `content.dataset.uri`, `.sha256` and `.cache_dir`; [MoE cells](#moe-cells) has the values that refuse the plan. In a cell that sends seeded token ids, and with an empty value, the entry has no effect. |
+| `DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES` | In a formal prefill cell without a points file the value goes into `workload.points.caps.prefill_batch_size_samples` ([Prefill batch sizes](#prefill-batch-sizes)). In every other cell the entry has no effect. |
+| `DYN_DECODE_MAX_KV_READ_TOKEN_SAMPLES`, `DYN_DECODE_MAX_BATCH_SIZE_SAMPLES` | In a formal decode cell without a points file the values go into `workload.points.caps.decode_context_token_samples` and `workload.points.caps.decode_batch_size_samples`. In every other cell the entry has no effect. |
+| `DYN_BENCHMARK_MAX_BATCH_SIZE` | In a decode cell without a points file, formal or smoke, the value goes into `workload.points.caps.decode_max_batch_size`. In every other cell the entry has no effect. |
+| `DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES`, `DYN_PREFILL_MAX_KV_READ_TOKEN_SAMPLES` | No effect in any cell. |
+| `DYN_FPM_WORKER_ID` | The value goes into `run.label`. An empty value refuses the plan. |
+| `DYN_BENCHMARK_MODE`, `DYN_BENCHMARK_POINTS_FILE`, `DYN_BENCHMARK_WARMUP_ITERATIONS`, `DYN_BENCHMARK_OUTPUT_PATH`, `DYN_BENCHMARK_TIMEOUT`, `DYN_FPM_GC_POLICY`, `DYN_FPM_GC_FREEZE_INTERVAL_S`, `DYN_BENCHMARK_TIMING_SOURCE` | No effect, whatever the value. |
+| `DYN_FORWARDPASS_METRIC_PORT` | No effect with a port from 1 through 65535. Any other value refuses the plan. |
+| `DYN_BENCHMARK_RANDOMIZE_KDA_STATE`, `DYN_BENCHMARK_HYBRID_LIVE_STATE` | `1`, `true`, `yes` and `on`, in upper or lower case, refuse the plan. Any other value has no effect. |
+| `DYN_FPM_BENCH_COLLECT_IMBALANCED` | `1`, `true`, `yes` and `on`, in upper or lower case, refuse the plan. `0`, `false`, `no` and `off` have no effect. Any other value refuses the plan. |
+| `DYN_BENCHMARK_COLLECT_IMBALANCED` | Not read beside an entry `DYN_FPM_BENCH_COLLECT_IMBALANCED`. Alone, `1`, `true`, `yes` and `on` refuse the plan, and any other value has no effect. |
+| `DYN_BENCH_POOL_TAG` | An empty value has no effect. Any other value refuses the plan. |
+| `DYN_BENCHMARK_PREFILL_GRANULARITY`, `DYN_BENCHMARK_PREFILL_KV_READ_GRANULARITY`, `DYN_BENCHMARK_PREFILL_BATCH_GRANULARITY`, `DYN_BENCHMARK_DECODE_LENGTH_GRANULARITY`, `DYN_BENCHMARK_DECODE_BATCH_GRANULARITY`, `DYN_BENCH_GIANT_KV_REPEATS`, `DYN_BENCH_GIANT_KV_THRESHOLD`, `DYN_FPM_BENCHMARK_OUTPUT_PATH`, `DYN_BENCHMARK_POWER_WINDOW_S` | Refuse the plan, whatever the value. |
+
+The collector reads a cap as a whole number in every cell whose own
+argument list does not set that cap, also where the entry has no effect in
+that cell. A value that is no whole number, or is below 2 (below 1 for
+`DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES` and `DYN_BENCHMARK_MAX_BATCH_SIZE`),
+therefore refuses every plan that holds such a cell: a plan of both phases,
+for a prefill cap a plan of the decode phase alone, and for a decode cap a
+plan of the prefill phase alone. An option and an entry that give
+one field of the request different values refuse the plan as well
+(`K8sConfig.extra_env sets DYN_BENCH_CONTENT_SEED, and --fpm-content-seed
+gives content.seed of the request another value. Give the setting once.`).
+An entry that switches real cached state on beside `--fpm-state auto` is
+no such pair (the table above).
+A refusal names the place of the entry, its name, the reason and the way
+on: `K8sConfig.extra_env sets DYN_BENCH_POOL_TAG: it is not supported.
+Remove it.`
+
+Three names are not an operator's to set, whatever the value: the launch of
+a cell sets `FPM_DISCOVERY`, `FPM_EXITS_WHEN_DONE` and
+`FPM_RESULT_SCHEMA_VERSION` itself, and the cell would run with the value
+of the launch. An entry of `K8sConfig.extra_env` or of the pod spec under
+one of them refuses the plan when it is made (`K8sConfig.extra_env sets
+FPM_DISCOVERY: the launch of a cell sets this variable itself, and no entry
+changes its value. Remove it.`).
+
+On Slurm a cell inherits the environment of the collector, and an SGLang
+cell reads none of the 37 names. With `--fpm-executor slurm` the plan is
+therefore refused when it is made if that environment holds one of 23 of
+them, also with an empty value: on a formal run, with `--smoke`, with
+`--resume` and with `--plan-only`, and before a folder is written. A
+repeatability run with the Slurm executor is refused the same way before it
+writes anything: it loads the plan of its source and makes none, so it
+holds the names by itself. The refusal names the variable and not its
+value. It reads `the environment of
+the collector sets <NAME>: a cell on Slurm inherits it, and an SGLang cell
+reads no such variable. Unset it before the collector is started;` and ends
+in one of six ways:
+
+| The refusal ends | Names |
+|---|---|
+| `an SGLang cell has no such setting.` | `DYN_BENCHMARK_PREFILL_GRANULARITY`, `DYN_BENCHMARK_PREFILL_KV_READ_GRANULARITY`, `DYN_BENCHMARK_PREFILL_BATCH_GRANULARITY`, `DYN_BENCHMARK_DECODE_LENGTH_GRANULARITY`, `DYN_BENCHMARK_DECODE_BATCH_GRANULARITY`, `DYN_BENCHMARK_COLLECT_IMBALANCED`, `DYN_FPM_BENCH_COLLECT_IMBALANCED`, `DYN_BENCHMARK_RANDOMIZE_KDA_STATE`, `DYN_BENCHMARK_HYBRID_LIVE_STATE`, `DYN_BENCH_POOL_TAG`, `DYN_BENCH_GIANT_KV_REPEATS`, `DYN_BENCH_GIANT_KV_THRESHOLD` |
+| `the cap is given as an entry of K8sConfig.extra_env under the same name.` | `DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES`, `DYN_DECODE_MAX_KV_READ_TOKEN_SAMPLES`, `DYN_DECODE_MAX_BATCH_SIZE_SAMPLES`, `DYN_BENCHMARK_MAX_BATCH_SIZE` |
+| `an entry of K8sConfig.extra_env under the same name has no effect on an SGLang cell.` | `DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES`, `DYN_PREFILL_MAX_KV_READ_TOKEN_SAMPLES` |
+| `the seed is given by --fpm-content-seed or as an entry of K8sConfig.extra_env under the same name.` | `DYN_BENCH_CONTENT_SEED` |
+| `the dataset of a cell that sends dataset text is given by entries of K8sConfig.extra_env under the same names.` | `DYN_BENCH_KV_WARMUP_DATASET`, `DYN_BENCH_KV_WARMUP_SHA256`, `DYN_BENCH_KV_WARMUP_CACHE_DIR` |
+| `the label is given as an entry of K8sConfig.extra_env under the same name.` | `DYN_FPM_WORKER_ID` |
+
+Several names give one sentence each, joined by a blank. The other 14
+names do not refuse the plan: one line on stderr, which begins
+`fpm_forward: no effect on an SGLang cell: the environment of the collector
+sets`, names them. Unset the name in every case. A name that an entry of
+`K8sConfig.extra_env` gives is the entry's, and the environment may then
+hold it. Such an entry is part of the plan hash, so a campaign that was
+started without the entry cannot be resumed with it. The two prefill token
+caps are only to be unset, because an entry under either name has no effect
+on an SGLang cell. The three dataset names are only to be unset where the
+cells of the plan send seeded token ids.
+
+A resume of a campaign of SGLang cells starts no pod for a passed cell and
+reads two things of it again: the files it left, and the entries of
+`K8sConfig.extra_env` under the 37 names.
+
+- **The files.** The resume opens the rank files and the merged file in
+  the pod folder under the cell's `raw/`, and `request.json` and
+  `launch.json` of the cell folder. Files that contradict the cell fail a
+  cell that awaits publication, and `--resume --resume-retry-failed`
+  collects it again. A file that is missing or cannot be read does not
+  fail the cell. The cell stays passed with the record it had, the resume
+  logs `Skipping metadata refresh for passed FPM cell <cell_id>:` with the
+  reason, and no pod is started for the cell, with `--resume-retry-failed`
+  or without. The publication reads the files once more and is refused
+  with the same reason. Put the file back, or collect the campaign again
+  in folders of its own.
+- **A rank file of another shape.** A rank file that does not name the
+  schema `aisim.selfbench.result` and the schema version 4 is not read,
+  and its cell is treated like one with a missing file. The reason begins
+  `<path> is not a result of the self-benchmark contract`. A resume from
+  another source revision than the one of the campaign is refused before
+  that, with `FPM checkpoint does not match the current frozen plan`,
+  because the revision is part of the plan hash; the file is reached where
+  `FPM_COLLECTOR_SOURCE_REVISION` holds the revision at one value. Collect
+  such a campaign again in folders of its own.
+- **The entries.** An entry with a literal value needs no variable, so a
+  resume with the same `--generator-config` file needs none. A reference
+  needs its variable with the original value in every cell whose rule
+  reads the value of the entry, also in a passed cell. Without it the
+  files of a passed cell are checked all the same. Where they are in
+  order, the cell stays passed, its record is not read again, and the
+  resume logs one line for it: `Skipping metadata refresh for passed FPM
+  cell <cell_id>: archived environment <NAME> requires the original value
+  in the caller's environment`. Where they contradict the cell, the cell is
+  failed and the line holds the contradiction; where they cannot be read,
+  the line holds the error of the file. Neither of those two lines names
+  the variable. Before it starts a cell, the collector holds every
+  reference of the campaign against its variable: with a variable missing
+  or changed it ends the run with the same `archived environment` text,
+  and no pod is started.
+
+An SGLang cell runs on one node. A plan with a cell of more GPUs than a node of
+the system holds is refused when it is made (`a cell of more than one node (16
+GPUs on h200_sxm, whose nodes hold 8) is not supported with --backend sglang`),
+and the message names the largest `--fpm-max-gpus`. Where the system file names
+no node size, the cell is refused when it is rendered, before a pod is
+scheduled. The plan is refused as well for a
+KV-cache dtype that SGLang does not take (`int8`), and for a literal entry
+of `K8sConfig.extra_env` that switches `DYN_BENCH_KV_WARMUP` or
+`DYN_BENCH_PREFILL_REAL_SEED` off (the launcher stages real cached state
+only), that sets `DYN_BENCH_PREFILL_CONTENT` to another word than `random`
+and `sharegpt_chain`, or that sets it to `random` for a model with expert
+layers ([MoE cells](#moe-cells)). A state switch given as a reference is
+refused when the inputs are loaded, for every backend (`DYN_BENCH_KV_WARMUP
+must be a literal on/off, 1/0 or true/false string`). A content word given
+as a reference holds no value when the plan is made. A word that the
+launcher does not accept refuses its cell before the cell is rendered. A
+word that the collector takes for no backend ends the run before a cell is
+started (`collection control DYN_BENCH_PREFILL_CONTENT has an unsupported
+content mode`).
+
+The collector derives the settings of an SGLang cell as it derives those of
+a vLLM cell and writes them into the request. Every flag of its argument
+list for the cell has a row in `_COLLECTOR_FLAGS` of `sglang_backend.py`,
+which names the request field the flag sets or says that the request takes
+nothing from it; a flag without a row refuses the cell (`SGLang
+self-benchmark cell refused: the vLLM flag <flag> has no SGLang
+translation`). From the request alone `SglangBackend.render` makes the
+launch of the cell: the launcher's command, which is `--request` with the
+request file, `--` and SGLang's arguments, and a gate without etcd whose
+engine ends by itself (`FPM_DISCOVERY=none` and `FPM_EXITS_WHEN_DONE=1` in
+`fpm_env.sh`). The Generator writes the resource Pod, `fpm_env.sh` and
+`run.sh` for that launch, and `run.sh` holds the command as it is and
+exports no `DYN_*` variable of its own: an entry of `K8sConfig.extra_env`
+under a public control of the collector that the request does not take is
+exported there as it is given. The render writes `request.json` and
+`launch.json` beside them. The cell stages every `runtime/selfbench_*.py`
+file, which are the contract and the modules that every backend of the
+self-benchmark shares, every `runtime/sglbench_*.py` file, which are the
+launcher's own modules and `sglbench_preflight.py`, in the place of
+`preflight.py`, and `request.json`.
 
 `collector-provenance.json` records `runtime.backend` as `sglang` and the
 version of the installed `sglang` distribution as `runtime.backend_version`.
-Validation requires that version to equal the `producer.sglang_version` the
-launcher wrote into every rank artifact. Publication into the packaged data
+Validation requires that version to equal the `engine.version` the
+launcher wrote into every rank file. Publication into the packaged data
 tree refuses a data label that has no measured data there, and the tree holds
 none for SGLang 0.5.22 or 0.5.23, so a formal SGLang table labelled with its
 release needs `--fpm-database-root`.
@@ -706,7 +1163,8 @@ with the graph of 4, which is another time: in the MoE cells collected on
 H200 a batch of one new token took 36 to 48 ms and a batch of four took 5 to
 7 ms. The launcher therefore plans 1 and 2 new tokens per request beside the
 graph sizes (`prefill_new_token_axis` in `runtime/sglbench_grid.py`), and
-the two values do not count against `--prefill-max-new-token-samples`.
+the two values do not count against the cap of that axis
+(`workload.points.caps.prefill_new_token_samples` of the request).
 
 SGLang chooses the graph by the total new tokens of a batch, so a batch of
 two or more requests crosses a graph size at another count per request than
@@ -757,36 +1215,45 @@ item names. The first two are differences from AISim's generated SGLang
 serving deployment, and the last two apply to DEP cells only
 ([DEP cells](#dep-cells)):
 
-- Mixed chunk and the decode graph list (`sglang_fpm_builder.py`). The
+- Mixed chunk and the decode graph list (`sglang_backend.py`,
+  `SglangBackend.render`). The
   generated serving deployment switches mixed chunk on and passes its own
   decode graph list. The launcher refuses mixed chunk and the cell passes no
   graph list, so the table measures SGLang's defaults for both. For the
   decode rows this sets the scope of the table, given at the top of this
-  section: they are those of SGLang's own graph sizes.
-- Context length (`sglang_fpm_builder.py`). `--fpm-max-model-len -1`, the
+  section: they are those of SGLang's own graph sizes. A cell of a plan that
+  measures power passes `--disable-cuda-graph` and runs without graphs.
+- Context length (`sglang_backend.py`, `_context_length`).
+  `--fpm-max-model-len -1`, the
   default, means vLLM's auto-fit. For SGLang no context length is passed and the
   model's own limit applies.
-- Environment (`sglang_fpm_builder.py`). The cell keeps the environment the
+- Environment (`selfbench_host.py`, `render_cell`). The cell keeps the
+  environment the
   Generator renders for the hardware, for example `NCCL_CUMEM_ENABLE=1`. The
   generated serving deployment gets the same variables, so this differs only
   from a plain SGLang start, where SGLang chooses that variable itself.
-- Releases (`planner.py`, `_require_sglang_launcher_inputs`). The launcher
-  accepts two SGLang releases, and neither is the collector's operator pin
-  (`0.5.21` in `framework_manifest.yaml`). The formal FPM path does not consult
-  that pin for any backend.
-- Power (`planner.py`, `_require_sglang_launcher_inputs`). A vLLM plan
-  of Dynamo's worker (`--fpm-vllm-producer dynamo`) measures power by default. SGLang measures it only with
-  `--fpm-measure-power` on the supported 0.5.23 eager TP2/DP1 points.
-- KV cache of a `bfloat16` cell (`sglang_fpm_builder.py`). A cell whose
-  KV-cache dtype is `bfloat16` passes `--kv-cache-dtype auto`, as the
-  generated serving deployment does, where the vLLM render of the same cell
+- Releases (`sglang_backend.py`, `SglangBackend.check_plan_inputs`). The
+  launcher accepts two SGLang releases, and neither is the collector's operator
+  pin (`0.5.21` in `framework_manifest.yaml`). The formal FPM path does not
+  consult that pin for any backend.
+- Power (`sglang_backend.py`, `SglangBackend.check_plan_inputs`). A plan of
+  Dynamo's vLLM worker measures the GPU power of each point by default. An
+  SGLang plan measures it only with `--fpm-measure-power`, for two points of
+  a dense model at TP 2 and DP 1 on SGLang 0.5.23 without CUDA graphs;
+  outside that scope the option is refused.
+- KV cache of a `bfloat16` cell (`runtime/sglbench_rules.py`,
+  `KV_ARGUMENTS`; `sglang_backend.py`, `SglangBackend.render`). A cell
+  whose KV-cache dtype is `bfloat16` passes `--kv-cache-dtype auto`, as the
+  generated serving deployment does, where a vLLM cell with that dtype
   passes `bfloat16`. Its rows carry `bfloat16`. For some checkpoints SGLang
-  makes an FP8 KV cache of `auto`. The pod records the dtype the engine
-  stored, and validation refuses a cell whose label does not stand for it,
-  so such a cell publishes no row.
+  makes an FP8 KV cache of `auto`. The pod holds the dtype the engine
+  stored against the label of the cell and ends the run before the first
+  request is sent when the label does not stand for it, with a failed
+  result, so such a cell publishes no row.
   [KV cache of a bfloat16 cell](#kv-cache-of-a-bfloat16-cell) names the
   checkpoints and says what to do when a cell is refused.
-- Static memory of a DEP prefill cell (`sglang_fpm_builder.py`). The cell
+- Static memory of a DEP prefill cell (`sglang_backend.py`,
+  `SglangBackend.render`). The cell
   writes the chunk size as the token budget times the number of ranks, so
   that each attention-DP rank gets the whole budget, as a vLLM rank does.
   SGLang works out the share of GPU memory for weights and KV pool from the
@@ -810,31 +1277,37 @@ takes the checkpoint's own KV cache for bfloat16. The cell passes
 `--kv-cache-dtype auto`, and every row of it carries `bfloat16` as
 `kv_cache_dtype`. With `auto` SGLang stores the dtype it loads the model
 in, unless one of its own rules puts an FP8 KV cache (`fp8_e4m3`) in its
-place. The pod therefore records what the engine stored, and validation
-holds it against the label of the cell.
+place. The pod therefore records what the engine stored and holds it
+against the label of the cell before it sends the first request, and
+validation holds it again.
 
-The `producer` block of every result file of a run that completed has two
-keys for it:
+The `engine.kv_cache` block of every result file of a run that completed
+has two keys for it, beside the label of the cell (`dtype`):
 
-- `kv_cache_dtype` is the argument after SGLang resolved it: `auto`, or
-  the choice that the command or one of SGLang's overrides named. The
+- `argument` is the argument after SGLang resolved it: `auto`, or the
+  choice that the command or one of SGLang's overrides named. The
   launcher reads it before the engine is built.
-- `kv_cache_stored_dtype` is the dtype the engine built its KV pool with,
-  as the text of a torch dtype, for example `torch.bfloat16` or
+- `stored_dtype` is the dtype the engine built its KV pool with, as the
+  text of a torch dtype, for example `torch.bfloat16` or
   `torch.float8_e4m3fn`. The recorder reads it in every scheduler process,
   from the model runner (`ModelRunner.kv_cache_dtype` in
   `srt/model_executor/model_runner.py`), once the model is loaded. A run
   whose scheduler processes report different dtypes fails in the pod
   (`rejected: scheduler processes disagree on kv_cache_stored_dtype`).
 
-Validation requires the stored dtype to be one the label of the cell stands
-for, in every rank file of every SGLang cell, of a dense and of an MoE model
-(`_validate_sglang_kv_cache_dtype` in `native_artifact.py`):
+The stored dtype must be one the label of the cell stands for, for every
+SGLang cell, of a dense and of an MoE model. The rule is
+`kv_stored_dtype_check` in `runtime/sglbench_rules.py`, and its row in
+`checks` of a result has the name `kv_cache.stored_dtype`. The pod holds
+it once the engine is built, before the first request is sent, and
+validation holds it again in every rank file (`validate_collection` in
+`selfbench_host.py`, through the contract validator of
+`runtime/selfbench_contract.py`):
 
 | KV-cache dtype of the cell | Stored dtype | Resolved argument |
 |---|---|---|
-| `bfloat16` | `torch.bfloat16` | not compared |
-| `fp8` | `torch.float8_e4m3fn` | not compared |
+| `bfloat16` | `torch.bfloat16` | not required |
+| `fp8` | `torch.float8_e4m3fn` | not required |
 | `nvfp4` | `torch.float4_e2m1fn_x2` | `nvfp4` |
 
 A float16 pool is refused for a `bfloat16` cell, although its values are as
@@ -849,10 +1322,12 @@ quantization config declares an NVFP4 KV cache. No plan carries it today.
 Planning refuses such a checkpoint with `unsupported FPM KV-cache dtype
 'nvfp4'`, unless `--fpm-kv-cache-dtypes` names another dtype for its cells,
 and the option cannot name `nvfp4`. No packaged model config declares such
-a cache either. The row of the table is there for a caller that hands the
-validator a cell with that dtype, and for a plan once planning admits it;
-the cell builder passes the dtype to SGLang under that name. For that dtype
-the resolved argument is compared as well. SGLang stores its two 4-bit KV
+a cache either. The rule holds the row of the table all the same, and no
+cell reaches it: the render of a cell, the pod and validation each refuse
+a request with that label (`engine.kv_cache_dtype = nvfp4 is not
+supported: no SGLang cell with an NVFP4 KV cache has run on an engine`).
+For that label the rule requires the resolved argument as well. SGLang
+stores its two 4-bit KV
 caches, `nvfp4` and `fp4_mx_block16`, in the same torch dtype, and the pool
 of a model without MLA attention takes its recipe from the argument
 (`resolve_kv_cache_quant` in
@@ -865,37 +1340,50 @@ builds no engine with it for a model with MLA attention: the argument makes
 cell would measure follows the GPU. At capability 10 prefill reads the
 packed cache as it is, and elsewhere through an FP8 workspace, unless the
 command names `--prefill-kv-cache-dequant-dtype`, which no cell writes. The
-resolved value is in `resolved-config-node0.json` and not in the `producer`
-block.
+resolved value is in `resolved-config-node0.json` and not in a result
+file.
 
-The resolved argument of an `fp8` cell is not compared. SGLang stores
-`torch.float8_e4m3fn` for its argument `mxfp8` as well, which builds
-another pool. No cell asks for that argument and no override of SGLang read
-at either release gives it, so the files of a pod that ran `mxfp8` would
-pass for an `fp8` cell.
+For a `bfloat16` and an `fp8` cell the resolved argument does not decide.
+The rule `kv_cache.argument` holds it against the argument the cell is
+sent with, `auto` or `fp8_e4m3`; where SGLang resolved another one, the
+row in `checks` has the verdict `adjusted` and the run goes on. SGLang
+stores `torch.float8_e4m3fn` for its argument `mxfp8` as well, which
+builds another pool. No cell asks for that argument and no override of
+SGLang read at either release gives it. Validation refuses files whose
+`engine.argv` is not the `engine_argv` of the cell's `launch.json`, so
+the files of a pod that ran `mxfp8` would pass for an `fp8` cell only
+where SGLang itself made `mxfp8` of `fp8_e4m3`.
 
-A file without `kv_cache_stored_dtype`, or with a value that is not text, is
-refused. So is every file of a cell whose KV-cache dtype has no row in the
-table, whatever it records: `int8`, whose cells are already refused when
-they are rendered. The refusal names the label, the stored dtype and the
-resolved argument:
+The pod holds the rule once the engine is built, on the dtype every
+scheduler process reported. A run whose engine stored another dtype than
+the label of its cell stands for ends there, before the first request is
+sent, with the reason `resolved_facts_mismatch`:
 
 ```text
-native SGLang rank artifact did not store the KV cache of its cell: the
-cell's kv_cache_dtype 'bfloat16' stands for producer.kv_cache_stored_dtype
-'torch.bfloat16', found 'torch.float8_e4m3fn' (producer.kv_cache_dtype
-'auto'): <rank file>
+resolved_facts_mismatch: kv_cache.stored_dtype: the label 'bfloat16'
+stands for the stored dtype 'torch.bfloat16'
 ```
 
-The message is one line; it is wrapped here. A cell that is refused in this
-way ran to the end in its pod, because neither the launcher nor the driver
-is told the KV-cache dtype of its cell. It publishes no row.
+The message is one line; it is wrapped here. The launcher prints it after
+`[sglbench] FAILED: `, and every rank file of the run, a failed result,
+holds it in `errors`. The failing row of `checks` in that file holds the
+label as `requested` and the stored dtype as `resolved`, and
+`engine.kv_cache` holds the resolved argument and the stored dtype. No
+merged file is written. The cell fails and publishes no row.
 
-A rank file of a collection made before the two keys existed holds
-neither. A plan made from this source refuses it for its plan hash first,
-because the collector revision is part of the hash. Where
-`FPM_COLLECTOR_SOURCE_REVISION` holds the revision at one value, the file
-reaches this check and is refused for the missing key.
+Validation holds the rule again on the files of a run that completed. A
+result without `engine.kv_cache.stored_dtype`, or with a value there that
+is not text, is refused, and so is a result whose `checks` lack the row
+the rule gives for its `engine` block. A KV-cache dtype without a row in
+the table, `int8`, is refused when the plan is made (`SGLang
+self-benchmark cell refused: --fpm-kv-cache-dtypes int8: SGLang accepts
+auto, fp8_e5m2, fp8_e4m3, mxfp8, bf16, bfloat16, nvfp4, fp4_mx_block16`).
+
+A rank file that is not a result of the self-benchmark contract, as the
+file of a cell that another collector revision collected can be, is not
+read by this check: validation refuses it for its shape, with a text that
+ends `collect the cell again in another output directory`.
+[SGLang cells](#sglang-cells) says what a resume does with such a cell.
 
 What the recorder reads was read in SGLang's source at 0.5.22 and 0.5.23.
 On 2026-11-25 the check ran on H200 GPUs with one dense model
@@ -907,19 +1395,20 @@ with SGLang 0.5.22 a decode cell on one GPU for each of the two. The
 `fp8` cells `torch.float8_e4m3fn` with `fp8_e4m3`, both scheduler processes
 of the cell on two GPUs recorded the same dtype, and all five cells passed.
 The files of each cell, held against every other KV-cache dtype by a call
-of the validator with the label replaced, were refused with a text of this
-check: the one above for the other of `bfloat16` and `fp8`, and the `no
-rule says` text for `int8` and for `nvfp4`, which had no row of the table
-then. The files of the runs are not kept in this repository.
+of the validator with the label replaced, were refused: for the other of
+`bfloat16` and `fp8` with a text that named the label, the stored dtype
+it stands for and the stored dtype found, and with a `no rule says` text
+for `int8` and for `nvfp4`, which had no row of the table then. The files
+of the runs are not kept in this repository.
 
 Not run on an engine: a checkpoint for which SGLang makes an FP8 pool of
 `auto`, the case the check is there for; a model SGLang loads in float16; a
 cell of an MoE plan or under DP attention with the two keys; scheduler
-processes that disagree; a refusal inside a collection; an `nvfp4` cell,
-whose row of the table was read in SGLang's source at both releases. These
-have run in the unit tests only, on typed-in result files and on files the
-launcher writes there against a FAKE of SGLang whose FAKE schedulers hold a
-FAKE dtype.
+processes that disagree; the pod ending a run for its stored dtype; a
+refusal inside a collection; an `nvfp4` cell, whose row of the table was
+read in SGLang's source at both releases. These have run in the unit
+tests only, on typed-in result files and on files the launcher writes
+there against a FAKE of SGLang whose FAKE schedulers hold a FAKE dtype.
 
 SGLang's rules say when a `bfloat16` cell stores FP8 and is refused. They
 were read in SGLang's source at 0.5.22 and 0.5.23, not run:
@@ -936,7 +1425,8 @@ were read in SGLang's source at 0.5.22 and 0.5.23, not run:
   bfloat16, and so does every such model on a GPU below that capability, an
   H200 for one.
 - `DeepseekV4ForCausalLM`, on every NVIDIA GPU
-  (`_deepseek_v4_kv_cache_dtype` in the same file).
+  (`_deepseek_v4_kv_cache_dtype` in the same file). Planning refuses a
+  model whose config names that architecture ([MoE cells](#moe-cells)).
 - At 0.5.23 only: `MuseSparkForConditionalGeneration`
   (`_muse_spark_overrides` in the same file), and a MiniMax-M3 checkpoint
   that declares MXFP8 weights with NVFP4 packed experts. On a Blackwell GPU
@@ -948,7 +1438,10 @@ were read in SGLang's source at 0.5.22 and 0.5.23, not run:
   checkpoint always names FP8 as its KV-cache algorithm, though
   (`srt/layers/quantization/minimax_m3_nvfp4.py`), so by the next rule the
   engine would store FP8 there as well. Which of the two holds on a GPU
-  that is not Blackwell was not run.
+  that is not Blackwell was not run. SGLang applies the MiniMax-M3 rule to
+  the architectures `MiniMaxM3SparseForCausalLM` and
+  `MiniMaxM3SparseForConditionalGeneration`, and planning refuses a model
+  whose config names either ([MoE cells](#moe-cells)).
 - A checkpoint whose quantization config asks for an FP8 KV cache: a
   `kv_cache_quant_algo` of `FP8`, for a ModelOpt checkpoint a
   `kv_cache_scheme` of 8-bit floats
@@ -976,23 +1469,27 @@ AISim itself takes for each checkpoint. No engine ran for it, and whether
 SGLang loads each of these checkpoints was not checked. The configs under
 a rule are of two kinds:
 
-- For most of them AISim takes the checkpoint's KV cache for FP8 as well. A
-  plan without `--fpm-kv-cache-dtypes` then holds `fp8` cells, which pass
+- For most of them AISim takes the checkpoint's KV cache for FP8 as well.
+  These are the DeepSeek V3.2 and V4 configs, the GLM-5 and GLM-5.3-Flash
+  configs that AISim takes for FP8, and the other checkpoints with FP8 or
+  NVFP4 weights whose quantization config names an FP8 KV cache. No SGLang
+  plan is made for those of them that name `DeepseekV4ForCausalLM` or
+  `GlmMoeDsaForCausalLM` or that have an FPM execution identity (DeepSeek
+  V4.1, GLM-5.3-Flash) ([MoE cells](#moe-cells)). For the others a plan
+  without `--fpm-kv-cache-dtypes` holds `fp8` cells, which pass
   `--kv-cache-dtype fp8_e4m3`, so the label is the type SGLang is told to
-  store. These are the DeepSeek V3.2 and V4 configs, the GLM-5 and
-  GLM-5.3-Flash configs that AISim takes for FP8, and the other checkpoints
-  with FP8 or NVFP4 weights whose quantization config names an FP8 KV
-  cache. With `--fpm-kv-cache-dtypes bfloat16` their plans hold `bfloat16`
+  store. With `--fpm-kv-cache-dtypes bfloat16` their plans hold `bfloat16`
   cells, and each such cell that renders and runs stores an FP8 cache
   where its rule gives one, and is refused.
 - For four, AISim takes the KV cache for bfloat16 where SGLang's first rule
   does not: `zai-org/GLM-5`, `zai-org/GLM-5.1`, `zai-org/GLM-5.2` and
-  `zai-org/GLM-5.3-BF16`. Their plans hold `bfloat16` cells without any
-  option, and on a B200-class GPU SGLang would run them with an FP8 cache.
-  Their architecture is `GlmMoeDsaForCausalLM`, whose cells are refused
-  when they are rendered ([MoE cells](#moe-cells)), so none of them
-  reaches the check at these releases. No other packaged config that AISim
-  takes for bfloat16 is under a rule.
+  `zai-org/GLM-5.3-BF16`. AISim takes `bfloat16` as the KV-cache dtype of
+  their cells without any option, and on a B200-class GPU SGLang would run
+  them with an FP8 cache. Their architecture is `GlmMoeDsaForCausalLM`,
+  for which an SGLang plan is refused when it is made
+  ([MoE cells](#moe-cells)), so none of them reaches the check at these
+  releases. No other packaged config that AISim takes for bfloat16 is
+  under a rule.
 
 No packaged config has the Muse Spark architecture, and the packaged
 `nvidia/MiniMax-M3-NVFP4` config does not meet the MiniMax-M3 rule: it
@@ -1020,11 +1517,12 @@ What to do when a cell is refused:
   `bfloat16` both name the `bfloat16` cell, which passes `auto`. So no
   `bfloat16` table can be collected from SGLang for such a checkpoint on
   such a GPU.
-- **Read which rule acted.** The refusal names `producer.kv_cache_dtype`.
-  With `fp8_e4m3` there, one of the first three rules turned the argument
-  when SGLang resolved it. With `auto`, the fourth rule acted: the
-  quantization config of the loaded model asked for FP8. The launcher also
-  writes the resolved arguments to
+- **Read which rule acted.** The failed rank file holds the resolved
+  argument as `engine.kv_cache.argument`, and the row `kv_cache.argument`
+  of its `checks` holds it as `resolved`. With `fp8_e4m3` there, one of
+  the first three rules turned the argument when SGLang resolved it. With
+  `auto`, the fourth rule acted: the quantization config of the loaded
+  model asked for FP8. The launcher also writes the resolved arguments to
   `cells/<cell_id>/raw/<pod>/resolved-config-node0.json` before the engine
   is built; `config.server_args.kv_cache_dtype` there is the same value.
 - **A stored dtype that no row of the table holds**, for example
@@ -1032,17 +1530,12 @@ What to do when a cell is refused:
   cell. No rule read in SGLang's source gives one for the command of a
   cell on an NVIDIA GPU, so this is a finding about the engine: keep the
   files of the cell and do not publish them under another label.
-- **An `nvfp4` cell.** No plan holds one today. The command of such a cell
-  carries `--kv-cache-dtype nvfp4`, so the check wants
-  `torch.float4_e2m1fn_x2` as the stored dtype and `nvfp4` as the resolved
-  argument. A refusal that names another resolved argument, for example
-  `fp4_mx_block16`, says that another command reached the pod or that
-  SGLang's resolution changed the argument. Either is a finding: keep the
-  files of the cell and do not publish them under another label. On a GPU
-  where SGLang does not take the argument the cell ends in the pod with
-  the launcher's rejection, which quotes SGLang's message, and for a model
-  with MLA attention the engine build fails. Neither publishes a row, and
-  neither is a finding.
+- **An `nvfp4` cell.** No plan holds one, and a request with that label is
+  refused by the render of a cell, by the pod before SGLang resolves its
+  arguments, and by validation (`engine.kv_cache_dtype = nvfp4 is not
+  supported: no SGLang cell with an NVFP4 KV cache has run on an engine`).
+  The rule wants `torch.float4_e2m1fn_x2` as the stored dtype and `nvfp4`
+  as the resolved argument of such a cell, and no run reaches it.
 
 Two cases are outside the check. For DeepSeek V4, SGLang has a unified KV
 pool whose dtype does not follow `--kv-cache-dtype` in either direction
@@ -1059,19 +1552,27 @@ releases. Both variables take effect on an AMD GPU only
 `kernels/ops/attention/dsv4/unified_kv_kernels/env_gate.py` at 0.5.22 and
 in `srt/layers/attention/dsv4/unified_kv_gate.py` at 0.5.23), where the
 launcher refuses to run. No cell passes `bfloat16`: a cell of a plan
-passes `auto` or `fp8_e4m3`. And the cells of DeepSeek V4 are refused today,
-some when they are rendered and the others in the pod as hybrid models
-([MoE cells](#moe-cells)). This was read in the source at both releases,
-not run. A change that admits such a pool has to refuse both variables or
-record the dtype of that pool.
+passes `auto` or `fp8_e4m3`. And planning refuses a model whose config
+names `DeepseekV4ForCausalLM`, and no plan is made for a DeepSeek V4.1
+model, which has an execution identity and which SGLang runs under that
+name ([MoE cells](#moe-cells)). SGLang takes two other names for DeepSeek
+V4, `DeepseekV4ForCausalLMNextN` and `DeepseekV4ForCausalLMDSpark`, which
+it gives the draft model of a DeepSeek V4 checkpoint. A model whose config
+names one of them is planned. Both names are in SGLang's set of hybrid
+sliding-window architectures, so the launcher refuses such a model in the
+pod if SGLang builds an engine for it. This was read in the source at both
+releases, not run. A change that admits such a pool has to refuse both
+variables or record the dtype of that pool.
 
 The second case is at 0.5.23 only. For a MiniMax-M3 checkpoint with NVFP4
 packed experts on a Blackwell GPU, the pool packs its keys and values as
 NVFP4 (`MiniMaxM3Nvfp4KVPool` in `srt/mem_cache/minimax_m3_nvfp4_pool.py`),
 while the argument must be `fp8_e4m3` and the model runner holds the FP8
 dtype. An `fp8` cell of such a checkpoint would therefore pass over an NVFP4
-pool. No cell reaches it: the cells of MiniMax-M3 are refused when they are
-rendered ([MoE cells](#moe-cells)), and the packaged config does not meet
+pool. No cell reaches it: planning refuses a model whose config names
+`MiniMaxM3SparseForConditionalGeneration` or `MiniMaxM3SparseForCausalLM`,
+the two architectures SGLang builds that pool for
+([MoE cells](#moe-cells)), and the packaged config does not meet
 SGLang's rule for such a checkpoint. This was read in the source, not run. A
 change that admits those cells has to record the class of the pool or refuse
 that quantization.
@@ -1122,9 +1623,9 @@ python3 -m collector.fpm_forward \
   --plan-only
 ```
 
-The vLLM render of a TEP or a DEP cell carries the switch
-`--enable-expert-parallel`. The cell builder writes it as `--ep-size` with the
-value it wrote for `--tp-size`, right after that flag. For a TEP cell that is
+The render of a TEP or a DEP cell (`SglangBackend.render`) writes `--ep-size`
+right after `--tp-size`, with the same value: the expert-parallel size of the
+cell, `target.layout.moe_ep` of its `request.json`. For a TEP cell that is
 the tensor-parallel size; for a DEP cell it is the number of data-parallel
 ranks ([DEP cells](#dep-cells)). This is the size AISim's generated SGLang
 serving deployment passes under SGLang's alias `--expert-parallel-size`. A
@@ -1132,39 +1633,95 @@ one-GPU cell and a pure TP cell get no `--ep-size`. SGLang's expert-parallel
 size is then its default of 1, and SGLang gives every tensor-parallel rank a
 slice of every expert: the command of a pure TP cell of N GPUs is `--tp-size
 N` alone. AISim's generated SGLang serving deployment asks for the same
-layout with `--tensor-parallel-size N --expert-parallel-size 1`. No other MoE
-flag has a translation. The
+layout with `--tensor-parallel-size N --expert-parallel-size 1`. The render
+writes no other MoE flag. The
 launcher then checks what SGLang resolved. It requires an expert-parallel size
 of 1 or of SGLang's `tp_size`, a `moe_dp_size` of 1, no all-to-all backend
 (`moe_a2a_backend` is `none`), no separate TP size for the dense MLP layers
 (`moe_dense_tp_size`), no EPLB and no redundant experts, and it refuses an
-expert-parallel size above 1 for a model without expert layers. The launcher
-is not told which layout its cell is: a size of 1 and a size of `tp_size` both
-pass, and validation holds the recorded size against the cell (below). A
+expert-parallel size above 1 for a model without expert layers. The request
+names the layout of the cell (`target.layout`), and the launcher holds the
+sizes SGLang resolved against it before the engine is built: a command whose
+`--ep-size` is that of the other layout ends the run with status 64 (below). A
 layout with both expert sizes above 1, DP attention in any layout other
-than DEP, elastic EP, a model with hybrid sliding-window or state-space layers
-and a model with an FPM execution identity stay refused, each at its own step:
+than DEP, elastic EP, a model with hybrid sliding-window or state-space
+layers, a model with an FPM execution identity and a model of the six
+architectures named below are refused, each at the step the list gives:
 
 - Planning refuses an execution identity and every topology that is none of
   the four kinds of cell, for example tensor parallelism inside a
   data-parallel rank, or an MoE tensor-parallel size and an expert-parallel
   size that are both above 1. The message names the topology.
-- A cell whose vLLM command holds a flag without a translation is planned and
-  refused when it is rendered, before a pod is scheduled. The cells of a
-  `GlmMoeDsaForCausalLM` model are refused in this way (`--trust-remote-code`
-  and `--reasoning-parser`), and so are those of some other packaged MoE
-  models: some DeepSeek V4 checkpoints (`--trust-remote-code`) and MiniMax-M3
-  (`--block-size`).
+- A `GlmMoeDsaForCausalLM` model is refused when the plan is made: the
+  collector starts a cell of that model with the vLLM flags
+  `--trust-remote-code` and `--reasoning-parser`, and an SGLang cell has no
+  translation for them. Any other flag without a translation that the
+  collector or a backend policy adds to the argument list of a cell refuses
+  that cell when its request is built, before a pod is scheduled; for
+  `--kernel-config` the text is `SGLang self-benchmark cell refused: the vLLM
+  flag --kernel-config has no SGLang translation`.
+- Planning refuses a model under five more architecture names. Each reason
+  below is from SGLang's source at 0.5.22 and 0.5.23, which was read; no
+  cell of these architectures ran. `DeepseekV4ForCausalLM` is in SGLang's
+  set of hybrid sliding-window architectures, and the launcher refuses a
+  hybrid model in the pod (below). For
+  `MiniMaxM3SparseForConditionalGeneration` and `MiniMaxM3SparseForCausalLM`
+  SGLang builds a KV pool of a class of its own, whose sparse index takes
+  its dtype by a rule of its own and which at 0.5.23 can be the NVFP4 pool
+  of the second case outside the check of the stored dtype (above). The
+  launcher holds one dtype against the label of a cell, the one the model
+  runner holds, so that check cannot hold such a pool to the label.
+  `MiniMaxM3VLForConditionalGeneration` and `MiniMaxM3ForCausalLM` are
+  names that the Generator's facts and the packaged config of
+  `MiniMaxAI/MiniMax-M3` give MiniMax-M3, and SGLang has no model class of
+  either: under such a name it falls back to a class of the `transformers`
+  package or fails to load the model. A model under another name that
+  SGLang has no class for is planned. A name is looked for in every entry
+  of the `architectures` list at the top of the model config the plan
+  resolved, the list SGLang reads in a checkpoint's config, and then in the
+  architecture the plan records: the first one the nested text decoder
+  names where it names one, else the first entry of the list at the top,
+  else the `architecture` key of the config or `--model-architecture`. The
+  message starts with
+  `SGLang FPM collection does not support the architecture`, names the
+  architecture and gives the reason, and then says
+  `Support for this model in SGLang FPM collection is planned as separate
+  work.` For `DeepseekV4ForCausalLM` it ends with one more sentence,
+  `The vLLM backend plans this architecture (--backend vllm).` That
+  sentence is about the plan: a vLLM plan of such a model is made and its
+  cells are rendered; that a cell of the plan passes was not checked.
+  The engine arguments that the Generator's facts hold for DeepSeek V4
+  reach a vLLM cell when the model path of the plan matches
+  `deepseek-ai/DeepSeek-V4-*` or `sgl-project/DeepSeek-V4-*`. A cell of
+  Dynamo's vLLM worker also gets none where the weights are read from a path in a
+  volume (`--model-cache NAME:MOUNT:SUBPATH`). The message of a MiniMax-M3 name
+  has no such sentence: under `MiniMaxM3SparseForCausalLM` and
+  `MiniMaxM3VLForConditionalGeneration` the vLLM plan is that of a generic
+  MoE model and not of MiniMax-M3. The five are names of DeepSeek V4 and
+  MiniMax-M3. The Generator's facts hold engine arguments for the vLLM
+  worker of three models, these two and DeepSeek V4.1, and no architecture
+  the facts list for one of them gets an SGLang plan; no plan is made for
+  DeepSeek V4.1, which has an execution identity. The five are not a list
+  of what the launcher cannot measure: a hybrid model under any other name
+  is planned, unless it has an execution identity, and refused in the pod
+  (below).
 - The launcher refuses elastic EP, and DP attention in any layout other than
   the DEP layout, in the pod, when it checks what SGLang resolved, before the
   engine is built.
-- A hybrid model is planned and rendered. The launcher refuses it in the pod
-  only after the engine is built, because SGLang decides by its own lists of
-  architectures, which planning does not read. By those lists about half of
-  the packaged MoE models that plan and render are hybrid at both releases,
-  among them Qwen3.5, Nemotron 3, Kimi K3, Llama 4, Gemma 4, DeepSeek V4,
-  MiMo-V2 and gpt-oss. Try one cell with `--smoke --limit 1` before a
-  campaign.
+- A hybrid model that planning does not refuse is planned and rendered.
+  Planning refuses `DeepseekV4ForCausalLM` by name (above), and DeepSeek
+  V4.1 and GLM-5.3-Flash for their execution identity. The launcher refuses
+  any other hybrid model in the pod only after the engine is built, because
+  SGLang decides it there: sliding-window layers by its own set of
+  architecture names and, for some names of the set and for every name
+  outside it, by the config of the model, and state-space layers by the
+  class of that config and, for some classes, by fields of it. Planning
+  holds one name of that set. By those rules about half of the packaged
+  MoE configs that plan and render are hybrid at both releases, among them
+  the configs of Llama 4, Gemma 4, MiMo-V2 and gpt-oss by a name of the
+  set, and those of Qwen3.5, Nemotron 3 and Kimi K3 by their class, which
+  SGLang takes for a model with state-space layers. Try one cell with
+  `--smoke --limit 1` before a campaign.
 - A TEP or a DEP cell whose GPU count does not divide the model's number of
   experts is planned and rendered and passes the launcher's checks. SGLang
   then stops while it builds the engine, at an assertion of its MoE layer on
@@ -1204,26 +1761,49 @@ token of the launcher's choosing. This was added on 2026-11-30 and has run
 in the unit tests only; every MoE cell named in this file sent an id of the
 launcher's choosing as that token.
 
-The collector validates the [prompt content](#prompt-content) when it renders
-an SGLang cell. Accepted values are case-sensitive. The launcher makes the
-same test in the pod and exits with
-status 64. Only that test catches `random` for a model that the plan does not
-take for an MoE model and the launcher does: the launcher counts a truthy
-value of any of six expert keys of the model config (`EXPERT_KEYS` in
-`runtime/sglbench_compat.py`), the plan only an expert count above 1. When
-invoked directly, the launcher also checks a value supplied outside a
-collection's inputs, for example by its image. A collector cell instead
-clears inherited content selection before applying the plan's exports.
-Three more variables name the dataset. They have the meaning they have in
-Dynamo's vLLM self-benchmark, with
-two differences: an empty value counts as unset, and the hash of a local path
-is compared too.
+The request of a cell names its content (`content.source`). `--fpm-content`
+sets it, and so does an entry `DYN_BENCH_PREFILL_CONTENT` of
+`K8sConfig.extra_env`:
 
-| Variable | Meaning | When unset |
+| `--fpm-content` | Value of the entry | Content |
 |---|---|---|
-| `DYN_BENCH_KV_WARMUP_DATASET` | A URL (`http://` or `https://`), or the path of a file in the pod. A URL is fetched whole, and is printed and recorded in the result files without its query string. | The file `ShareGPT_V3_unfiltered_cleaned_split.json` of the Hugging Face dataset `anon8231489123/ShareGPT_Vicuna_unfiltered`, the default of Dynamo's vLLM self-benchmark. |
-| `DYN_BENCH_KV_WARMUP_CACHE_DIR` | The folder where a URL's file is looked for under its own name, and where it is downloaded when it is not there. | `fpm_datasets` beside the folder `HF_HOME` names, or `/tmp/fpm_datasets` when `HF_HOME` is unset too. |
-| `DYN_BENCH_KV_WARMUP_SHA256` | The SHA-256 the file must have, whether it was downloaded, found in the cache folder or given as a path. | The pinned hash of the default file when the dataset is the default URL. For any other dataset nothing is compared. |
+| `auto`, or not given | no entry, or an empty value | Dataset text for a model with expert layers, seeded token ids for any other model. |
+| `seeded_token_ids` | `random` | Seeded token ids. The plan is refused for a model with expert layers. |
+| `dataset_text` | `sharegpt_chain` | Dataset text for any model. Set it to collect a dense model with text, for example to try the text path on a small model. |
+
+Any other value of the entry refuses the plan when it is made, `sharegpt` and
+another spelling of the two words included, and so does `random` for a model
+with expert layers. An entry given as a reference is judged when its cell is
+derived ([SGLang cells](#sglang-cells)). An empty value
+has no effect: the plan names the entry on stderr, in the line that begins
+`fpm_forward: no effect on an SGLang cell:`. `--fpm-content` and an entry
+that ask for different contents refuse the plan; give the setting once. For
+this test the plan uses the launcher's rule: a model has expert layers when
+one of six keys of its config holds a value other than zero, null or empty
+(`EXPERT_KEYS` in `runtime/sglbench_compat.py`). The launcher runs the rule
+once more on the model config in the pod. When it finds expert layers there
+and the request asks for seeded token ids, it ends the run before the engine
+is built and exits with status 64. No line of the cell's `run.sh` sets or
+clears `DYN_BENCH_PREFILL_CONTENT`, and the launcher does not read it.
+
+Three more entries of `K8sConfig.extra_env` name the dataset of a cell that
+sends dataset text. Their values go into the request of the cell
+(`content.dataset.uri`, `.sha256` and `.cache_dir`), where they stand in
+clear, and no variable of the pod carries them. They have the meaning they
+have in Dynamo's vLLM self-benchmark, with two differences: an empty value
+counts as unset, and the hash of a local path is compared too.
+
+| Entry | Meaning | When unset |
+|---|---|---|
+| `DYN_BENCH_KV_WARMUP_DATASET` | A URL (`http://` or `https://`), which is fetched whole, or the path of a file in the pod. A value that begins with another scheme is read as a path. A value with a scheme that carries a query string, or user information before the host, refuses the plan: the request of every cell would hold it in clear. A value that starts with white space refuses the plan as well, whatever follows it. The launcher in the pod holds the request it reads to the same rule and writes no file for such an address. | The file `ShareGPT_V3_unfiltered_cleaned_split.json` of the Hugging Face dataset `anon8231489123/ShareGPT_Vicuna_unfiltered`, the default of Dynamo's vLLM self-benchmark. |
+| `DYN_BENCH_KV_WARMUP_CACHE_DIR` | The folder where a URL's file is looked for under its own name, and where it is downloaded when it is not there. | `fpm_datasets` beside the folder `HF_HOME` names, when the launcher can make and write it; else a fresh private folder `fpm_datasets.<random>` under the folder `TMPDIR` names, or under `/tmp`. `/tmp/fpm_datasets` when `HF_HOME` is unset too. |
+| `DYN_BENCH_KV_WARMUP_SHA256` | The SHA-256 the file must have, whether it was downloaded, found in the cache folder or given as a path, as 64 hexadecimal digits in lower case. A value of another form refuses the plan. | The pinned hash of the default file when the dataset is the default URL. For any other dataset nothing is compared. |
+
+A value of one of the three that holds a NUL character refuses the plan as
+well. These refusals hold for a plan whose cells send dataset text. In a cell
+that sends seeded token ids the three entries have no effect and their values
+are not read: the plan names them on stderr, in the line that begins
+`fpm_forward: no effect on an SGLang cell:`.
 
 A pod without access to the internet cannot download the file. Put it into the
 cache folder under its own name, or give its path as the dataset. Either goes
@@ -1237,21 +1817,24 @@ K8sConfig:
 ```
 
 Name the cache folder in this way whenever the pod cannot write `fpm_datasets`
-beside `HF_HOME`, for example on a read-only model volume: Generator's
-`run.sh` then points the variable at a new, empty scratch folder unless the
-variable is already set ([A shared model-cache volume](#a-shared-model-cache-volume)).
+beside `HF_HOME`, for example on a read-only model volume. The `run.sh` of an
+SGLang cell sets no cache folder: the launcher chooses it, and without the
+entry it then takes a fresh private folder, which holds no file, so the
+dataset is downloaded in every pod
+([A shared model-cache volume](#a-shared-model-cache-volume)).
 Give a dataset other than the default together with its hash. Without
 `DYN_BENCH_KV_WARMUP_SHA256` the launcher records the hash of the file it read
 and compares it with nothing.
 
 A text run never falls back to seeded token ids. When it cannot get its text,
-the launcher writes a failed artifact, exits with status 65, and the cell
-fails with one of four reasons, which are the names of Dynamo's vLLM
-self-benchmark:
+the launcher writes a failed result, exits with status 65, and the cell fails
+with one of five reasons. Four are the names of Dynamo's vLLM self-benchmark,
+and `dataset_digest_mismatch` is a reason of the self-benchmark contract:
 
 | Reason | What happened |
 |---|---|
-| `dataset_unavailable` | The file is missing, cannot be downloaded, cannot be read or parsed, or does not have the expected hash. |
+| `dataset_unavailable` | The file is missing, cannot be downloaded, or cannot be read or parsed. |
+| `dataset_digest_mismatch` | The file that was given as a path, found in the cache folder or downloaded does not have the expected hash. A file in the cache folder with another hash is neither deleted nor downloaded again. |
 | `dataset_empty` | The dataset holds no conversation the launcher can use. |
 | `tokenizer_unavailable` | The engine's tokenizer could not turn the text into token ids. |
 | `content_too_shallow` | The text pool holds too few tokens for the longest prompt of the grid, or a prompt used up the pool. |
@@ -1265,84 +1848,96 @@ self-benchmark does. That includes the id of a special token, which a
 tokenizer returns for text that holds the written form of that token. The
 pool leaves out only an id the model does not count, one at or above the
 vocabulary size of its config, and counts what it left out
-(`dropped_tokens` in `producer.content.pool`). That count is 0 unless the
+(`dropped_tokens` in `engine.native.content.pool`). That count is 0 unless the
 tokenizer holds ids the model does not have. `dropped_conversations` counts
 the conversations of which no id was kept: those made only of such ids, and
 one for which the tokenizer returned no id at all. The token ids the
 launcher makes up itself, the first token of each prompt part and the seeded
-ids of a run without text, stay ordinary ids (`producer.content.token_range`).
+ids of a run without text, stay ordinary ids (`protocol.content.token_range`).
 
-The result file says what was sent. Its `producer.content` block holds the
-content source, the dataset record and the record of the text pool: its four
-counts and `id_range`, the range of token ids the pool keeps, written as
-`[low, high]` for the ids from `low` up to and not including `high`, as
-`token_range` is. That range holds `token_range` and is wider when the model
-counts ids outside `token_range`.
-The `kvwarm` block of a decode artifact names the dataset with the four keys
-Dynamo writes (`path`, `sha256`, `collection_pool`, `conversations`). The
-checkpoint keeps that block as `native_kvwarm` in the record of a decode cell.
+The result file says what was sent. Its `protocol.content` block holds the
+content source (`seeded_token_ids` or `dataset_text`), the content seed,
+`token_range` and, for a text run, the dataset record: the four keys Dynamo
+writes (`path`, `sha256`, `collection_pool`, `conversations`) and `url`,
+`downloaded` and `cache_dir`. The record of the text pool is
+`engine.native.content.pool`: its four counts and `id_range`, the range of
+token ids the pool keeps, written as `[low, high]` for the ids from `low` up
+to and not including `high`, as `token_range` is. That range holds
+`token_range` and is wider when the model counts ids outside `token_range`.
+The checkpoint keeps the dataset record of a decode cell that sent dataset
+text as `dataset` under `native_kvwarm` in the record of the cell.
 The published rows have no column for the content: `kv_seed_regime` says how
 the cached state was produced, not which tokens it holds. The rows of a TEP
 cell carry `parallel_strategy: tep` and the cell's `moe_ep`; those of a pure
 TP cell carry `parallel_strategy: pure_tp`, the cell's `moe_tp` and a `moe_ep`
 of 1; those of a DEP cell are described under [DEP cells](#dep-cells).
 
-The rows take those labels from the plan, so for a cell of an MoE plan
-validation holds what the pod recorded against the cell:
-`producer.content.source` must be `dataset_text_chains`, and the three sizes
-SGLang resolved must be the ones of the cell. SGLang's `tp_size` counts every
-rank of the engine, so `producer.tp_size` must be the cell's `tp` times its
-`dp`, `producer.moe.ep_size` its `moe_ep`, and `producer.attn_dp_size` its
-`dp`. Each size must be there as an integer. A producer block without
-`attn_dp_size` is refused in every cell: the launcher writes the key into
-every result file of a run that completed, with 1 for a cell without DP
-attention. It wrote no such key before it could run DP attention; a result
-file of that time belongs to a plan of that source revision and is refused
-under a plan made now for its plan hash, before this comparison. Where
-`FPM_COLLECTOR_SOURCE_REVISION` holds the revision at one value, such a
-file gets past the plan hash. It holds no `kv_cache_stored_dtype` either, so
-the KV-cache comparison, which is made first, refuses it
-([KV cache of a bfloat16 cell](#kv-cache-of-a-bfloat16-cell)).
-For a pure TP cell of N GPUs the three sizes are N, 1 and 1, and for
-its TEP cell N, N and 1: the expert-parallel size is all that tells a result
-of the one from a result of the other. Two kinds of run
-complete in the pod and are refused by this comparison. A
+The rows take those labels from the plan, so the result of a cell is held
+against the cell twice: in the pod, before the engine is built, and on the
+collector host, when the result files are validated. The request of a cell
+names its layout (`target.layout`) and whether the model has expert layers
+(`target.model.has_expert_layers`), and the launcher holds the three sizes
+SGLang resolved against them. SGLang's `tp_size` counts every rank of the
+engine, so for a model with expert layers `engine.native.tp_size` must be the
+cell's `tp` times its `dp`, `engine.native.moe.ep_size` its `moe_ep`, and
+`engine.native.attn_dp_size` its `dp`, which is 1 for a cell without DP
+attention. Each size must be there as an integer. For a pure TP cell of N
+GPUs the three sizes are N, 1 and 1, and for its TEP cell N, N and 1: the
+expert-parallel size is all that tells a run of the one from a run of the
+other. A run whose sizes are not those of its cell ends before the engine is
+built, with a failed result and status 64: the command of a TEP cell that
+reaches the pod without `--ep-size`, that of a pure TP cell with it, and a
 pod whose launcher finds no expert key in the model config (`EXPERT_KEYS`)
-sends seeded token ids unless `sharegpt_chain` is set, and records no
-`producer.moe` block. A
-command whose `--ep-size` does not fit its cell runs the other layout, which
-the launcher accepts without DP attention: the command of a TEP cell that
-reaches the pod without the flag, or that of a pure TP cell with it. The cell
-fails with `native SGLang rank artifact of a MoE plan did not send dataset
-text` or `... did not run the layout of its cell`. The comparison is made
-when a cell has run, when a resume looks at the files of a cell again, and
-when rows are built.
+for a cell of a model with expert layers. The row `layout` or
+`model.has_expert_layers` of `checks[]` in the result says what differed, for
+a TEP cell of two GPUs without the flag `ep_size must be 2, SGLang resolved
+1`.
 
-The plan of a dense model makes a comparison of its own at the same three
-moments, of the layout alone. Its cells are tensor-parallel cells with one
-data-parallel rank, and the launcher is not told the tensor-parallel size of
-its cell: a command that reaches the pod with another `--tp-size`, or without
-one, runs to the end. So `producer.tp_size` must be the cell's `tp` and
-`producer.attn_dp_size` must be 1, each as an integer. `producer.moe` must be
-`null`, which the launcher writes when it finds no expert key in the model
-config, or a block whose `ep_size` is the integer 1. The launcher finds
-expert layers when one of six config keys (`EXPERT_KEYS`) holds a value other
-than zero, null or empty, where the plan wants a count above 1 in one of
-three of them, so the launcher can find expert layers in a model the plan
-takes for dense. It then records a `producer.moe` block and accepts an
-`--ep-size` equal to the tensor-parallel size, which is the TEP layout: that
-result is refused. With an `ep_size` of 1 every rank holds a slice of every
-expert, which is the tensor parallelism of the cell, and the result is
-accepted. A producer block without one of the three keys is refused, as the
-launcher writes them into every result file of a run that completed. The cell
-fails with `native SGLang rank artifact of a dense plan did not run the
-layout of its cell`. The content source is not compared. On 2026-11-25 this
-comparison accepted the files of five smoke cells of `Qwen/Qwen3-0.6B` on
-H200 GPUs: with SGLang 0.5.23 two prefill cells on one GPU and one at a
-tensor-parallel size of 2, and with SGLang 0.5.22 two decode cells on one
-GPU. Called by hand on those files, it refused the files of the one-GPU
-cell for the cell of two GPUs and the reverse. A `producer.moe` block under
-this comparison and a refusal inside a collection have run in the unit tests
+The host runs the same rules over every result file of the cell. It also
+holds the request that each file echoes against `request.json` of the cell
+folder, and the layout of that request against the cell. For a model with
+expert layers `protocol.content.source` must be `dataset_text`: a result that
+is not a failed one and names another source is refused with `native SGLang
+rank artifact of a MoE plan did not send dataset text: expected
+protocol.content.source 'dataset_text', found 'seeded_token_ids'`. A file
+that is not a result of the schema `aisim.selfbench.result`, version 4, is
+not read: its refusal says that the file `is not a result of the
+self-benchmark contract` and asks to collect the cell again in another output
+directory. A cell is validated when it has run, when a resume looks at its
+files again, and when rows are built.
+
+A cell of a dense model is held in the same way and at the same moments, by
+the rule for a model without expert layers. Its cells are tensor-parallel
+cells with one data-parallel rank: `engine.native.tp_size` must be the cell's
+`tp` and `engine.native.attn_dp_size` must be 1, each as an integer, and
+`engine.native.moe` must be `null`, which the launcher writes when it finds no
+expert key in the model config, or a block whose `ep_size` is the integer 1.
+A command that reaches the pod with another `--tp-size`, or without one in a
+cell of more than one GPU, ends
+the run before the engine is built, with status 64. The content source of
+such a cell is not compared.
+
+The request of a cell says that the model has expert layers when one of six
+config keys (`EXPERT_KEYS`) holds a value other than zero, null or empty,
+where the planner wants a count above 1 in one of three of them. A model can
+therefore be planned as a dense one and have expert layers in its request.
+Its cells are tensor-parallel cells whose `ep_size` must be 1, with which
+every rank holds a slice of every expert, and they send dataset text, which
+the host holds as for an MoE plan. The launcher can also find expert layers
+that the request does not name, by a value that the configuration class of
+the model supplies and its `config.json` does not hold. The row
+`model.has_expert_layers` of `checks[]` then has the verdict `adjusted`, and
+the same holds: an `ep_size` of 1 passes, an `--ep-size` equal to the
+tensor-parallel size, which is the TEP layout, ends the run, and so does a
+request for seeded token ids.
+
+On 2026-11-25 the host's comparison of the layout accepted the files of five
+smoke cells of `Qwen/Qwen3-0.6B` on H200 GPUs: with SGLang 0.5.23 two prefill
+cells on one GPU and one at a tensor-parallel size of 2, and with SGLang
+0.5.22 two decode cells on one GPU. Called by hand on those files, it refused
+the files of the one-GPU cell for the cell of two GPUs and the reverse. A
+`moe` block under it and a refusal inside a collection have run in the unit
+tests
 only: on result files that were typed in, and on the files the launcher
 writes when the tests put a stand-in in the place of SGLang. A
 tensor-parallel size above 2 has run neither on an engine nor in the unit
@@ -1358,16 +1953,20 @@ of a dense model into a root of its own.
 
 Rows depend only on the pin and the plan, never on environment variables. The
 default dataset and its hash are constants of the launcher's code, so they are
-part of the pin, as is the scratch folder `run.sh` chooses by itself. Every
-other dataset, cache folder, hash or content value must be given through
-`K8sConfig.extra_env`: the plan hash covers that input, so a changed value is a
-new campaign. A variable set in the image or in any other way is outside the
-plan. The SGLang cell's `run.sh` clears an inherited
-`DYN_BENCH_PREFILL_CONTENT` before applying the plan's environment exports.
-Without a declared content value the launcher therefore uses automatic
-selection: seeded token ids for a dense model and dataset text for a model
-with expert layers. An explicit content value in `K8sConfig.extra_env` is
-preserved.
+part of the pin, as is the rule by which the launcher chooses the cache folder
+of a request that names none. Every other dataset, cache folder, hash, content
+seed or content value is given through `K8sConfig.extra_env`, or the content
+and its seed by `--fpm-content` and `--fpm-content-seed`: the plan hash covers
+these inputs, so a changed value is another campaign. The values go into the
+request of each cell, and the launcher reads none of the variables. A variable
+under one of these names in the pod spec
+(`K8sConfig.worker_extra_pod_spec.mainContainer.env`) refuses the plan. One
+that the image sets decides nothing in an SGLang cell: no line of the cell's
+`run.sh` sets or clears it, and the launcher records its name in
+`environment.retired_set` of the result and reads no value. Without a content
+value in the plan the request leaves the content to the launcher (`auto`):
+seeded token ids for a dense model and dataset text for a model with expert
+layers.
 
 The unit tests cover this path without a GPU: the plan, the command of each
 cell, and the validation and publication of result files whose times were
@@ -1527,8 +2126,10 @@ What a refused cell looks like. Each line says what it rests on.
   hand in a pod of the same image and GPU count, `python3 -m
   sglang.launch_server` with the cell's `--model-path` and `--tp-size`, and
   read its stderr. That stays the way for a cell collected before the
-  change. The launcher command of the cell's `run.sh` needs the staged
-  `runtime/sglbench_*.py` files, which are gone with the cell's pod.
+  change. The launcher command of the cell's `run.sh` needs the files the
+  cell staged in its pod, which are gone with the pod:
+  the `selfbench_*.py` and the `sglbench_*.py` files of `runtime/`, and the
+  cell's `request.json`.
 - The cell was not run again and its pod was deleted. The campaign that ran
   held one cell, so this was read and not run: the other cells of a
   campaign still run. Unless the campaign was started with
@@ -1569,6 +2170,8 @@ Ways around it:
   options, the same source revision (uncommitted changes to tracked files
   count), the checkpoint folder and the artifact folder. Without the
   checkpoint file `--resume` starts a new campaign and runs every cell.
+  [SGLang cells](#sglang-cells) says what a resume reads of a passed
+  SGLang cell and which variables it needs.
 
 A filter makes another plan with another hash. A failed campaign cannot be
 resumed with a filter added, and a new campaign measures every cell again.
@@ -1604,30 +2207,32 @@ every other topology with more than one data-parallel rank and names it in
 the message; tensor parallelism inside a data-parallel rank is not built. A
 dense model has no such cell.
 
-The vLLM render of the cell carries `--tensor-parallel-size 1
---data-parallel-size D --enable-expert-parallel --data-parallel-backend mp`.
-SGLang's `tp_size` counts every rank of the engine, so the cell builder
-writes, for a tensor-parallel size T and a data-parallel size D:
+The request of the cell holds the layout of the plan as `target.layout.tp`
+T, `target.layout.dp` D and `target.layout.moe_ep`, and the token budget
+and the request cap of one data-parallel rank as
+`engine.limits.max_num_batched_tokens` B and `engine.limits.max_num_seqs`
+N. SGLang's `tp_size` counts every rank of the engine, so the render of the
+cell writes:
 
-| vLLM flag | Launcher command |
+| Request field | Launcher command |
 |---|---|
-| `--tensor-parallel-size T` | `--tp-size T*D` |
-| `--enable-expert-parallel` | `--ep-size T*D`, right after `--tp-size` |
-| `--data-parallel-size D` | `--attn-dp-size D`, and nothing for D of 1 |
-| `--data-parallel-backend mp` | Nothing. Any other value refuses the cell. |
-| `--max-num-batched-tokens B` | `--chunked-prefill-size B*D --max-prefill-tokens B` |
-| `--max-num-seqs N` | `--max-running-requests N*D` |
+| `target.layout.tp` T and `target.layout.dp` D | `--tp-size T*D` |
+| `target.layout.moe_ep` above 1 | `--ep-size T*D`, right after `--tp-size` |
+| `target.layout.dp` D | `--attn-dp-size D`, and nothing for D of 1 |
+| `engine.limits.max_num_batched_tokens` B | `--chunked-prefill-size B*D --max-prefill-tokens B` |
+| `engine.limits.max_num_seqs` N | `--max-running-requests N*D` |
 
 The DEP cell of two GPUs gets `--tp-size 2 --ep-size 2 --attn-dp-size 2`, and
 its prefill command carries `--chunked-prefill-size 16384 --max-prefill-tokens
 8192` for the default budget of 8,192. The last two rows give each rank the
 budget a vLLM rank gets and the request cap a vLLM rank asks for; "The token
-budget and the request cap of one rank" below has the reason. A cell with one data-parallel rank gets the
-command it got before.
-`--data-parallel-size` above 1 without `--enable-expert-parallel` refuses the
-cell. vLLM's `--data-parallel-size` is never passed on: in SGLang that name is
-an alias of `--dp-size`, the number of whole replicas of the model. AISim's
-generated SGLang serving deployment asks for the same layout with the pair
+budget and the request cap of one rank" below has the reason. A cell with one
+data-parallel rank gets no `--attn-dp-size`, and its two limits are written
+as they are. No plan holds a cell with `target.layout.dp` above 1 and
+`target.layout.moe_ep` of 1, and the render refuses a request that does.
+`--data-parallel-size` is never written: in SGLang that name is an alias of
+`--dp-size`, the number of whole replicas of the model. AISim's generated
+SGLang serving deployment asks for the same layout with the pair
 `--data-parallel-size D --enable-dp-attention`, which SGLang marks as
 deprecated and resolves to the same sizes at both releases.
 
@@ -1646,27 +2251,34 @@ launcher sends every stage (seed, warm shot, measured shot, decode run,
 warm-up and self-test) as one batch call of D*b prompts, ordered so that item
 i belongs to rank i mod D. SGLang deals the requests of such a call to the
 ranks in turn. The launcher checks the rank that each response names. A
-request on another rank fails the run with `dp_rank_placement_mismatch`. From
-the scheduler logs it also checks that the kept batches of all ranks ran in
-the same steps with the same token counts. Ranks out of step fail the point
-with `dp_ranks_out_of_step`. Every other check of a point runs once per rank.
-A wrong cached-token count on one rank stages the point once more on all
-ranks, and any other failure on one rank fails the point.
+request on another rank fails the run with
+`sglang:dp_rank_placement_mismatch`. From the scheduler logs it also checks
+that the kept batches of all ranks ran in the same steps with the same token
+counts. Ranks out of step fail the point with `sglang:dp_ranks_out_of_step`.
+Every other check of a point runs once per rank. A wrong cached-token count
+on one rank stages the point once more on all ranks, and any other failure
+on one rank fails the point.
 
 The launcher writes one rank file per attention-DP rank and the merged file:
-rank 0 at the output path (`benchmark.json`), rank r at `benchmark_dp<r>.json`.
-The gate waits for all of them. Each rank's times come from its own scheduler
-log, by the rules of a cell with one rank. A row of a DEP cell carries:
+rank 0 at the output path (`benchmark.json`), rank r at `benchmark_dp<r>.json`
+and the merged file at `benchmark_merged.json`. The gate waits for all of
+them, and the collector opens them by these names in the folder of the
+cell's pod under `raw/`. A rank file or the merged file that is missing
+refuses the files of the cell, as does a file with the name of a rank
+beyond D, and no file of another name is read as a result. Each rank's
+times come from its own scheduler log, by the rules of a cell with one
+rank. A row of a DEP cell carries:
 
 - `parallel_strategy: dep`, `tp: 1`, `dp: D` and `moe_ep: D`, from the plan;
 - the batch size and the token counts of one rank. The engine ran D times as
   many requests and tokens in that step;
 - the time of the slowest rank, as a vLLM DEP row does.
 
-The `producer` block of every rank file holds `attn_dp_size` (1 for a cell
-without DP attention). For a DEP cell it also holds `dp_attention`, with
-`local_control_broadcast`, `input_blocker` and `placement`, and its `staging`
-reads `balanced_batch_call`. No published column changes.
+Every rank file of a complete run holds `engine.native.attn_dp_size` (1 for
+a cell without DP attention). For a DEP cell it also holds
+`engine.native.dp_attention`, with `local_control_broadcast`,
+`input_blocker` and `placement`, and its `engine.native.staging` reads
+`balanced_batch_call`. No published column changes.
 
 Four things differ from serving or from the vLLM table of the same cell:
 
@@ -1702,9 +2314,11 @@ Four things differ from serving or from the vLLM table of the same cell:
   0.5.23 only). So a cell with a shorter decode step than the 3.3 to 3.5 ms
   of this model may pay more. The cost was not measured for another MoE
   model, for more than two ranks or inside a launcher run.
-- The token budget and the request cap of one rank
-  (`sglang_fpm_builder.py`). vLLM gives every data-parallel rank the whole
-  `--fpm-max-num-batched-tokens` B and the whole `--fpm-max-num-seqs` N.
+- The token budget and the request cap of one rank (`sglang_backend.py`,
+  `SglangBackend.render`). vLLM gives every data-parallel rank the whole
+  `--fpm-max-num-batched-tokens` B and the whole `--fpm-max-num-seqs` N,
+  and the request of an SGLang cell holds both for one rank
+  (`engine.limits`).
   Under DP attention SGLang divides its chunk size and its running-request
   cap by D, so the cell writes `--chunked-prefill-size B*D` and
   `--max-running-requests N*D`, and each rank gets B and asks for N. SGLang
@@ -1725,7 +2339,7 @@ Four things differ from serving or from the vLLM table of the same cell:
   8,192, through the launcher and outside it. Outside the launcher, a call
   of four requests of 1,024 new tokens per rank ran as one batch per rank,
   and with 1,025 each both ranks split alike into 4,096 and 4 tokens.
-- The memory share of a DEP prefill cell (`sglang_fpm_builder.py`,
+- The memory share of a DEP prefill cell (`sglang_backend.py`,
   `runtime/sglbench_launcher.py`). The share is the part of a GPU's memory
   that the weights and the KV pool take together. The cell passes one only
   when the plan gives `--fpm-gpu-memory-utilization`; otherwise SGLang works
@@ -1807,6 +2421,10 @@ Four things differ from serving or from the vLLM table of the same cell:
   are printed when the
   grid is planned as well, early in the log. They have not run in a
   collected cell.
+  The result of the cell holds the text of the two lines as well, as one
+  entry of `diagnostics` with the kind `kv_pool_cut`. Where the pool leaves
+  out or shortens at least one pair, `grid.excluded` of the result holds the
+  counts in the entry with the detail `kv_pool_cut`.
 
   In either case give the campaign `--fpm-gpu-memory-utilization`, which the
   cell writes as `--mem-fraction-static`. 0.95 ran at two ranks and 0.90 at
@@ -1818,11 +2436,50 @@ Four things differ from serving or from the vLLM table of the same cell:
 - Local control broadcast. SGLang's
   `--enable-dp-attention-local-control-broadcast` replaces a broadcast over
   all ranks in every scheduler iteration by one inside each rank (the help
-  text of the flag, the same at both releases). No collector input switches
-  it on: AISim's generated SGLang serving deployment does not pass the flag,
-  so a collected DEP cell runs with it off. The launcher takes the flag on its
-  own command line and records what SGLang resolved as
-  `producer.dp_attention.local_control_broadcast`.
+  text of the flag, the same at both releases). SGLang reads the flag only
+  under DP attention. A plan names the mode with
+  `--fpm-engine-option local_control_broadcast=VALUE`, which is the request
+  field `engine.options.sglang.local_control_broadcast`, and only SGLang's
+  default is accepted. `VALUE` is read as JSON: write
+  `local_control_broadcast=false`, or `local_control_broadcast=null` to ask
+  for the default, or leave the option out. Every other value refuses the
+  plan. That holds for `true` and `1`, and also for `False`, `off` and
+  `no`, which are no JSON and are read as text. The text shows the value
+  as JSON text, cut after 200 characters; a value nested deeper than 60
+  levels is refused before that, with a text that names the option, the
+  key and the limit.
+
+  `true` is refused for three reasons:
+
+  - Nothing that is published says which mode a row was measured with. A
+    row and the sidecar of a table have no column or key for the mode, and
+    the cell id covers no engine option. Rows measured with it on would
+    carry the same cell id and the same row labels as rows measured with it
+    off, and a reader of the table could not tell which it got.
+  - No cell with it on has been collected and validated through the
+    collector. The two launches with it on ("What has run on GPUs" below)
+    ran on the launcher's own command, with SGLang 0.5.23 only, and their
+    files were not put through validation.
+  - AISim's Generator has no key for the mode and writes no such flag. A
+    generated SGLang serving deployment runs with SGLang's default unless
+    the operator adds an argument or a variable that turns the mode on. In
+    this one setting, rows measured with it off match that deployment.
+
+  A collected cell runs with the mode off because the collector writes
+  SGLang's arguments from the request of the cell and writes none for this
+  option, and because it refuses a result whose recorded arguments are not
+  the ones it wrote. A rank file of a cell with more than one rank records
+  what SGLang resolved as `engine.native.dp_attention.local_control_broadcast`.
+  No rule holds that value against the request.
+
+  Accepting `true` takes five things: the flag among SGLang's arguments when
+  the option is true; `true` among the accepted values for a cell with DP
+  attention, with a rule for a plan that also holds a cell of one rank; a
+  rule that holds the resolved value against the request, with that value
+  recorded for every cell the option is accepted for; a label that tells the
+  rows apart, in the row, in the cell id and in the columns a reader matches
+  a cell by; and a DEP cell with the mode on that is collected and validated
+  through the collector at each release.
 
 The pod of a DEP cell asks for the GPUs, CPUs and memory of the TEP cell of
 the same GPU count. On Slurm a DEP cell of D ranks is refused when
@@ -1861,8 +2518,8 @@ staged again. In each of them:
   median of about 0.01 ms and by at most 0.51 ms;
 - the largest decode points ran 4,096 requests per rank, 8,192 in one call;
 - the launcher wrote the two rank files and the merged file, the gate waited
-  for the three, and validation accepted the cell with `producer.tp_size`,
-  `producer.moe.ep_size` and `producer.attn_dp_size` of 2;
+  for the three, and validation accepted the cell with the recorded sizes
+  `tp_size`, `moe.ep_size` and `attn_dp_size` of 2;
 - the two ranks' times of a point differed by at most 0.9 percent, and the
   merged time is the larger one.
 
@@ -1886,8 +2543,8 @@ the other logged an idle step. None of those steps lay inside a run. The two
 ranks' times of a point differed by at most 7.5 percent in the prefill cell
 and 3.1 percent in the decode cell.
 
-The second ran with the command the cell writes now, and with the code after
-the two later changes named below. Its prefill cell carried
+The second ran with the token flags that a DEP prefill cell writes, and with
+the code after the two later changes named below. Its prefill cell carried
 `--chunked-prefill-size 16384 --max-prefill-tokens 8192`; both ranks
 reported 8,192 for both, and a KV pool of 529,112 tokens. It gave 3,314
 points, 455 of them above 4,096 new tokens per rank: the same points as the
@@ -2018,15 +2675,144 @@ Not run on an engine:
 The unit tests cover the plan, the command, the gate with two rank files, and
 the validation and publication of two rank files whose times were typed in.
 
+#### Readiness and repeatability of an SGLang campaign
+
+Two readers of a collected campaign read an SGLang campaign, both through
+`python -m collector.fpm_forward`. Neither takes a model, a system or
+`--backend`: the campaign folder holds its plan, and the backend is the
+plan's. The campaign folder is the folder under `--fpm-artifact-root` that
+is named by the first 16 characters of the plan hash, and the checkpoint is
+`fpm_forward.json` of `--checkpoint-dir`. A smoke leaves its campaign in the
+folder `smoke` of that folder, with the checkpoint `fpm_forward_smoke.json`.
+
+The readiness check reads the files of the campaign and launches nothing:
+
+```bash
+python -m collector.fpm_forward \
+  --readiness-source-campaign <campaign folder> \
+  --readiness-source-checkpoint <checkpoint dir>/fpm_forward.json
+```
+
+It prints a report as JSON and exits with 0 when every cell of the plan is
+`ready`, and with 1 when a cell is not. What the check does not read is
+refused with a message and exit code 2, without a report: a campaign of a
+backend other than SGLang, a folder without a plan, a checkpoint of another
+campaign. A cell is ready when
+
+- the checkpoint holds a passed attempt of it, without a cleanup error;
+- the result files of that attempt validate against the plan, as they do
+  when the cell is collected;
+- the rows of a publication can be built from them, and not every row is
+  a decode row whose context no engine computed;
+- its execution evidence is qualified.
+
+`blockers` of a cell says what holds it back, and `blockers` of the report
+lists them by phase and cell. The check takes no onboarding request, so it
+says nothing of the runtime memory, of query coverage, of repeatability or
+of serving accuracy.
+
+The repeatability comparison launches every cell of the campaign again,
+five times unless `--repeatability-samples` says otherwise, and compares
+the times of each point over the launches and with the campaign. Every
+cell of the campaign must have passed:
+
+```bash
+python -m collector.fpm_forward \
+  --repeatability-source-campaign <campaign folder> \
+  --repeatability-source-checkpoint <checkpoint dir>/fpm_forward.json \
+  --repeatability-output-dir <a new folder outside the campaign>
+```
+
+The launches use the deployment inputs that the campaign archived
+(`generator-overrides.json`), or those given with `--generator-config` and
+`--generator-set`, which must be the inputs of the campaign. A launch needs
+the source revision that collected the campaign: the command refuses another
+revision, and a change to a tracked file counts as one. With
+`--plan-only` the command prints the frozen plan of the comparison and
+launches nothing. The report is `repeatability.json` of the output folder.
+The command exits with 0 when its `status` is `passed`, with 1 for another
+status, and with 2 and a message for a source or an option it refuses.
+
+Two launches are compared by what their result files record of how they
+measured: the release the results are held to, the time the results name,
+the protocol as the run resolved it, and for each point the cached state,
+the requests the scheduler saw, the estimate and the basis of every sample.
+The dataset of a text run is compared by its digest, its pool, its count of
+conversations and its URL, and not by where a pod kept the file. The
+SGLang launcher names no graph for a sample, so the graph each sample ran
+on is not compared: a comparison lists `observed_per_call_graph_dispatch`
+under `unobserved`.
+
+A launch whose engine differs from that of the campaign is refused, and the
+refusal names the places that differ. Held equal are the engine, its
+release, build and arguments, the layout, the graphs it captured, the KV
+cache, the model, the GPUs and the libraries of the machine (`engine.host`),
+and the verdict of each check of the pod. The limits the engine reported
+(`engine.limits`, the size of the KV pool among them) and `engine.native`
+are not held equal.
+
+The archive holds an entry for `DYN_BENCH_KV_WARMUP` and for
+`DYN_BENCH_PREFILL_REAL_SEED` whether or not one was written, so a launch
+from the archive asks for real cached state by its word where the campaign
+left the state to the run. The comparison leaves the word of the request
+out and reads what each run resolved. A campaign planned with
+`--fpm-state auto` is repeated with `auto`: the entries of the archive are
+no second setting beside that option.
+
+A smoke campaign is no source of a comparison. Its cells ran under the
+limits of a smoke, which no launch of a repeat runs under, so the command
+refuses it before a launch and asks for a formal collection of the plan.
+The readiness check reads a smoke campaign.
+
+The execution evidence of an SGLang cell is the record of its result
+files: the engine block and the checks of each rank result. The validation
+holds them to the request file and to the record of the launch where those
+name a value; the limits and the machine an engine reports are its own
+word. An SGLang run writes no observation of its workers and none of the
+CPUs its processes ran on. Both reports say so. The readiness report states
+it under `execution_evidence` and under `warnings` of every cell, also of a
+cell whose files could not be read, and the repeatability report under
+`execution`, as does the aggregate file beside it:
+
+- the execution evidence is the record of the result files;
+- the CPUs the processes of a cell ran on were not recorded. For a cell on
+  Slurm the count of CPUs allocated on each node is recorded
+  (`slurm-cpu-allocation.json` of the cell folder) and checked against
+  `--fpm-slurm-cpus-per-task` before the cell starts, so a CPU policy of
+  the plan (`--fpm-slurm-cpus-per-task`, `--fpm-slurm-cpu-bind`) is what
+  the job asked of Slurm, and nothing shows that the binding held.
+
+Neither holds a cell back. Both are rows of the capability table
+(`worker_observation` and `cpu_observation` in `runtime/sglbench_rules.py`),
+and so is the list of the readers (`campaign_reader`). The guided route,
+`aisim onboard`, is not on that list: its readers refuse an SGLang campaign
+with the text of the row, which names the two options above.
+
+The collection validation (`aisim onboard validate-collection`) is one of
+those readers, so an SGLang campaign has no collection validation. The two
+options above give a repeatability comparison and a statement of the
+execution evidence, as this section describes them. The interpolation gate
+of the validation runs on no SGLang campaign. The command itself stops
+before it opens a campaign: a request of `aisim onboard` names vLLM alone,
+and the command asks for the plan directory that `aisim onboard plan`
+wrote.
+
+Not verified on an engine: no repeat of a collected SGLang cell has run on
+GPUs. Whether two real launches of one cell record the same engine and the
+same protocol is not shown. The unit tests repeat a campaign whose times
+were typed in.
+
 ### Prefill batch sizes
 
-A prefill cell of either backend collects few batch sizes
+A prefill cell of vLLM and of SGLang collects few batch sizes
 ([How individual points are selected](../../../docs/perf-model/fpm-self-service/implementation.md#how-individual-points-are-selected)).
 For each new-token count the self-benchmark takes the powers of two up to the
 largest batch that fits, adds that largest batch, and keeps the first N, three
 by default. The largest collected prefill batch is then 4. Dynamo's vLLM
-self-benchmark and the SGLang launcher share this rule, the flag
-`--prefix-max-batch-size-samples` and its default.
+self-benchmark and AISim's two launchers share this rule and its default.
+Dynamo's flag for N is `--prefix-max-batch-size-samples`. AISim's launchers
+have no flag for it: they read N from the request of the cell, as
+`workload.points.caps.prefill_batch_size_samples`.
 
 You need this section when a simulation fails with
 `FPM prefill query batch_size=N is outside the collected domain [1, 4]`.
@@ -2050,11 +2836,21 @@ K8sConfig:
       value: "5"
 ```
 
-The entry is written into the `run.sh` of every cell, and the benchmark of a
-formal prefill cell takes it as the cap. A campaign with
-`--fpm-benchmark-points-file` ignores it: its points come from the manifest.
-The largest collected batch is `2^(cap - 1)`, up to the engine's sequence
-limit:
+A formal prefill cell takes the entry as the cap. A cell of Dynamo's vLLM worker
+reads it as a variable: the collector gives the value to the process of the
+cell, and the files of the cell hold only the name of the entry and the SHA-256
+of its value, in `generator-request.json`. A cell of AISim's launchers, vLLM or
+SGLang, reads no such variable: the value stands in `request.json` of its cell
+folder, as
+`workload.points.caps.prefill_batch_size_samples`. In every other cell of these
+launchers, a decode cell or a cell of a `--smoke` run, the entry has no effect,
+and the plan names it on stderr, in the line that begins
+`fpm_forward: no effect on a vLLM cell:` or
+`fpm_forward: no effect on an SGLang cell:`. A campaign with
+`--fpm-benchmark-points-file` ignores it: its points come from the
+manifest. In a plan of AISim's launchers the entry then has no effect as well,
+and a bad value refuses the plan all the same (below). The largest collected
+batch is `2^(cap - 1)`, up to the engine's sequence limit:
 
 | Cap | Largest collected batch | Reached for requests of at most |
 |---|---|---|
@@ -2090,23 +2886,42 @@ What to know before using it:
   enough. The `direct` method refuses a batch that was not collected.
 - A `--smoke` run does not exercise the cap: the collector passes
   `--prefix-max-batch-size-samples 1` to a smoke prefill cell, and the flag
-  wins over the variable.
-- The cap is recorded in the benchmark result file, as
-  `config.prefix_max_batch_size_samples`, and in the `run.sh` of each cell.
-  The checkpoint and the published rows do not carry it.
+  wins over the variable. The command of a cell of AISim's launchers carries no
+  such flag: the request of a smoke prefill cell holds that cap of 1, and the
+  line on stderr names the entry.
+- The cap is recorded in the benchmark result file. A result of Dynamo's vLLM
+  worker holds it as `config.prefix_max_batch_size_samples`. A result of
+  AISim's launchers has no such key: the cap stands in `request.json` of the
+  cell folder, as `workload.points.caps.prefill_batch_size_samples`, and
+  every result file of the cell repeats the request under `request`. No
+  `run.sh` holds the entry, and the checkpoint and the published rows do not
+  carry the cap.
 - `--fpm-max-prefill-batch-size` is a different setting. It narrows the
   sequence limit of the prefill cell's engine, and no batch above that limit
   can be collected.
-- A bad value (empty, not an integer, or below 1) is refused only when the
-  SGLang launcher starts, after the Pod has been scheduled.
+- A bad value (empty, not an integer, or below 1) refuses a plan of AISim's
+  launchers when it is made: `K8sConfig.extra_env sets
+  DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES: its value is not an integer. Give a
+  whole number of at least 1, or remove it.` For a value below 1 the text
+  holds `sample caps: prefix_max_batch_size_samples must be >= 1`, for a vLLM
+  plan `sample caps: prefill_batch_size_samples must be >= 1`, in the
+  place of `its value is not an integer`. A `--smoke` plan of the prefill
+  phase alone does not read the value. A bad value of an entry given as a
+  reference ([SGLang cells](#sglang-cells)) refuses each cell that reads
+  it before its Pod is scheduled, with the same text after
+  `cell <cell id>: `.
+- For a plan of AISim's launchers the entry belongs in `K8sConfig.extra_env`. The
+  name in the pod spec refuses the plan, and so does, on Slurm, the name in the
+  environment of the collector unless an entry gives the cap
+  ([vLLM producers](#vllm-producers), [SGLang cells](#sglang-cells)).
 
-This route has been run once: one SGLang campaign on Kubernetes at a cap of 5,
-with one model on one GPU. No other cap has been run; the other rows of the
-table come from the launcher's grid code, and above 5 the cell may seed more
-prefix tokens than the KV cache holds. Dynamo's vLLM self-benchmark declares
-the same variable for its flag, so by the code the entry applies to a formal
-vLLM prefill cell as well, but no vLLM cell and no Slurm campaign has been run
-with it.
+A cap of 5 has been collected once: one SGLang campaign on Kubernetes, with
+one model on one GPU. The request of an SGLang cell as the carrier of the
+cap has run in the unit tests only. No other cap has been run; the other
+rows of the table come from the launcher's grid code, and above 5 the cell
+may seed more prefix tokens than the KV cache holds. By the code the entry
+applies to a formal prefill cell of either vLLM producer as well, but no vLLM
+cell and no Slurm campaign has been run with it.
 
 ### Two campaigns in one namespace
 
@@ -2121,15 +2936,22 @@ Two campaigns that share a cell, for example one model collected at two
 backend versions, must therefore not run in one namespace at the same time:
 the second deletes the first one's Pod in the middle of its run. Run them one
 after the other, in separate namespaces, or with different GPU counts. This
-holds for both backends.
+holds for vLLM and for SGLang. The two [vLLM producers](#vllm-producers) give one
+configuration two ids, so their campaigns do not meet in this way.
 
 ### A shared model-cache volume
 
 Generator's `run.sh` sets `HF_HOME` to the model's path inside the model-cache
 volume, unless `K8sConfig.k8s_hf_home` names another path. Where it can write,
 it creates `flashinfer-cubins` under `HF_HOME` and `fpm_datasets` beside it, so
-that vLLM pods reuse downloaded kernels and the KV warm-up dataset. On a
-read-only volume it uses scratch directories in the pod.
+that pods of Dynamo's vLLM worker reuse downloaded kernels and the KV warm-up
+dataset. On a read-only volume it uses scratch directories in the pod.
+The `run.sh` of a cell of AISim's launchers, vLLM or SGLang, creates
+`flashinfer-cubins` only, and the launcher chooses the dataset folder: the
+folder that the request of the cell names; without one, `fpm_datasets` beside
+`HF_HOME` where it can make and write that folder; otherwise a fresh folder
+`fpm_datasets.<random>` under `TMPDIR`, or under `/tmp` where `TMPDIR` is not
+set.
 
 On a writable volume that other users share, set `K8sConfig.k8s_hf_home` to a
 path outside the volume, for example `/tmp/hf-home`. An SGLang cell loads the

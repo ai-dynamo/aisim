@@ -15,6 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from aisim.fpm_contract import FpmLaunchSpec
+
 SCHEMA_VERSION = "v1beta1"
 
 _ROLES = ("agg", "prefill", "decode", "encode")
@@ -130,6 +132,10 @@ class EmitTargets:
     llm_d: bool = False
     sflow: bool = False
     report: bool = False
+    # Launch description of a self-benchmark backend, for deployment_target
+    # "fpm" only. It travels beside the lowered params, never inside them, so
+    # no rule file, template or legacy key sees it.
+    fpm_launch: Optional[FpmLaunchSpec] = None
 
 
 @dataclass(frozen=True)
@@ -222,4 +228,14 @@ class GeneratorRequest:
         # A sizing source is required (naive total_gpus OR explicit roles).
         if not roles and not self.topology.total_gpus:
             errors.append("topology requires either total_gpus or explicit roles")
+        launch = self.emit.fpm_launch
+        if launch is not None:
+            if self.emit.deployment_target != "fpm":
+                errors.append(
+                    f"emit.fpm_launch requires emit.deployment_target 'fpm', got {self.emit.deployment_target!r}"
+                )
+            if launch.backend != self.backend.name:
+                errors.append(
+                    f"emit.fpm_launch is for backend {launch.backend!r}, but backend.name is {self.backend.name!r}"
+                )
         return errors

@@ -104,6 +104,9 @@ backends, ReplaySSM selection and prefill CUDA graph backend as engine identity.
 These positional op changes require recompilation: the loader rejects schema 33
 binary specs. When rolling back, recompile with the matching older wheel and crate.
 
+Schema 35 adds nullable `FpmForwardOp.tgp_cap_w` and rejects schema 34 engine
+payloads. Recompile saved engines with the destination runtime.
+
 Schema 29 adds an optional `vision` section to `EngineSpec`: the vision tower
 compiled under `ForwardPassPerfModelConfig::encoder_parallel`, priced by
 `ForwardPassPerfModel::vision_operations` and `predict_vision_ms` over

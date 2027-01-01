@@ -11,7 +11,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from collector.fpm_forward.config import add_fpm_generator_arguments, reject_fpm_arguments_without_fpm
+from collector.fpm_forward.config import (
+    add_fpm_arguments,
+    add_fpm_generator_arguments,
+    reject_fpm_arguments_without_fpm,
+)
 from collector.fpm_forward.entry import _load_generator_overrides, resolve_inputs, resolve_run_inputs, run_resolved
 
 from tests.private_configs import require_model_config
@@ -115,6 +119,18 @@ def test_normal_op_arguments_do_not_activate_fpm():
     reject_fpm_arguments_without_fpm(args)
 
 
+def test_an_op_collection_reads_its_arguments_without_the_aisim_package(monkeypatch):
+    # collect.py registers the FPM arguments for every command, and the image of a framework has no aisim package.
+    monkeypatch.setitem(sys.modules, "aisim", None)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ops", nargs="+")
+    add_fpm_arguments(parser)
+    add_fpm_generator_arguments(parser)
+
+    assert "--fpm-vllm-producer" in parser.format_help()
+    reject_fpm_arguments_without_fpm(parser.parse_args(["--ops", "gemm"]))
+
+
 def test_fpm_only_arguments_are_rejected_for_normal_ops():
     args = argparse.Namespace(
         ops=["gemm"],
@@ -215,6 +231,8 @@ def test_abbreviated_ops_spelling_selects_fpm_without_traceback(tmp_path):
         "b200_sxm",
         "--fpm-max-gpus",
         "4",
+        "--fpm-runtime-backend-version",
+        "0.35.0",
         "--plan-only",
     ]
 
@@ -241,6 +259,8 @@ def test_dedicated_fpm_entrypoint_prints_frozen_plan_without_shared_ops_cli():
         "b200_sxm",
         "--fpm-max-gpus",
         "4",
+        "--fpm-runtime-backend-version",
+        "0.35.0",
         "--plan-only",
     ]
     env = {**os.environ, "FPM_COLLECTOR_SOURCE_REVISION": "standalone-cli-test"}

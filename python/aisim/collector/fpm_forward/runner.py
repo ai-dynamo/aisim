@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Generator-driven Kubernetes execution for an immutable FPM plan.
+"""Generator-driven execution for an immutable FPM plan, on Kubernetes or in a Slurm allocation.
 
 A vLLM cell runs AISim's vLLM launcher in a stock vLLM image or Dynamo's vLLM worker in a Dynamo image, as the
 plan's ``vllm_producer`` says; an SGLang cell runs AISim's SGLang launcher. All three run under the same gate
@@ -33,9 +33,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -57,7 +56,7 @@ from aisim.fpm_contract import (
 
 from .config import (
     PREFILL_CONTENT_ENV,
-    VLLM_PRODUCER_OPTION,
+    USE_DYNAMO_PRODUCER,
     archive_generator_overrides,
     bind_generator_environment,
     resolve_archived_generator_overrides,
@@ -82,7 +81,7 @@ from .native_artifact import (
     validate_native_collection,
     write_producer_receipt,
 )
-from .planner import FPMCell, FPMCollectionPlan, aisim_vllm_plan
+from .planner import FPMCell, FPMCollectionPlan
 from .private_inputs import (
     RECEIPT,
     discard_diagnostics,
@@ -103,6 +102,9 @@ from .runtime.fpm_memory_observer import (
     audited_release,
 )
 from .types import KVWARM_STRATEGIES
+
+if TYPE_CHECKING:
+    from .selfbench_api import Backend
 
 logger = logging.getLogger(__name__)
 
@@ -191,28 +193,22 @@ REMOTE_EXIT_MARKER = "__FPM_REMOTE_EXIT_CODE__="
 REMOTE_FILES_MARKER = "__FPM_REMOTE_FILES__="
 REMOTE_WORKDIR = "/tmp/fpm-bench"
 _MEMORY_OBSERVER_FILES = ("fpm_memory_observer.py", "fpm_memory_worker.py", "fpm_memory_scheduler.py")
-# The same for a cell of AISim's vLLM producer: its scheduler observers subclass the scheduler of the launcher.
-_VLLMBENCH_MEMORY_OBSERVER_FILES = (
-    "fpm_memory_observer.py",
-    "fpm_memory_worker.py",
-    "fpm_memory_vllmbench_scheduler.py",
-)
+# The same for a cell of a backend of the self-benchmark registry. The scheduler observers subclass the scheduler that
+# they observe, and that of fpm_memory_scheduler.py is Dynamo's, which is in no other image. The launch of the cell
+# names the file with the observers of its own scheduler.
+_SELFBENCH_MEMORY_OBSERVER_FILES = ("fpm_memory_observer.py", "fpm_memory_worker.py")
 # The source-pinned runtime adapters under runtime/, by model architecture.
 _ADAPTER_DIRS = {"DeepseekV41ForCausalLM": "dsv41", GLM_ARCHITECTURE: "glm53flash"}
 # The name of each adapter in messages.
 _ADAPTER_NAMES = {"dsv41": "V4.1", "glm53flash": "GLM-5.3-Flash"}
-# What an SGLang cell stages from runtime/ in the place of preflight.py: the flat modules of the launcher and its own
-# preflight. A pattern and not a list of names, so a module added to the launcher is staged with it.
-_SGLANG_RUNTIME_GLOB = "sglbench_*.py"
-# The same for a cell of AISim's vLLM producer: the flat modules of the vLLM launcher, its scheduler and worker
-# classes, and its own preflight (runtime/vllmbench_preflight.py imports every one of them by this pattern).
-_VLLMBENCH_RUNTIME_GLOB = "vllmbench_*.py"
-# The distribution whose installed version a pod records as its runtime, by plan backend.
-_PROVENANCE_DISTRIBUTIONS = {"vllm": "vllm", "sglang": "sglang"}
+# The distribution whose installed version a pod records as its runtime, by plan backend. A backend of the
+# self-benchmark registry names its own (``Backend.distribution``) and has no entry here.
+_PROVENANCE_DISTRIBUTIONS = {"vllm": "vllm"}
 
 
 def _observe_runtime_memory(plan: FPMCollectionPlan, cell: FPMCell) -> bool:
-    # Instrumentation exists for vLLM plans only: the planner refuses it for another backend.
+    # Instrumentation exists for vLLM plans only: a backend of the self-benchmark registry refuses it when the plan
+    # is made (``check_plan_inputs`` of the backend, sglang_backend.py).
     if getattr(plan, "runtime_instrumentation", None) is not None:
         return True
     # The observers are vLLM worker and scheduler classes. Without this guard only the version string keeps another
@@ -588,10 +584,17 @@ def _attempt_provenance_command(
 ) -> list[str]:
     """Record runtime versions independently of the user-selected data label."""
 
-    # The name goes into the text of a program, so it comes from this closed table and never from a caller.
-    distribution = _PROVENANCE_DISTRIBUTIONS.get(backend)
-    if distribution is None:
-        raise ValueError(f"FPM provenance knows no runtime distribution for backend {backend!r}")
+    from .selfbench_registry import selfbench_backend
+
+    # The two names go into the text of a program, so they never come from a caller: they are those of the
+    # registry object of a self-benchmark backend, and for every other backend those of this closed table.
+    selfbench = selfbench_backend(backend)
+    if selfbench is not None:
+        backend, distribution = selfbench.name, selfbench.distribution
+    else:
+        distribution = _PROVENANCE_DISTRIBUTIONS.get(backend)
+        if distribution is None:
+            raise ValueError(f"FPM provenance knows no runtime distribution for backend {backend!r}")
     payload = json.dumps(
         {
             "schema_name": "aic_fpm_collector_provenance",
@@ -1617,8 +1620,9 @@ def _cell_generator_overrides(
             # deriving one serving memory profile. Existing declared profiles
             # retain their established phase-specific scheduling policies.
             # Deviation note: vLLM serves with async scheduling by default, so the decode rows of such a
-            # collection read long, on every system and for either vLLM producer: by about 0.6 ms a step on the
-            # GPU clock of an RTX 6000 Ada (benchmarks/evidence/fpm_vllmbench_memory_observation_20261228).
+            # collection read long, on every system and for either vLLM producer. Medians of AISim's launcher on an
+            # RTX 6000 Ada: about 0.6 ms a step on the GPU clock, and 1.1 to 1.3 ms on the host clock, the only clock
+            # of Dynamo's worker (benchmarks/evidence/fpm_vllmbench_memory_observation_20261228).
             # To retire it, finalization has to accept an async decode cell (runtime_memory.py, _validate_config).
             model_args.append("--no-async-scheduling")
         model_args.extend(
@@ -1731,6 +1735,11 @@ def _cell_generator_overrides(
         generated["params"]["agg"]["kv_cache_free_gpu_memory_fraction"] = gpu_memory_utilization
     policy = cell.backend_policy.generator_overrides
     merged = _deep_merge(_deep_merge(base, generated), policy)
+    if getattr(plan.options, "aisim_vllm_producer", False) and getattr(plan.options, "executor", None) == "slurm":
+        # The manifest of a Slurm cell is not applied, but it is kept with the launch. It names the image that the cell
+        # runs in (``_cell_runner``): without one it would name the Generator's default, a Dynamo vLLM image, for a
+        # cell that never runs in it.
+        merged["K8sConfig"]["k8s_image"] = plan.options.slurm_container_image
 
     # Pod-selection isolation rests on this label equaling the cell id; a
     # policy override that changed it would make the runner adopt (or miss)
@@ -1961,29 +1970,39 @@ def _decode_prefix_caching_mode(
     return "disabled"
 
 
-def _sglang_sampling_metadata(plan: FPMCollectionPlan, cell: FPMCell, *, smoke: bool) -> dict[str, int | str | None]:
-    """Record what an SGLang cell was given.
+def _selfbench_sampling_metadata(
+    backend: Backend,
+    plan: FPMCollectionPlan,
+    cell: FPMCell,
+    *,
+    smoke: bool,
+    request_values: dict[str, Any] | None = None,
+) -> dict[str, int | str | None]:
+    """Record what a cell of a backend of the self-benchmark registry was given.
 
-    An SGLang engine captures its own CUDA graph sizes and the launcher reads them from it, so the record holds no
-    vLLM capture count and no host-side axis count.
+    The record holds the points file of a plan with one, what the request of the cell holds, and then what
+    the backend says of its own way to sample (``Backend.sampling_facts``). It holds no capture count and no
+    host-side axis count of Dynamo's vLLM worker. ``request_values`` is what the request of the cell holds
+    (selfbench_host.py ``request_values``). The two caps of a generated prefill grid are read from it, so the
+    record names the caps that the pod is given; a decode cell and a cell with a points file need no values.
     """
     points = _cell_points(plan, cell, smoke=smoke)
     metadata: dict[str, int | str | None] = {}
     if points is not None:
         metadata["benchmark_points_sha256"] = points[1]
         metadata["requested_point_count"] = len(json.loads(points[0])[cell.workload_kind])
-    if cell.workload_kind != "prefill":
-        # The launcher seeds every decode context through SGLang's radix cache and refuses a run without it. The
-        # cell's command never switches it off.
-        metadata["decode_radix_cache"] = "enabled"
-    elif points is None:
-        sampling = plan.options.prefill_sampling
-        # The two caps of the cell's command. The new-token cap is the cell's token budget
-        # (sglang_fpm_builder.py): the axis holds distinct values up to that budget, so the cap cuts nothing. A
-        # smoke cell keeps the 2 and 2 of _cell_generator_overrides.
-        metadata["prefill_max_new_token_samples"] = 2 if smoke else sampling.max_total_prefill_tokens
-        metadata["prefill_max_kv_read_token_samples"] = 2 if smoke else sampling.max_kv_read_token_samples
-        metadata["prefill_new_token_axis_source"] = "sglang_engine_cuda_graph_sizes"
+    if cell.workload_kind == "prefill" and points is None:
+        if request_values is None:
+            raise ValueError(
+                f"cell {cell.cell_id}: the sampling record of a generated prefill grid is read from the request "
+                "values of the cell, and none were given"
+            )
+        # The two caps of the request of the cell, which the backend reads from the collector's argument list
+        # (``Backend.read_collector_flags``). A smoke cell keeps the 2 and 2 of _cell_generator_overrides.
+        caps = "workload.points.caps."
+        metadata["prefill_max_new_token_samples"] = request_values[f"{caps}prefill_new_token_samples"]
+        metadata["prefill_max_kv_read_token_samples"] = request_values[f"{caps}prefill_cached_token_samples"]
+    metadata.update(backend.sampling_facts(plan, cell, generated=points is None))
     return metadata
 
 
@@ -1993,9 +2012,15 @@ def _configured_sampling_metadata(
     *,
     smoke: bool,
     bundle=_UNRESOLVED_BUNDLE,
+    request_values: dict[str, Any] | None = None,
 ) -> dict[str, int | str | None]:
-    if getattr(plan, "backend", "vllm") == "sglang":
-        return _sglang_sampling_metadata(plan, cell, smoke=smoke)
+    from .selfbench_registry import plan_backend
+
+    # A cell of a backend of the self-benchmark registry records what its request holds. Every other plan, and a
+    # plan that names no backend, records the settings of Dynamo's vLLM worker below.
+    selfbench = plan_backend(plan)
+    if selfbench is not None:
+        return _selfbench_sampling_metadata(selfbench, plan, cell, smoke=smoke, request_values=request_values)
     points = _cell_points(plan, cell, smoke=smoke)
     if points is not None:
         metadata: dict[str, int | str | None] = {
@@ -2163,72 +2188,18 @@ def _render_cell(
     smoke: bool = False,
     resolve_environment: bool = True,
     worker_environment: dict[str, str] | None = None,
-    check_worker_environment: bool = True,
-    launcher_rewrite: bool = True,
     system_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if launcher_rewrite and aisim_vllm_plan(plan):
-        # The Generator's FPM target renders the cell of Dynamo's vLLM worker. The builder of AISim's vLLM
-        # producer asks this function for that render of the same cell and rewrites it for the launcher.
-        from . import vllm_fpm_builder
+    from .selfbench_registry import plan_backend
 
-        # Collect the delivered private values to check them against the rewritten launcher script.
-        delivered: dict[str, str] = {}
-        artifacts = vllm_fpm_builder.render_cell(
-            plan,
-            cell,
-            cell_dir,
-            generator_overrides,
-            smoke=smoke,
-            render_dynamo_cell=partial(
-                _render_cell,
-                resolve_environment=resolve_environment,
-                worker_environment=delivered,
-                check_worker_environment=False,
-                launcher_rewrite=False,
-                system_spec=system_spec,
-            ),
+    if plan_backend(plan) is not None:
+        # This function renders the worker of Dynamo's vLLM. The folder of a cell of a backend of the
+        # self-benchmark registry is written from the request of the cell (selfbench_host.py ``render_cell``),
+        # which the cell loop calls for such a plan.
+        raise ValueError(
+            f"cell {cell.cell_id}: a cell of the backend {plan.backend} is rendered from its request "
+            "(selfbench_host.render_cell), not as a cell of Dynamo's vLLM worker"
         )
-        if worker_environment is not None:
-            worker_environment.update(delivered)
-        archive = archive_generator_overrides(generator_overrides)
-        _reject_shadowed_worker_environment(
-            (cell_dir / FPM_RUN_SCRIPT_FILENAME).read_text(),
-            {item["name"] for item in archive["K8sConfig"]["extra_env"] if "value_from_env" in item},
-            {name for name, value in delivered.items() if value == ""},
-        )
-        return artifacts
-    if getattr(plan, "backend", "vllm") == "sglang":
-        # The Generator's FPM target renders Dynamo vLLM cells only. The SGLang builder asks this function for the
-        # vLLM render of the same cell and translates it.
-        from . import sglang_fpm_builder
-
-        # Collect the delivered private values to check them against the translated launcher.
-        delivered: dict[str, str] = {}
-        artifacts = sglang_fpm_builder.render_cell(
-            plan,
-            cell,
-            cell_dir,
-            generator_overrides,
-            smoke=smoke,
-            render_vllm_cell=partial(
-                _render_cell,
-                resolve_environment=resolve_environment,
-                worker_environment=delivered,
-                check_worker_environment=False,
-                system_spec=system_spec,
-            ),
-        )
-        if worker_environment is not None:
-            worker_environment.update(delivered)
-        # Check the translated launcher: it may restore a worker-delivered value after its exports.
-        archive = archive_generator_overrides(generator_overrides)
-        _reject_shadowed_worker_environment(
-            (cell_dir / FPM_RUN_SCRIPT_FILENAME).read_text(),
-            {item["name"] for item in archive["K8sConfig"]["extra_env"] if "value_from_env" in item},
-            {name for name, value in delivered.items() if value == ""},
-        )
-        return artifacts
     from aisim.generator.api import generate_from_request
     from aisim.generator.naive import build_naive_generator_params
     from aisim.generator.request import from_legacy_params
@@ -2306,8 +2277,7 @@ def _render_cell(
     if errors:
         raise ValueError(f"invalid GeneratorRequest for {cell.cell_id}: {errors}")
     artifacts = generate_from_request(request, output_dir=str(cell_dir))
-    if check_worker_environment:
-        _reject_shadowed_worker_environment((cell_dir / FPM_RUN_SCRIPT_FILENAME).read_text(), set(references), empty)
+    _reject_shadowed_worker_environment((cell_dir / FPM_RUN_SCRIPT_FILENAME).read_text(), set(references), empty)
     # Both renderings retain the same digest-bound launch evidence.
     archived = archive_generator_overrides(params)
     if references:
@@ -2349,13 +2319,17 @@ def _validate_runtime_collection(
     )["measured_point_count"]
 
 
+# The default of ``backend`` below: the caller names no backend.
+_BACKEND_OF_THE_PLAN: Any = object()
+
+
 def _runtime_collection_summary(
     cell: FPMCell,
     raw_root: Path,
     *,
     expected_plan_sha256: str | None = None,
     expected_attempt_id: str | None = None,
-    backend: str = "vllm",
+    backend: str | None = _BACKEND_OF_THE_PLAN,
     is_moe: bool | None = None,
     points_source: SglangPointsSource | None = None,
     plan: FPMCollectionPlan | None = None,
@@ -2363,8 +2337,18 @@ def _runtime_collection_summary(
     """Return auditable unique-axis counts from a validated native grid.
 
     ``backend``, ``is_moe`` and ``points_source`` are those of the plan the cell belongs to
-    (``validate_native_collection``).
+    (``validate_native_collection``). Each one the caller does not name is read from a ``plan`` of a
+    backend of the self-benchmark registry. A caller that names no backend and hands over no such plan
+    validates a vLLM collection.
     """
+    from .selfbench_registry import plan_backend
+
+    registry = plan is not None and plan_backend(plan) is not None
+    if backend is _BACKEND_OF_THE_PLAN:
+        backend = plan.backend if registry else "vllm"
+    if registry:
+        is_moe = plan_is_moe(plan) if is_moe is None else is_moe
+        points_source = plan_points_source(plan) if points_source is None else points_source
 
     collection = validate_native_collection(
         cell,
@@ -2377,11 +2361,8 @@ def _runtime_collection_summary(
         deployment=plan.deployment_profile(cell) if getattr(plan, "fpm_profile", None) is not None else None,
     )
     if plan is not None:
-        from .database import require_kda_real_kv, require_plan_clock
+        from .database import require_kda_real_kv
 
-        # A cell that was collected on another clock than its plan freezes fails here, when it is collected, and
-        # not only when the campaign is published.
-        require_plan_clock(plan, cell, collection)
         require_kda_real_kv(plan, cell, collection)
     if collection.execution_mode == "native_graph_policy":
         try:
@@ -2401,34 +2382,7 @@ def _runtime_collection_summary(
         summary["native_kvwarm"] = collection.kvwarm_meta
     if cell.workload_kind == "prefill":
         summary["measured_new_token_axis_count"] = len({int(point["total_prefill_tokens"]) for point in points})
-    # Only AISim's vLLM producer says whether the vLLM it ran on is one of the releases it was tested with. The
-    # summary of any other artifact keeps the keys it had.
-    if collection.producer_vllm_version_tested is not None:
-        summary["producer_vllm_version_tested"] = collection.producer_vllm_version_tested
-        if not collection.producer_vllm_version_tested:
-            logger.warning(
-                "FPM %s: vLLM %s is not a release AISim's vLLM launcher was tested with "
-                "(producer.vllm_version_tested is false in its rank files); the rows carry that release",
-                cell.cell_id,
-                collection.backend_version,
-            )
     return summary
-
-
-def _other_producer_hint(plan: FPMCollectionPlan) -> str:
-    """For the refusal of a checkpoint under a plan of AISim's vLLM producer: how to name the other producer.
-
-    A command that resumes without the option takes the producer of the archived plan, and the default, AISim's
-    launcher, when that plan cannot be read (config.py ``resolve_vllm_producer``). The checkpoint of a campaign
-    that Dynamo's worker collected then never matches. Empty for every other plan, whose refusal keeps the words
-    it had.
-    """
-    if not aisim_vllm_plan(plan):
-        return ""
-    return (
-        f": the plan was built for the vLLM producer {plan.options.vllm_producer!r}; when the campaign of the "
-        f"checkpoint was collected by the other producer, resume it with {VLLM_PRODUCER_OPTION}"
-    )
 
 
 def _validated_terminal_database(plan: FPMCollectionPlan, checkpoint: dict[str, Any]) -> bool:
@@ -2573,6 +2527,25 @@ def resume_legacy_profile_plan(
     return plan
 
 
+def _other_producer_hint(plan: FPMCollectionPlan) -> str:
+    """For the refusal of a checkpoint under a plan of AISim's vLLM producer: the usual cause, and the producer.
+
+    A command that resumes without the option takes the producer of the archived plan, and the default when that
+    plan cannot be read (config.py ``resolve_vllm_producer``). The checkpoint of a campaign that Dynamo's worker
+    collected then never matches a plan of AISim's launcher. Empty for every other plan, whose refusal keeps the
+    words it had.
+    """
+    from .selfbench_registry import OUTSIDE_THE_CONTRACT, plan_backend
+
+    if plan_backend(plan) is None or plan.backend not in OUTSIDE_THE_CONTRACT:
+        return ""
+    return (
+        ": an option or an input of the plan differs from those of the campaign. This plan is for the vLLM producer "
+        f"{plan.options.vllm_producer!r}; a campaign that Dynamo's vLLM worker collected is resumed with "
+        f"{USE_DYNAMO_PRODUCER}"
+    )
+
+
 def _load_checkpoint(path: Path, plan: FPMCollectionPlan, resume: bool) -> dict[str, Any]:
     if resume and path.exists():
         payload = json.loads(path.read_text())
@@ -2593,9 +2566,6 @@ def _runtime_timing_summary(raw_root: Path) -> dict[str, int | float]:
     """Summarize validated rank timing without treating merged artifacts as ranks."""
 
     rank_timings = []
-    # The GPU time a rank of AISim's vLLM producer measured for the run, present only when its GPU timing is
-    # complete (native_artifact.py validates it against the iteration groups).
-    rank_gpu_timings = []
     for path in sorted(raw_root.glob(f"**/{FPM_BENCHMARK_RESULT_GLOB}")):
         payload = json.loads(path.read_text())
         if payload.get("artifact_type") == "merged" or path.stem.endswith("_merged"):
@@ -2610,19 +2580,13 @@ def _runtime_timing_summary(raw_root: Path) -> dict[str, int | float]:
         if not isinstance(measured_iterations, (int, float)) or measured_iterations < 0:
             continue
         rank_timings.append((float(benchmark_elapsed), float(measured_iterations)))
-        measured_gpu = timing.get("measured_gpu_iteration_seconds")
-        if isinstance(measured_gpu, (int, float)) and not isinstance(measured_gpu, bool) and measured_gpu >= 0:
-            rank_gpu_timings.append(float(measured_gpu))
     if not rank_timings:
         return {}
-    summary: dict[str, int | float] = {
+    return {
         "runtime_rank_count": len(rank_timings),
         "benchmark_elapsed_seconds": max(value[0] for value in rank_timings),
         "measured_iteration_seconds": max(value[1] for value in rank_timings),
     }
-    if len(rank_gpu_timings) == len(rank_timings):
-        summary["measured_gpu_iteration_seconds"] = max(rank_gpu_timings)
-    return summary
 
 
 def _cell_runner(plan: FPMCollectionPlan, cell: FPMCell, manifest: Path, cell_dir: Path):
@@ -3140,14 +3104,13 @@ def _run_collection_impl(
 
     runtime_exec = Path(__file__).resolve().parent / "runtime" / "fpm_exec.sh"
     runtime_preflight = Path(__file__).resolve().parent / "runtime" / "preflight.py"
-    # An SGLang cell runs under the same gate, which then starts sglbench_preflight.py and no etcd. preflight.py
-    # checks a Dynamo vLLM image and is not staged for it.
-    sglang_plan = getattr(plan, "backend", "vllm") == "sglang"
-    sglang_runtime = sorted(runtime_exec.parent.glob(_SGLANG_RUNTIME_GLOB)) if sglang_plan else []
-    # A cell of AISim's vLLM producer runs under the gate's mode without etcd too, with vllmbench_preflight.py.
-    # preflight.py imports Dynamo's scheduler and is not staged for it.
-    vllmbench_plan = aisim_vllm_plan(plan)
-    vllmbench_runtime = sorted(runtime_exec.parent.glob(_VLLMBENCH_RUNTIME_GLOB)) if vllmbench_plan else []
+    from . import selfbench_host
+    from .selfbench_registry import plan_backend
+
+    # A cell of a backend of the self-benchmark registry runs under the same gate, which then starts the preflight
+    # of the backend and no etcd. preflight.py checks a Dynamo vLLM image and is not staged for it. The files of the
+    # backend are named by the launch of each cell (selfbench_host.py ``staged_files``).
+    selfbench = plan_backend(plan)
     adapter = _ADAPTER_DIRS.get(getattr(getattr(plan, "capability", None), "architecture", None))
     target_cells = _target_cells(plan, smoke=smoke, cell_limit=cell_limit)
 
@@ -3275,12 +3238,50 @@ def _run_collection_impl(
         # to disk reclamation. A retained measurement that contradicts its
         # samples needs a new attempt if the cell still awaits publication.
         try:
+            request_values = None
+            if selfbench is not None:
+                # The request values of a cell need no attempt, so the record of a passed cell is read from them
+                # again. The entries of the operator are read as before a launch (selfbench_host.py
+                # ``operator_entries``).
+                try:
+                    entries = selfbench_host.operator_entries(selfbench, plan, cell, generator_overrides, smoke=smoke)
+                    request_values = selfbench_host.request_values(
+                        plan, cell, entries.generator_overrides, smoke=smoke, entries=entries.request_values
+                    )
+                except (OSError, TypeError, ValueError):
+                    # An error of that reading does not keep the retained files of the cell from being checked.
+                    # They are held to the check of this refresh, with the arguments of the call below, so an
+                    # error of the check reaches the handler of the refresh, which fails a cell whose files
+                    # contradict it. Where the files are in order, the error of the reading is raised again,
+                    # and the handler skips the refresh of the cell.
+                    _runtime_collection_summary(
+                        cell,
+                        root / "cells" / cell.cell_id / "raw",
+                        expected_plan_sha256=plan.sha256,
+                        plan=plan,
+                        expected_attempt_id=_required_attempt_id(entry, cell.cell_id),
+                        backend=getattr(plan, "backend", "vllm"),
+                        is_moe=plan_is_moe(plan),
+                        points_source=plan_points_source(plan),
+                    )
+                    raise
             metadata = {
                 "total_gpus": cell.topology.total_gpus,
                 "point_source": cell.point_source,
                 "global_warmup_iterations": plan.options.warmup_iterations,
-                **_configured_sampling_metadata(plan, cell, smoke=smoke, bundle=instrumentation),
-                **_runtime_timing_summary(root / "cells" / cell.cell_id / "raw"),
+                **_configured_sampling_metadata(
+                    plan, cell, smoke=smoke, bundle=instrumentation, request_values=request_values
+                ),
+                **(
+                    _runtime_timing_summary(root / "cells" / cell.cell_id / "raw")
+                    if selfbench is None
+                    else {
+                        **selfbench_host.timing_summary(cell, root / "cells" / cell.cell_id / "raw"),
+                        **selfbench_host.environment_summary(
+                            cell, root / "cells" / cell.cell_id / "raw", archived_overrides
+                        ),
+                    }
+                ),
             }
             metadata.update(
                 _runtime_collection_summary(
@@ -3413,24 +3414,58 @@ def _run_collection_impl(
         slurm_results = None
         slurm_results_published = False
         try:
-            base_record.update(_configured_sampling_metadata(plan, cell, smoke=smoke, bundle=instrumentation))
+            request_values = None
+            if selfbench is not None:
+                # The entries of the operator under the names that a request replaces are read before anything of
+                # the cell is derived from the deployment inputs: what they give the request, and the inputs
+                # without the taken entries (selfbench_host.py ``operator_entries``, which holds the keys of the
+                # command in the pod spec to the backend as well). The request values of the cell follow from them
+                # and need no attempt.
+                with bind_generator_environment(generator_overrides, sensitive_values):
+                    entries = selfbench_host.operator_entries(selfbench, plan, cell, generator_overrides, smoke=smoke)
+                if entries.notice:
+                    logger.warning("%s", entries.notice)
+                request_values = selfbench_host.request_values(
+                    plan, cell, entries.generator_overrides, smoke=smoke, entries=entries.request_values
+                )
+            base_record.update(
+                _configured_sampling_metadata(
+                    plan, cell, smoke=smoke, bundle=instrumentation, request_values=request_values
+                )
+            )
             _atomic_json(checkpoint_path, checkpoint)
             # Public evidence and private delivery belong to one allocation.
             # Profile-free plans resolve afresh per attempt without changing their hash.
             system_spec = getattr(plan, "system_spec", None)
             if system_spec is None and getattr(plan, "fpm_profile", None) is None:
                 system_spec = _profile_free_system_spec(plan.system)
+            if selfbench is not None:
+                # One request stands for the attempt: both folders of the cell are written from it, so the request
+                # file of the retained folder and the one that is staged hold the same bytes.
+                request = selfbench_host.build_request(plan, cell, request_values, attempt_id=attempt_id)[0]
             worker_dir = cell_dir
             if private_delivery:
-                _render_cell(
-                    plan,
-                    cell,
-                    cell_dir,
-                    generator_overrides,
-                    smoke=smoke,
-                    resolve_environment=False,
-                    system_spec=system_spec,
-                )
+                if selfbench is not None:
+                    selfbench_host.render_cell(
+                        plan,
+                        cell,
+                        cell_dir,
+                        request=request,
+                        entries=entries,
+                        smoke=smoke,
+                        resolve_environment=False,
+                        system_spec=system_spec,
+                    )
+                else:
+                    _render_cell(
+                        plan,
+                        cell,
+                        cell_dir,
+                        generator_overrides,
+                        smoke=smoke,
+                        resolve_environment=False,
+                        system_spec=system_spec,
+                    )
                 # Retain only digest references. Pyxis staging must share the
                 # campaign filesystem, while the directory remains private.
                 delivery_directory = new_delivery_directory(
@@ -3439,15 +3474,27 @@ def _run_collection_impl(
                 worker_dir = Path(delivery_directory.name)
             worker_environment = {}
             with bind_generator_environment(generator_overrides, sensitive_values):
-                _render_cell(
-                    plan,
-                    cell,
-                    worker_dir,
-                    generator_overrides,
-                    smoke=smoke,
-                    system_spec=system_spec,
-                    **({"worker_environment": worker_environment} if private_delivery else {}),
-                )
+                if selfbench is not None:
+                    launch = selfbench_host.render_cell(
+                        plan,
+                        cell,
+                        worker_dir,
+                        request=request,
+                        entries=entries,
+                        smoke=smoke,
+                        system_spec=system_spec,
+                        **({"worker_environment": worker_environment} if private_delivery else {}),
+                    )
+                else:
+                    _render_cell(
+                        plan,
+                        cell,
+                        worker_dir,
+                        generator_overrides,
+                        smoke=smoke,
+                        system_spec=system_spec,
+                        **({"worker_environment": worker_environment} if private_delivery else {}),
+                    )
             manifest = worker_dir / FPM_MANIFEST_FILENAME
             run_script = worker_dir / FPM_RUN_SCRIPT_FILENAME
             env_script = worker_dir / FPM_ENV_FILENAME
@@ -3458,12 +3505,10 @@ def _run_collection_impl(
                     f"{FPM_ENV_FILENAME}, {FPM_RUN_SCRIPT_FILENAME}, and {RUNTIME_ENV_FILENAME}"
                 )
             execute_options = {}
-            if sglang_plan:
-                from .sglang_fpm_builder import gate_wait_seconds
-
-                # The host starts its clock before preflight. Give the gate its rendered budget plus
-                # time for preflight and teardown, including when the caller sets a longer benchmark timeout.
-                execute_options["timeout_seconds"] = max(4 * 3600, gate_wait_seconds(env_script.read_text()) + 3600)
+            if selfbench is not None:
+                # The host starts its clock before preflight. The launch gives the wait of the gate plus time for
+                # preflight and teardown (``Launch.host_timeout_seconds``).
+                execute_options["timeout_seconds"] = launch.host_timeout_seconds
             resource = _cell_runner(plan, cell, manifest, cell_dir)
             resource._private_values = sensitive_values
             resource._worker_environment = worker_environment
@@ -3512,10 +3557,12 @@ def _run_collection_impl(
                     env_script,
                     runtime_env,
                     runtime_exec,
-                    *([] if sglang_plan or vllmbench_plan else [runtime_preflight]),
+                    *([] if selfbench is not None else [runtime_preflight]),
                     *[
                         runtime_exec.parent / filename
-                        for filename in (_VLLMBENCH_MEMORY_OBSERVER_FILES if vllmbench_plan else _MEMORY_OBSERVER_FILES)
+                        for filename in (
+                            _MEMORY_OBSERVER_FILES if selfbench is None else _SELFBENCH_MEMORY_OBSERVER_FILES
+                        )
                         if (
                             instrumentation is None
                             and (_observe_runtime_memory(plan, cell) or _observe_runtime_execution(plan, cell))
@@ -3535,8 +3582,7 @@ def _run_collection_impl(
                         if adapter == "dsv41" or _glm_collection(plan)
                         else []
                     ),
-                    *sglang_runtime,
-                    *vllmbench_runtime,
+                    *(selfbench_host.staged_files(launch, worker_dir) if selfbench is not None else []),
                 ],
             )
             profile_version = (
@@ -3554,8 +3600,8 @@ def _run_collection_impl(
                 plan_sha256=plan.sha256,
                 attempt_id=attempt_id,
                 **profile_version,
-                # The pod records vLLM unless told otherwise, so only an SGLang plan passes the keyword.
-                **({"backend": "sglang"} if sglang_plan else {}),
+                # The pod records vLLM unless told otherwise, so only a plan of a registry backend passes the keyword.
+                **({"backend": selfbench.name} if selfbench is not None else {}),
             )
             _record_points_receipts(resource, pods, plan, cell, attempt_id, phase="before", smoke=smoke)
             phase_marks["stage_s"] = round(time.monotonic() - mark, 3)
@@ -3564,7 +3610,16 @@ def _run_collection_impl(
             _record_points_receipts(resource, pods, plan, cell, attempt_id, phase="after", smoke=smoke)
             phase_marks["execute_wall_s"] = round(time.monotonic() - mark, 3)
             mark = time.monotonic()
-            resource.collect(pods)
+            if selfbench is None:
+                resource.collect(pods)
+            else:
+                # Both runners look for a result by a pattern of names, which a file of another kind in the
+                # results folder also fits. A cell of a registry backend is asked for the result files that
+                # its request names (selfbench_host.py ``require_results``), in the folder the runner
+                # collected into.
+                resource.collect(pods, require_benchmark=False)
+                collected = slurm_results / "diagnostics" if slurm_results is not None else cell_dir
+                selfbench_host.require_results(cell, cell_dir, collected / "raw", pods)
             if slurm_results is not None:
                 _publish_slurm_results(slurm_results, cell_dir, cell, generator_overrides, publication_root)
                 slurm_results_published = True
@@ -3582,13 +3637,29 @@ def _run_collection_impl(
                 points_source=plan_points_source(plan),
             )
             write_producer_receipt(cell, cell_dir, plan_sha256=plan.sha256, attempt_id=attempt_id)
+            if selfbench is not None:
+                # The record of the cell names the retired variables that reached its pod from outside the
+                # inputs of the plan (selfbench_host.py ``environment_summary``), and the log says so once
+                # for the cell.
+                reported = selfbench_host.environment_summary(cell, cell_dir / "raw", archived_overrides)
+                for names in reported.values():
+                    logger.warning(
+                        "cell %s: the pod held %s, which no cell of the backend %s reads",
+                        cell.cell_id,
+                        ", ".join(names),
+                        selfbench.name,
+                    )
             checkpoint["cells"][cell.cell_id] = {
                 **base_record,
                 "status": "passed",
                 "artifact_dir": str(cell_dir),
                 "pods": pods,
                 **runtime_collection,
-                **_runtime_timing_summary(cell_dir / "raw"),
+                **(
+                    _runtime_timing_summary(cell_dir / "raw")
+                    if selfbench is None
+                    else {**selfbench_host.timing_summary(cell, cell_dir / "raw"), **reported}
+                ),
                 "collector_phase_seconds": dict(phase_marks),
             }
         except KeyboardInterrupt:

@@ -3,12 +3,13 @@
 # Modified from ai-dynamo/dynamo (Apache-2.0, https://github.com/ai-dynamo/dynamo),
 # components/src/dynamo/vllm/tests/test_vllm_instrumented_scheduler.py at
 # 77723136624bbcb3270725443f9026dcd6f45d27. See THIRD_PARTY_NOTICES.md.
-"""Unit tests of ``runtime/vllmbench_scheduler.py``: the benchmark grid, the prefill points and the point results.
+"""Unit tests of ``runtime/vllmbench_scheduler.py``: from the plan to the reported points.
 
-The generated and explicit grids with their axis helpers, fake-prefix and real-seed prefill points, the result
-envelope and the soft timeout, the save of a point, and the decode admission and steady steps. The stubs and
-fixtures shared by the scheduler test modules come from ``test_fpm_vllmbench_scheduler.py``, where the way
-these tests work is described. They need vLLM and skip as a whole where it is not installed.
+What the scheduler gives to the planning and does with the plan, the hold, fake-prefix and real-seed prefill
+points, the decode admission and steady steps, the save of a point, the time budget and the reports. The planning
+itself is tested in ``test_fpm_vllmbench_grid.py``, without vLLM. The stubs, the FAKE engine and the fixtures shared
+by the scheduler test modules come from ``test_fpm_vllmbench_scheduler.py``, where the way these tests work is
+described. They need vLLM and skip as a whole where it is not installed.
 """
 
 from __future__ import annotations
@@ -16,9 +17,10 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 import uuid
 from collections import deque
-from dataclasses import replace
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
@@ -29,1322 +31,951 @@ from tests.unit.collector._real_vllm import require_real_vllm
 
 require_real_vllm()
 
-from vllm.config import CUDAGraphMode
-from vllm.v1.kv_cache_interface import MambaSpec
-
 RUNTIME = Path(__file__).resolve().parents[3] / "collector/fpm_forward/runtime"
 # In the pod the runtime files lie flat in one directory and import each other by bare name. The directory goes
 # to the END of sys.path, so that it shadows nothing.
 if str(RUNTIME) not in sys.path:
     sys.path.append(str(RUNTIME))
 
+import selfbench_contract as contract
+import vllmbench_reports as reports_module
+import vllmbench_rules as rules
 import vllmbench_scheduler as scheduler_module
-import vllmbench_types as types_module
-from vllmbench_points import (
-    BenchmarkPoints,
-    PrefillPointCandidate,
-)
-from vllmbench_scheduler import (
-    EAGER_WARMUP_REASON,
-    BenchmarkConfig,
-    BenchmarkPoint,
-    SkippedBenchmarkPoint,
-    VllmBenchScheduler,
-    _BenchPhase,
-)
+from vllmbench_points import BenchmarkAdditionalConfig
+from vllmbench_scheduler import EAGER_WARMUP_REASON, BenchmarkPoint, _BenchPhase
 
-# The two autouse fixtures apply to the tests of this module once they are in its namespace.
+# The autouse fixture applies to the tests of this module once it is in its namespace.
 from .test_fpm_vllmbench_scheduler import (
-    _benchmark_capacity,
-    _benchmark_save_stub,
-    _install_test_capacity_preflight,
-    _isolate_synthetic_content_env,  # noqa: F401
+    _GPU_POINTS,
+    _bare_scheduler,
+    _benchmark,
+    _dp_run,
+    _FakeEngineCore,
+    _FakeWorkerTimer,
+    _gpu_run,
+    _make_full_attention_group,
+    _make_mamba_group,
+    _make_sliding_window_group,
+    _model_config,
+    _pass,
+    _read_reports,
+    _real_scheduler,
+    _Reports,
+    _request,
     _vllm_logs_reach_caplog,  # noqa: F401
+    needs_iteration_records,
 )
 
 pytestmark = pytest.mark.unit
 
 
 # ---------------------------------------------------------------------------
-# Decode-grid sizing must account for the +1-padded allocation
+# What the engine start reports
 # ---------------------------------------------------------------------------
-#
-# ``_bench_inject_fake_decode`` allocates ``ctx_len + 1`` tokens per request
-# (rounded UP to the next block boundary by the KV cache manager). If
-# ``_bench_generate_decode_grid`` keeps sizing ``max_batch`` from a raw
-# ``ctx_len`` token count it will under-count blocks per request and the
-# allocator will silently truncate the batch on boundary points
-# (``KV exhausted at ctx_len=...``). The benchmark would then record the
-# point under the wrong (over-stated) batch size.
 
 
-def _grid_stub_with_kv_capacity(num_gpu_blocks: int, block_size: int):
-    """Bypass ``__init__`` and populate only the attributes
-    ``_bench_generate_decode_grid`` reads."""
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_grid = []
-    stub._bench_config = BenchmarkConfig()
-    stub.cache_config = SimpleNamespace(
-        num_gpu_blocks=num_gpu_blocks,
-        enable_prefix_caching=True,
-    )
-    stub.block_size = block_size
-    stub.max_model_len = 256
-    stub.max_num_scheduled_tokens = 10_000
-    # Generous so the KV cap (not max_num_running_reqs) drives the boundary.
-    stub.max_num_running_reqs = 10_000
-    stub._bench_decode_capture_sizes = [8]
-    stub._bench_decode_cudagraph_mode = "FULL"
-    stub._bench_feasible_max_decode_batch_size = 0
-    return stub
+@pytest.fixture(scope="module")
+def tiny_model_config(tmp_path_factory):
+    return _model_config(tmp_path_factory.mktemp("tiny-model"))
 
 
-def test_decode_grid_sizes_max_batch_from_padded_allocation():
-    """Each emitted decode point's ``batch_size`` must be feasible at the
-    actual per-request allocation size of
-    ``ceil((ctx_len + 1) / block_size)`` blocks. A regression that sized
-    the cap from raw ``ctx_len`` would emit batches that the allocator
-    truncates -- e.g. ctx_len=block_size yields 2 blocks/req, but the
-    old code would advertise ``num_gpu_blocks // 1`` requests.
-    """
-    block_size = 16
-    num_gpu_blocks = 64
-    stub = _grid_stub_with_kv_capacity(num_gpu_blocks, block_size)
-
-    VllmBenchScheduler._bench_generate_decode_grid(stub)
-
-    assert len(stub._bench_grid) > 0, "decode grid should produce points"
-    for point in stub._bench_grid:
-        assert VllmBenchScheduler._bench_decode_point_feasible(stub, point.batch_size, point.total_kv_read_tokens), (
-            f"point total_kv={point.total_kv_read_tokens} batch_size={point.batch_size} exceeds live KV capacity"
-        )
-    assert stub._bench_feasible_max_decode_batch_size == num_gpu_blocks - 1
-    batch_sizes = {point.batch_size for point in stub._bench_grid}
-    assert {8, 9, 16, 32, num_gpu_blocks - 1}.issubset(batch_sizes)
-
-
-def test_decode_grid_first_ctx_yields_block_aligned_capacity():
-    """At ``ctx_len == block_size`` the per-request allocation is exactly
-    2 blocks (16 prompt + 1 placeholder = 17 tokens, rounded up). The
-    grid's largest batch for this ctx must respect that.
-    """
-    block_size = 16
-    num_gpu_blocks = 100
-    stub = _grid_stub_with_kv_capacity(num_gpu_blocks, block_size)
-
-    # One of the 100 blocks is the null sentinel, leaving 99 // 2 == 49.
-    assert VllmBenchScheduler._bench_decode_point_feasible(stub, 49, 49 * block_size)
-    assert not VllmBenchScheduler._bench_decode_point_feasible(stub, 50, 50 * block_size)
-
-
-def test_decode_grid_reserves_padding_and_sample_under_model_length():
-    """The fake request adds one prompt-padding token and samples one token."""
-    stub = _grid_stub_with_kv_capacity(num_gpu_blocks=64, block_size=16)
-    stub.max_model_len = 8
-
-    assert VllmBenchScheduler._bench_decode_point_feasible(stub, 1, 6)
-    assert not VllmBenchScheduler._bench_decode_point_feasible(stub, 1, 7)
-    assert VllmBenchScheduler._bench_max_decode_kv_read_tokens(stub, 1) == 6
-
-
-def test_decode_grid_accounts_for_all_hybrid_kv_cache_groups():
-    """Every KV-cache group allocates from the same physical block pool."""
-    block_size = 16
-    stub = _grid_stub_with_kv_capacity(num_gpu_blocks=100, block_size=block_size)
-    stub.kv_cache_manager = SimpleNamespace(
-        coordinator=SimpleNamespace(
-            single_type_managers=[
-                SimpleNamespace(block_size=16),
-                SimpleNamespace(block_size=32),
-            ]
-        )
+@pytest.fixture(scope="module")
+def tiny_moe_model_config(tmp_path_factory):
+    """The model of ``tiny_model_config`` with expert layers, whose decode contexts are warmed."""
+    return _model_config(
+        tmp_path_factory.mktemp("tiny-moe-model"),
+        architectures=["Qwen3MoeForCausalLM"],
+        model_type="qwen3_moe",
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=32,
+        decoder_sparse_step=1,
+        norm_topk_prob=True,
+        mlp_only_layers=[],
     )
 
-    # A 17-token allocation uses 2 + 1 blocks across the two groups.
-    assert VllmBenchScheduler._bench_decode_point_feasible(stub, 33, 33 * block_size)
-    assert not VllmBenchScheduler._bench_decode_point_feasible(stub, 34, 34 * block_size)
 
-
-def test_decode_block_footprint_excludes_cross_attention_groups():
-    stub = _grid_stub_with_kv_capacity(num_gpu_blocks=100, block_size=16)
-    cross_attention_manager = object.__new__(scheduler_module.CrossAttentionManager)
-    cross_attention_manager.block_size = 16
-    stub.kv_cache_manager = SimpleNamespace(
-        coordinator=SimpleNamespace(
-            single_type_managers=[
-                SimpleNamespace(block_size=16),
-                cross_attention_manager,
-            ]
-        )
+def _with_dataset(benchmark, tmp_path, monkeypatch, *, conversations=400, words=60) -> dict:
+    """The benchmark object with the dataset the launcher resolved, and a tokenizer of one token for each word."""
+    path = tmp_path / "dataset.json"
+    texts = [" ".join(f"word{index * step}" for step in range(1, words + 1)) for index in range(1, conversations + 1)]
+    path.write_text(json.dumps([{"conversations": [{"value": text}]} for text in texts]))
+    record = {
+        "path": str(path),
+        "sha256": contract.sha256_hex(path.read_bytes()),
+        "url": "https://example.com/dataset.json",
+        "downloaded": True,
+        "cache_dir": str(tmp_path),
+    }
+    tokenizer = SimpleNamespace(
+        encode=lambda text, add_special_tokens: [1 + sum(word.encode()) % 990 for word in text.split()]
     )
-
-    # The 17 decoder tokens consume two self-attention blocks and zero
-    # cross-attention blocks because the synthetic request has no encoder input.
-    assert VllmBenchScheduler._bench_blocks_per_req(stub, 17) == 2
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *args, **kwargs: tokenizer)
+    return {**benchmark, "dataset": record}
 
 
-def test_decode_grid_leaves_kv_cache_watermark_free():
-    block_size = 16
-    stub = _grid_stub_with_kv_capacity(num_gpu_blocks=100, block_size=block_size)
-    stub.kv_cache_manager = SimpleNamespace(watermark_blocks=3)
-
-    # 100 total - 1 null - 3 watermark leaves 96 blocks, or 48 requests.
-    assert VllmBenchScheduler._bench_decode_point_feasible(stub, 48, 48 * block_size)
-    assert not VllmBenchScheduler._bench_decode_point_feasible(stub, 49, 49 * block_size)
+def _make_every_shape_eager(scheduler) -> None:
+    """Before the plan: no graph is captured, so every shape runs a replica first."""
+    empty = {"prefill_capture_sizes": [], "decode_capture_sizes": []}
+    scheduler._bench_graph = {**scheduler._bench_graph, **empty, "prefill_mode": "NONE", "decode_mode": "NONE"}
 
 
-def test_decode_grid_uses_live_free_block_count_after_manager_reservations():
-    block_size = 16
-    stub = _grid_stub_with_kv_capacity(num_gpu_blocks=100, block_size=block_size)
-    stub.kv_cache_manager = SimpleNamespace(
-        watermark_blocks=3,
-        block_pool=SimpleNamespace(get_num_free_blocks=lambda: 90),
-    )
-
-    # The pool has already removed null/sink reservations: (90 - 3) // 2.
-    assert VllmBenchScheduler._bench_decode_point_feasible(stub, 43, 43 * block_size)
-    assert not VllmBenchScheduler._bench_decode_point_feasible(stub, 44, 44 * block_size)
-
-
-def test_decode_grid_uses_common_attention_dp_capacity():
-    # Regression for a DEP4 GLM-5.2 run where vLLM auto-fit two ranks to
-    # 5,987 blocks / 383,168 tokens and two ranks to 5,486 blocks / 351,104
-    # tokens. Independent grids had the same count but diverged at point 20:
-    # 383,103 versus 351,039 total KV-read tokens.
-    larger_rank = _grid_stub_with_kv_capacity(num_gpu_blocks=5_987, block_size=64)
-    smaller_rank = _grid_stub_with_kv_capacity(num_gpu_blocks=5_486, block_size=64)
-    larger_rank.max_model_len = 383_168
-    smaller_rank.max_model_len = 351_104
-    capture_sizes = [
-        1,
-        2,
-        4,
-        *range(8, 257, 8),
-        *range(272, 513, 16),
-    ]
-    for stub in (larger_rank, smaller_rank):
-        stub.max_num_scheduled_tokens = 8_192
-        stub.max_num_running_reqs = 1_024
-        stub._bench_decode_capture_sizes = capture_sizes
-    common = _benchmark_capacity(
-        max_model_len=351_104,
-        max_num_scheduled_tokens=8_192,
-        max_num_running_reqs=1_024,
-        usable_blocks_without_watermark=5_485,
-        usable_blocks_with_watermark=5_485,
-    )
-    larger_rank._bench_negotiated_capacity = common
-    smaller_rank._bench_negotiated_capacity = common
-
-    VllmBenchScheduler._bench_generate_decode_grid(larger_rank)
-    VllmBenchScheduler._bench_generate_decode_grid(smaller_rank)
-
-    larger_grid = [point.__dict__ for point in larger_rank._bench_grid]
-    smaller_grid = [point.__dict__ for point in smaller_rank._bench_grid]
-    assert larger_grid == smaller_grid
-    # Steady-coordinate normalization merges each batch's sub-2B presets into
-    # one point, so batch=1 keeps 19 ladder entries and its feasibility
-    # boundary sits at index 18.
-    assert len(larger_grid) == 1_266
-    assert larger_rank._bench_grid[18].total_kv_read_tokens == 351_039
-
-    # The common grid must remain feasible under each rank's original local
-    # capacity when the conservative shared envelope is removed.
-    for stub in (larger_rank, smaller_rank):
-        stub._bench_negotiated_capacity = None
-        assert all(
-            VllmBenchScheduler._bench_decode_point_feasible(stub, point.batch_size, point.total_kv_read_tokens)
-            for point in stub._bench_grid
-        )
-
-
-@pytest.mark.parametrize(
-    ("mode", "prefill_points", "decode_points", "expected_missing_phases"),
-    [
-        ("prefill", 0, 0, ["prefill"]),
-        ("decode", 0, 0, ["decode"]),
-        ("agg", 0, 0, ["prefill", "decode"]),
-        ("agg", 1, 0, ["decode"]),
-        ("agg", 0, 1, ["prefill"]),
-        ("agg", 1, 1, []),
-    ],
-)
-def test_benchmark_grid_tracks_each_requested_empty_phase(mode, prefill_points, decode_points, expected_missing_phases):
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_config = BenchmarkConfig(mode=mode)
-    stub._bench_explicit_points = None
-    stub._bench_grid = deque()
-    stub._bench_grid_built = False
-    stub._bench_missing_phases = []
-    _install_test_capacity_preflight(stub)
-
-    def generate_prefill_grid():
-        stub._bench_grid.extend(BenchmarkPoint(point_type="prefill") for _ in range(prefill_points))
-
-    def generate_decode_grid():
-        stub._bench_grid.extend(BenchmarkPoint(point_type="decode") for _ in range(decode_points))
-
-    stub._bench_generate_prefill_grid = generate_prefill_grid
-    stub._bench_generate_decode_grid = generate_decode_grid
-
-    VllmBenchScheduler._bench_build_grid(stub)
-
-    assert stub._bench_expected_points == prefill_points + decode_points
-    assert stub._bench_missing_phases == expected_missing_phases
-
-
-def test_benchmark_grid_has_no_point_cap():
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_config = BenchmarkConfig(mode="prefill")
-    stub._bench_explicit_points = None
-    stub._bench_grid = deque()
-    stub._bench_grid_built = False
-    stub._bench_missing_phases = []
-    stub._bench_grid_error = None
-    _install_test_capacity_preflight(stub)
-
-    def generate_prefill_grid():
-        stub._bench_grid.extend(
-            BenchmarkPoint(point_type="prefill", total_prefill_tokens=index) for index in range(1, 4098)
-        )
-
-    stub._bench_generate_prefill_grid = generate_prefill_grid
-
-    VllmBenchScheduler._bench_build_grid(stub)
-
-    assert stub._bench_expected_points == 4097
-    real_points = [point for point in stub._bench_grid if EAGER_WARMUP_REASON not in point.sample_reasons]
-    assert len(real_points) == 4097
-    assert [point.benchmark_id for point in real_points] == list(range(1, 4098))
-    assert stub._bench_grid_error is None
-
-
-def test_benchmark_grid_assigns_stable_contiguous_ids_and_digest():
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_config = BenchmarkConfig(mode="prefill")
-    stub._bench_explicit_points = None
-    stub._bench_grid = deque()
-    stub._bench_grid_built = False
-    stub._bench_missing_phases = []
-    stub._bench_grid_error = None
-    _install_test_capacity_preflight(stub)
-
-    def generate_prefill_grid():
-        stub._bench_grid.extend(
-            [
-                BenchmarkPoint(point_type="prefill", total_prefill_tokens=8),
-                BenchmarkPoint(point_type="prefill", total_prefill_tokens=16),
-            ]
-        )
-
-    stub._bench_generate_prefill_grid = generate_prefill_grid
-
-    VllmBenchScheduler._bench_build_grid(stub)
-
-    real_points = [point for point in stub._bench_grid if EAGER_WARMUP_REASON not in point.sample_reasons]
-    warmup_points = [point for point in stub._bench_grid if EAGER_WARMUP_REASON in point.sample_reasons]
-    # Real points own the contiguous 1..N range (native-artifact contract);
-    # discarded eager-warmup replicas take IDs after the real range even
-    # though they execute first.
-    assert [point.benchmark_id for point in real_points] == [1, 2]
-    assert [point.benchmark_id for point in warmup_points] == [3, 4]
-    assert len(stub._bench_grid_digest) == 64
-
-
-def _explicit_grid_stub(mode="agg", points=None):
-    stub = _grid_stub_with_kv_capacity(num_gpu_blocks=64, block_size=8)
-    stub._bench_config = BenchmarkConfig(mode=mode)
-    stub._bench_grid = deque()
-    stub._bench_grid_built = False
-    stub._bench_missing_phases = []
-    stub._bench_hash_block_size = 8
-    stub._bench_prefill_capture_sizes = [8, 16]
-    stub._bench_prefill_cudagraph_mode = "PIECEWISE"
-    stub.num_lookahead_tokens = 0
-    stub.num_spec_tokens = 0
-    stub._bench_skipped_points = []
-    stub._bench_explicit_points = BenchmarkPoints.model_validate(
-        points
-        or {
-            "schema_version": 1,
-            "prefill": [
-                {
-                    "total_prefill_tokens": 8,
-                    "total_kv_read_tokens": 0,
-                    "batch_size": 1,
-                }
-            ],
-            "decode": [{"total_kv_read_tokens": 16, "batch_size": 1}],
-        }
-    )
-    _install_test_capacity_preflight(stub)
-    return stub
-
-
-@pytest.mark.parametrize(
-    ("mode", "expected_points"),
-    [
-        ("prefill", [("prefill", 8, 0, 1)]),
-        ("decode", [("decode", 0, 16, 1)]),
-        ("agg", [("prefill", 8, 0, 1), ("decode", 0, 16, 1)]),
-    ],
-)
-def test_explicit_points_replace_generated_grid(mode, expected_points):
-    stub = _explicit_grid_stub(mode)
-
-    VllmBenchScheduler._bench_build_grid(stub)
-
-    assert [
-        (
-            point.point_type,
-            point.total_prefill_tokens,
-            point.total_kv_read_tokens,
-            point.batch_size,
-        )
-        for point in stub._bench_grid
-    ] == expected_points
-    assert [point.benchmark_id for point in stub._bench_grid] == list(range(1, len(expected_points) + 1))
-    assert all("explicit" in point.sample_reasons for point in stub._bench_grid)
-
-
-def test_empty_explicit_points_are_a_noop():
-    stub = _explicit_grid_stub(
-        "agg",
-        {"schema_version": 1, "prefill": [], "decode": []},
-    )
-
-    VllmBenchScheduler._bench_build_grid(stub)
-
-    assert list(stub._bench_grid) == []
-    assert stub._bench_expected_points == 0
-    assert stub._bench_missing_phases == []
-
-
-def test_explicit_infeasible_point_reports_source_index():
-    stub = _explicit_grid_stub(
-        "prefill",
-        {
-            "schema_version": 1,
-            "prefill": [
-                {
-                    "total_prefill_tokens": 10_001,
-                    "total_kv_read_tokens": 0,
-                    "batch_size": 1,
-                }
-            ],
-            "decode": [],
-        },
-    )
-
-    with pytest.raises(ValueError, match=r"prefill\[0\].*infeasible"):
-        VllmBenchScheduler._bench_build_grid(stub)
-
-
-@pytest.mark.parametrize("kv_read_tokens", [0, 12288])
-def test_prefill_feasibility_uses_native_split_with_local_prefix(kv_read_tokens):
-    stub = _explicit_grid_stub("prefill")
-    stub.need_mamba_block_aligned_split = True
-    stub._mamba_block_aligned_split = MagicMock(return_value=128)
-
-    scheduled = stub._bench_prefill_scheduled_tokens_per_req(kv_read_tokens + 192, kv_read_tokens)
-
-    assert scheduled == 128
-    (request, new_tokens), kwargs = stub._mamba_block_aligned_split.call_args
-    assert new_tokens == 192
-    assert request.num_computed_tokens == 0
-    assert request.num_prompt_tokens == request.num_tokens == kv_read_tokens + 192
-    assert request.shared_prefix_boundary == 0
-    assert kwargs == {"num_new_local_computed_tokens": kv_read_tokens}
-
-
-@pytest.mark.parametrize("generated", [False, True])
-def test_prefill_grid_rejects_native_split_before_measurement(generated):
-    # Plenty of capacity isolates the native KDA split from shared-pool
-    # feasibility: four 192-token prompts first schedule four 128-token chunks.
-    stub = _explicit_grid_stub("prefill")
-    stub.cache_config.num_gpu_blocks = 1024
-    stub.cache_config.block_size = 1536
-    stub.need_mamba_block_aligned_split = True
-    stub._mamba_block_aligned_split = MagicMock(return_value=128)
-    candidate = PrefillPointCandidate(total_prefill_tokens=768, total_kv_read_tokens=0, batch_size=4)
-
-    if generated:
-        assert stub._bench_materialize_prefill_candidate(candidate, "prefill[273]", generated=True) is None
-    else:
-        with pytest.raises(ValueError, match=r"prefill\[273\].*infeasible"):
-            stub._bench_materialize_prefill_candidate(candidate, "prefill[273]")
-
-    supported = candidate.model_copy(update={"total_prefill_tokens": 512})
-    point = stub._bench_materialize_prefill_candidate(supported, "prefill[272]", generated=generated)
-    assert point is not None
-    assert point.total_prefill_tokens == 512
-    assert point.batch_size == 4
-
-
-def test_explicit_decode_respects_scheduled_token_limit():
-    stub = _explicit_grid_stub(
-        "decode",
-        {
-            "schema_version": 1,
-            "prefill": [],
-            "decode": [{"total_kv_read_tokens": 2, "batch_size": 2}],
-        },
-    )
-    # The limit is read through the negotiated capacity envelope, so the
-    # constraint must be installed there rather than on the stub attribute.
-    _install_test_capacity_preflight(stub, _benchmark_capacity(max_num_scheduled_tokens=1))
-
-    with pytest.raises(ValueError, match=r"decode\[0\].*infeasible"):
-        VllmBenchScheduler._bench_build_grid(stub)
-
-
-def test_explicit_runtime_failure_is_not_silently_skipped():
-    stub = _explicit_grid_stub("decode")
-    VllmBenchScheduler._bench_build_grid(stub)
-    point = stub._bench_grid[0]
-
-    with pytest.raises(RuntimeError, match=r"benchmark_id=1.*injection_failed"):
-        VllmBenchScheduler._bench_skip_point(stub, point, "injection_failed")
-
-
-# ---------------------------------------------------------------------------
-# Prefill KV-read grid and seed lifecycle
-# ---------------------------------------------------------------------------
+def _moe_request(tmp_path, **changes) -> dict:
+    return _request(tmp_path, **{"points": _GPU_POINTS, "experts": True, **changes})
 
 
 @pytest.mark.parametrize("hash_lookahead", [None, 0, 1, 3])
 def test_benchmark_hasher_uses_vllm_hash_granularity(monkeypatch, tmp_path, hash_lookahead):
-    parent_init_args = {}
-
-    def fake_parent_init(self, **kwargs):
-        parent_init_args.update(kwargs)
-        self.block_size = kwargs["block_size"]
-        self.cache_config = SimpleNamespace(
-            enable_prefix_caching=True,
-            prefix_caching_hash_algo="builtin",
-        )
-
-    monkeypatch.setattr(
-        scheduler_module.AsyncScheduler,
-        "__init__",
-        fake_parent_init,
-    )
-    caching_hash_fn = MagicMock()
-    monkeypatch.setattr(
-        scheduler_module,
-        "get_hash_fn_by_name",
-        MagicMock(return_value=caching_hash_fn),
-    )
-    monkeypatch.setattr(
-        scheduler_module,
-        "init_none_hash",
-        MagicMock(),
-    )
-    block_hasher = MagicMock()
-    block_hasher_factory = MagicMock(return_value=block_hasher)
-    monkeypatch.setattr(
-        scheduler_module,
-        "get_request_block_hasher",
-        block_hasher_factory,
-    )
-    monkeypatch.delenv(
-        scheduler_module.ENV_FPM_BENCHMARK_OUTPUT_PATH,
-        raising=False,
-    )
-
-    vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            data_parallel_index=0,
-            data_parallel_size=1,
-            data_parallel_master_ip="127.0.0.1",
+    caching_hash_fn, block_hasher = MagicMock(), MagicMock()
+    factory = MagicMock(return_value=block_hasher)
+    monkeypatch.setattr(scheduler_module, "get_hash_fn_by_name", MagicMock(return_value=caching_hash_fn))
+    monkeypatch.setattr(scheduler_module, "init_none_hash", MagicMock())
+    monkeypatch.setattr(scheduler_module, "get_request_block_hasher", factory)
+    stub = _bare_scheduler(
+        _bench_hash_block_size=16,
+        cache_config=SimpleNamespace(enable_prefix_caching=True, prefix_caching_hash_algo="builtin"),
+        _bench_config=SimpleNamespace(
+            request=_request(tmp_path),
+            clock="host",
+            clock_reason=None,
+            gc={"policy": "default", "freeze_interval_seconds": 60.0},
         ),
-        additional_config={"benchmark": {"output_path": str(tmp_path / "benchmark.json")}},
+        _bench_read_facts=MagicMock(return_value="facts"),
+        _bench_graph={},
+    )
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=1, pipeline_parallel_size=1), speculative_config=None
     )
     if hash_lookahead is not None:
         vllm_config.num_hash_lookahead_tokens = hash_lookahead
-    scheduler = VllmBenchScheduler(
-        vllm_config=vllm_config,
-        kv_cache_config=object(),
-        structured_output_manager=object(),
-        block_size=32,
-        hash_block_size=16,
-    )
 
-    assert parent_init_args["hash_block_size"] == 16
-    assert scheduler._bench_hash_block_size == 16
-    assert scheduler._bench_block_hasher is block_hasher
+    assert stub._bench_start(vllm_config) == "facts"
+
+    assert stub._bench_block_hasher is block_hasher
     expected_kwargs = {"num_hash_lookahead_tokens": hash_lookahead} if hash_lookahead else {}
-    block_hasher_factory.assert_called_once_with(16, caching_hash_fn, **expected_kwargs)
+    factory.assert_called_once_with(16, caching_hash_fn, **expected_kwargs)
 
 
-def test_agg_resolves_piecewise_prefill_and_full_decode_capture_views(tmp_path):
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._fpm_dp_rank = 0
-    stub.max_num_running_reqs = 8
-    stub._bench_hash_block_size = 16
-    stub.cache_config = SimpleNamespace(enable_prefix_caching=False)
-    vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            data_parallel_size=1,
-            data_parallel_master_ip="127.0.0.1",
-        ),
-        additional_config={"benchmark": {"mode": "agg", "output_path": str(tmp_path / "out.json")}},
-        compilation_config=SimpleNamespace(
-            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
-            cudagraph_capture_sizes=[1, 2, 4, 8, 16],
-            max_cudagraph_capture_size=16,
-        ),
-        speculative_config=None,
-    )
+def test_the_facts_say_what_the_engine_is_and_the_rules_read_them(tiny_model_config, tmp_path):
+    scheduler = _real_scheduler(tiny_model_config, tmp_path)
 
-    VllmBenchScheduler._bench_init(stub, vllm_config)
-
-    assert stub._bench_prefill_cudagraph_mode == "PIECEWISE"
-    assert stub._bench_prefill_capture_sizes == [1, 2, 4, 8, 16]
-    assert stub._bench_decode_cudagraph_mode == "FULL"
-    assert stub._bench_decode_capture_sizes == [1, 2, 4, 8]
-    assert stub._bench_max_cudagraph_capture_size == 16
-
-
-def test_cudagraph_disabled_uses_geometric_fallback(tmp_path):
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._fpm_dp_rank = 0
-    stub.max_num_running_reqs = 8
-    stub._bench_hash_block_size = 16
-    stub.cache_config = SimpleNamespace(enable_prefix_caching=False)
-    vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            data_parallel_size=1,
-            data_parallel_master_ip="127.0.0.1",
-        ),
-        additional_config={
-            "benchmark": {
-                "mode": "prefill",
-                "output_path": str(tmp_path / "out.json"),
-            }
-        },
-        compilation_config=SimpleNamespace(
-            cudagraph_mode=CUDAGraphMode.NONE,
-            cudagraph_capture_sizes=[],
-            max_cudagraph_capture_size=0,
-        ),
-        speculative_config=None,
-    )
-
-    VllmBenchScheduler._bench_init(stub, vllm_config)
-
-    assert stub._bench_prefill_cudagraph_mode == "NONE"
-    assert stub._bench_decode_cudagraph_mode == "NONE"
-    assert scheduler_module._cudagraph_axis_points([], 10) == [
-        1,
-        2,
-        4,
-        8,
-        10,
-    ]
-
-
-def test_decode_benchmark_rejects_speculative_decoding(tmp_path):
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._fpm_dp_rank = 0
-    stub.max_num_running_reqs = 8
-    stub._bench_hash_block_size = 16
-    stub.cache_config = SimpleNamespace(enable_prefix_caching=False)
-    vllm_config = SimpleNamespace(
-        additional_config={
-            "benchmark": {
-                "mode": "decode",
-                "output_path": str(tmp_path / "out.json"),
-            }
-        },
-        compilation_config=SimpleNamespace(
-            cudagraph_mode=CUDAGraphMode.NONE,
-            cudagraph_capture_sizes=[],
-            max_cudagraph_capture_size=0,
-        ),
-        speculative_config=object(),
-    )
-
-    with pytest.raises(ValueError, match="does not yet support speculative"):
-        VllmBenchScheduler._bench_init(stub, vllm_config)
+    reports = _read_reports(scheduler)
+    facts = reports.facts[0]
+    assert reports.order() == ["facts"]
+    assert facts["limits"] == {
+        "max_model_len": 1024,
+        "max_num_scheduled_tokens": 128,
+        "max_num_running_reqs": 16,
+        "num_gpu_blocks": 2000,
+    }
+    assert (facts["block_tokens"], facts["vocab_size"]) == (16, 1000)
+    model = facts["engine"]["model"]
+    assert (model["has_expert_layers"], model["has_state_layers"]) == (False, False)
+    assert facts["engine"]["recurrent_state"]["initialization"] == "unchanged"
+    # The planning takes the graphs from the same block, with the decode sizes as they are configured.
+    graph = facts["engine"]["graph"]
+    assert scheduler._bench_planning_blocks()["graphs"] == {
+        "prefill_mode": graph["prefill_mode"],
+        "decode_mode": graph["decode_mode"],
+        "prefill_sizes": graph["prefill_capture_sizes"],
+        "decode_sizes": graph["decode_capture_sizes"],
+    }
+    assert scheduler._bench_active is True and scheduler._bench_phase is _BenchPhase.HOLD
+    scheduler._bench_deactivate()
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "message"),
+    ("change", "reason", "text"),
     [
-        ("prefill_max_new_token_samples", 1, "must be at least 2"),
-        ("prefill_max_kv_read_token_samples", 1, "must be at least 2"),
-        ("decode_max_kv_read_token_samples", 1, "must be at least 2"),
-        ("decode_max_batch_size_samples", 1, "must be at least 2"),
-        ("prefix_max_batch_size_samples", 0, "must be positive"),
+        (lambda c: setattr(c, "speculative_config", object()), "engine_refused", "does not yet support speculative"),
+        (
+            lambda c: setattr(c.parallel_config, "pipeline_parallel_size", 2),
+            "engine_refused",
+            "does not yet support pipeline",
+        ),
+        (
+            lambda c: setattr(c.compilation_config, "cudagraph_capture_sizes", ["many"]),
+            rules.REASON_ENGINE_FACTS_UNREADABLE,
+            "ValueError: invalid literal",
+        ),
+    ],
+    ids=["speculative_decoding", "pipeline_parallel", "a_fact_that_cannot_be_read"],
+)
+def test_an_engine_that_cannot_run_the_benchmark_reports_why_before_it_ends(
+    tiny_model_config, tmp_path, change, reason, text
+):
+    built = _real_scheduler(tiny_model_config, tmp_path / "built")
+    built._bench_deactivate()
+    benchmark = _benchmark(tmp_path, _request(tmp_path, points=_GPU_POINTS))
+    vllm_config = built.vllm_config
+    change(vllm_config)
+    vllm_config.additional_config = BenchmarkAdditionalConfig({}, benchmark)
+    built._bench_active = False
+
+    with pytest.raises((RuntimeError, ValueError), match=text):
+        built._bench_init(vllm_config)
+
+    assert built._bench_active is False
+    reports = _Reports(benchmark)
+    assert reports.order() == ["refused"]
+    assert reports.refused[0]["reason"] == reason and text in reports.refused[0]["text"]
+
+
+def test_the_launchers_reason_for_the_host_clock_replaces_the_schedulers(tiny_model_config, tmp_path):
+    benchmark = _benchmark(
+        tmp_path, _request(tmp_path, points=_GPU_POINTS), clock="host", clock_reason="record_order_hazard"
+    )
+
+    scheduler = _real_scheduler(tiny_model_config, tmp_path, benchmark=benchmark)
+
+    assert _read_reports(scheduler).facts[0]["timing"] == {"enabled": False, "reason": "record_order_hazard"}
+    scheduler._bench_deactivate()
+
+
+@pytest.mark.parametrize(
+    ("asked", "state_layers", "ranks", "expected"),
+    [
+        ("auto", False, 1, False),
+        ("auto", True, 1, True),
+        # A rank that misses would stage its prefix again while the others wait at the barrier.
+        ("auto", True, 2, False),
+        ("real", False, 1, True),
+        ("synthetic", True, 1, False),
     ],
 )
-def test_benchmark_rejects_invalid_sampling_limits(tmp_path, field, value, message):
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    config = {"output_path": str(tmp_path / "out.json"), field: value}
-    vllm_config = SimpleNamespace(additional_config={"benchmark": config})
-
-    with pytest.raises(ValueError, match=message):
-        VllmBenchScheduler._bench_init(stub, vllm_config)
-
-
-def _prefill_grid_stub(
-    *,
-    block_size: int = 8,
-    num_gpu_blocks: int = 64,
+def test_whether_a_cached_prefix_is_computed_follows_the_request_and_the_layout(
+    tiny_model_config, tmp_path, asked, state_layers, ranks, expected
 ):
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_grid = []
-    stub._bench_config = BenchmarkConfig()
-    stub.max_num_scheduled_tokens = 40
-    stub.max_num_running_reqs = 8
-    stub.max_model_len = 128
-    stub.cache_config = SimpleNamespace(num_gpu_blocks=num_gpu_blocks)
-    stub.block_size = block_size
-    stub._bench_hash_block_size = block_size
-    stub._bench_prefill_capture_sizes = [8, 16]
-    stub._bench_prefill_cudagraph_mode = "PIECEWISE"
-    stub.num_lookahead_tokens = 0
-    stub.num_spec_tokens = 0
-    _install_test_capacity_preflight(
-        stub,
-        _benchmark_capacity(
-            max_model_len=stub.max_model_len,
-            max_num_scheduled_tokens=stub.max_num_scheduled_tokens,
-            max_num_running_reqs=stub.max_num_running_reqs,
-            usable_blocks_without_watermark=num_gpu_blocks - 1,
-        ),
-    )
-    return stub
+    """Synthetic prefix blocks carry no recurrent state, so a hybrid layout never hits them."""
+    groups = [_make_full_attention_group(["layer"])] + ([_make_mamba_group(["state"])] if state_layers else [])
+    request = _request(tmp_path, phases=["prefill"], points=_GPU_POINTS, ranks=ranks, state={"prefill_prefix": asked})
+
+    scheduler = _real_scheduler(tiny_model_config, tmp_path, benchmark=_benchmark(tmp_path, request), groups=groups)
+
+    assert scheduler._bench_real_prefix is expected
+    scheduler._bench_deactivate()
 
 
-def test_cudagraph_axis_keeps_all_boundaries_and_geometric_tail():
-    assert scheduler_module._cudagraph_axis_points([1, 2, 4, 8], 32) == [
-        1,
-        2,
-        3,
-        4,
-        5,
-        8,
-        9,
-        16,
-        32,
-    ]
+# ---------------------------------------------------------------------------
+# The plan and the hold
+# ---------------------------------------------------------------------------
 
 
-def test_uniform_axis_limit_retains_endpoints_and_evenly_removes_middle():
-    values = list(range(10))
-
-    assert scheduler_module._uniformly_limit_axis(values, 4) == [
-        0,
-        3,
-        6,
-        9,
-    ]
-    assert scheduler_module._uniformly_limit_axis(values, 10) == values
-    with pytest.raises(ValueError, match="at least 2"):
-        scheduler_module._uniformly_limit_axis(values, 1)
+def _planned_scheduler(model_config, tmp_path, **config):
+    """A scheduler after its first pass: it has planned, reported the plan and waits."""
+    scheduler = _real_scheduler(model_config, tmp_path, **config)
+    assert scheduler._bench_step() is None
+    return scheduler
 
 
-def test_cudagraph_axis_limit_preserves_eager_tail_below_twenty_percent():
-    capture_sizes = list(range(1, 41))
-    candidates = scheduler_module._cudagraph_axis_points(capture_sizes, 80)
+def test_the_first_pass_plans_and_the_engine_holds_until_it_is_released(tiny_model_config, tmp_path):
+    scheduler = _planned_scheduler(tiny_model_config, tmp_path)
 
-    assert candidates == [*range(1, 42), 80]
-    assert scheduler_module._limit_cudagraph_axis(candidates, capture_sizes, 4) == [1, 40, 41, 80]
+    for _ in range(3):
+        # An empty pass of the parent: ``schedule()`` returns, so the engine sees a shutdown.
+        assert scheduler.schedule().total_num_scheduled_tokens == 0
+    reports = _read_reports(scheduler)
+    assert reports.order() == ["facts", "plan"]
+    plan = reports.plan[0]
+    assert (plan["expected_points"], plan["dataset"]) == (4, None)
+    assert plan["planning"]["warmup"] == {"strategy": "none", "skip_reason": "dense_model_content_insensitive"}
+    reports.hold()
+    assert scheduler._bench_phase is _BenchPhase.HOLD and scheduler.requests == {}
 
-
-def test_cudagraph_axis_limit_preserves_eager_tail_at_twenty_percent():
-    capture_sizes = list(range(1, 9))
-    candidates = scheduler_module._cudagraph_axis_points(capture_sizes, 10)
-
-    assert candidates == list(range(1, 11))
-    assert scheduler_module._limit_cudagraph_axis(candidates, capture_sizes, 5) == [1, 5, 8, 9, 10]
-
-
-def test_cudagraph_axis_limit_uniformly_samples_tail_above_twenty_percent():
-    capture_sizes = [8]
-    candidates = scheduler_module._cudagraph_axis_points(capture_sizes, 64)
-
-    assert candidates == [8, 9, 16, 32, 64]
-    assert scheduler_module._limit_cudagraph_axis(candidates, capture_sizes, 3) == [8, 16, 64]
+    config = scheduler._bench_config
+    reports_module.write_go(config.reports, config.run_id, plan["digest"])
+    scheduler._bench_step()
+    assert scheduler._bench_phase is _BenchPhase.WARMUP and len(scheduler.requests) == 1
+    scheduler._bench_abort(RuntimeError("the test is over"))
 
 
-def test_cudagraph_axis_appends_exact_non_power_of_two_limit():
-    assert scheduler_module._cudagraph_axis_points([256], 1000) == [
-        256,
-        257,
-        512,
-        1000,
-    ]
+def test_a_release_of_another_plan_ends_the_run(tiny_model_config, tmp_path):
+    scheduler = _planned_scheduler(tiny_model_config, tmp_path)
+    config = scheduler._bench_config
+    reports_module.write_go(config.reports, config.run_id, "0" * 64)
+
+    with pytest.raises(ValueError, match="go.json: digest is"):
+        scheduler.schedule()
+
+    failed = _read_reports(scheduler).failed[0]
+    assert (failed["reason"], failed["benchmark_id"], failed["end"]) == ("vllm:benchmark_aborted", None, None)
 
 
-def test_cudagraph_axis_does_not_add_eager_tail_below_larger_capture():
-    assert scheduler_module._cudagraph_axis_points([8, 64], 32) == [
-        8,
-        9,
-        32,
-    ]
-
-
-def test_iteration_totals_are_distributed_evenly_and_exactly():
-    assert scheduler_module._balanced_partition(513, 4) == [
-        129,
-        128,
-        128,
-        128,
-    ]
-    assert scheduler_module._balanced_partition(40, 3, unit=8, minimum_units=1) == [16, 16, 8]
-    assert VllmBenchScheduler._bench_decode_context_lengths(10, 3) == [4, 3, 3]
-
-
-def test_prefill_grid_uses_total_tokens_and_piecewise_boundaries():
-    stub = _prefill_grid_stub()
-
-    VllmBenchScheduler._bench_generate_prefill_grid(stub)
-
-    total_tokens = {point.total_prefill_tokens for point in stub._bench_grid}
-    assert total_tokens == {8, 9, 16, 17, 32, 40}
-    assert any(point.total_kv_read_tokens == 0 for point in stub._bench_grid)
-    assert any(point.total_kv_read_tokens > 0 for point in stub._bench_grid)
-    assert all(
-        sum(VllmBenchScheduler._bench_prefill_new_token_lengths(point.total_prefill_tokens, point.batch_size))
-        == point.total_prefill_tokens
-        for point in stub._bench_grid
-    )
-    post_capture = next(
-        point for point in stub._bench_grid if point.total_prefill_tokens == 9 and point.batch_size == 1
-    )
-    assert post_capture.expected_capture_size == 16
-    assert post_capture.padding_tokens == 7
-    assert post_capture.sample_reasons == ["post_capture"]
-    eager_tail = next(point for point in stub._bench_grid if point.total_prefill_tokens == 32 and point.batch_size == 1)
-    assert eager_tail.expected_capture_size is None
-    assert eager_tail.expected_cudagraph_mode == "NONE"
-    assert eager_tail.sample_reasons == ["eager_tail", "geometric_tail"]
-    engine_limit = next(
-        point for point in stub._bench_grid if point.total_prefill_tokens == 40 and point.batch_size == 1
-    )
-    assert engine_limit.sample_reasons == ["eager_tail", "engine_limit"]
-
-
-def test_prefill_grid_applies_the_sample_limit_after_block_alignment():
-    """Hybrid align mode adds whole-block totals to the new-token axis; the
-    configured sample limit bounds the combined axis, so the aligned candidates
-    cannot grow the grid past ``prefill_max_new_token_samples``."""
-    stub = _prefill_grid_stub(num_gpu_blocks=512)
-    stub.max_num_scheduled_tokens = 40
-    stub._bench_prefill_capture_sizes = list(range(1, 41))
-    stub._bench_config.prefill_max_new_token_samples = 4
-    stub._bench_config.prefill_max_kv_read_token_samples = 3
-    stub._bench_config.prefix_max_batch_size_samples = 1
-    stub.need_mamba_block_aligned_split = True
-    stub.cache_config.block_size = stub.block_size
-    # whole-block chunks pass the align-mode split unchanged
-    stub._mamba_block_aligned_split = lambda request, new_tokens, **_: new_tokens
-    block_size = int(stub.block_size)
-    aligned = list(range(2 * block_size, 41, block_size))
-    assert aligned, "fixture must leave room for whole-block totals"
-    assert VllmBenchScheduler._bench_block_aligned_prefill_axis(stub, [1, 40], 40) == sorted({1, 40, *aligned})
-
-    VllmBenchScheduler._bench_generate_prefill_grid(stub)
-
-    totals = sorted({point.total_prefill_tokens for point in stub._bench_grid})
-    assert len(totals) <= 4
-
-
-def test_prefill_grid_uniformly_limits_new_tokens_batch_and_kv_axes():
-    stub = _prefill_grid_stub(num_gpu_blocks=512)
-    stub.max_num_scheduled_tokens = 40
-    stub._bench_prefill_capture_sizes = list(range(1, 41))
-    stub._bench_config.prefill_max_new_token_samples = 4
-    stub._bench_config.prefill_max_kv_read_token_samples = 3
-    stub._bench_config.prefix_max_batch_size_samples = 1
-
-    VllmBenchScheduler._bench_generate_prefill_grid(stub)
-
-    assert sorted({point.total_prefill_tokens for point in stub._bench_grid}) == [
-        1,
-        14,
-        27,
-        40,
-    ]
-    assert {point.batch_size for point in stub._bench_grid} == {1}
-    for total_tokens in (1, 14, 27, 40):
-        points = [
-            point.total_kv_read_tokens for point in stub._bench_grid if point.total_prefill_tokens == total_tokens
-        ]
-        assert len(points) <= 3
-        assert points[0] == VllmBenchScheduler._bench_max_prefill_kv_read_tokens(stub, total_tokens, 1)
-        assert points[-1] == 0
-
-
-def test_prefill_grid_runs_larger_workload_coordinates_first():
-    stub = _prefill_grid_stub(num_gpu_blocks=512)
-
-    VllmBenchScheduler._bench_generate_prefill_grid(stub)
-
-    coordinates = [
+@pytest.mark.parametrize(
+    ("points", "text"),
+    [
         (
-            point.total_prefill_tokens,
-            point.batch_size,
-            point.total_kv_read_tokens,
-        )
-        for point in stub._bench_grid
-    ]
-    assert coordinates == sorted(coordinates, reverse=True)
+            {
+                "schema_version": 1,
+                "prefill": _GPU_POINTS["prefill"],
+                "decode": [{"batch_size": 17, "total_kv_read_tokens": 170}],
+            },
+            "decode[0]: explicit benchmark point is infeasible",
+        ),
+        (
+            {
+                "schema_version": 1,
+                "prefill": _GPU_POINTS["prefill"],
+                "decode": [{"batch_size": 2, "total_kv_read_tokens": n} for n in (2, 4)],
+            },
+            "decode[1]: measures the same coordinate as decode[0]",
+        ),
+    ],
+    ids=["infeasible", "one_coordinate_twice"],
+)
+def test_a_points_file_the_engine_cannot_run_is_rejected_before_any_step(tiny_model_config, tmp_path, points, text):
+    scheduler = _real_scheduler(tiny_model_config, tmp_path, points=points)
+
+    with pytest.raises(RuntimeError, match="^rejected: decode"):
+        scheduler.schedule()
+
+    reports = _read_reports(scheduler)
+    assert reports.order() == ["facts", "failed"]
+    assert reports.failed[0]["reason"] == "rejected" and reports.failed[0]["detail"].startswith(text)
 
 
-def test_prefill_grid_uses_common_attention_dp_capacity():
-    larger_rank = _prefill_grid_stub(num_gpu_blocks=64)
-    smaller_rank = _prefill_grid_stub(num_gpu_blocks=48)
-    common = _benchmark_capacity(
-        max_model_len=96,
-        max_num_scheduled_tokens=40,
-        max_num_running_reqs=8,
-        usable_blocks_without_watermark=47,
-        usable_blocks_with_watermark=47,
-    )
-    larger_rank._bench_negotiated_capacity = common
-    smaller_rank._bench_negotiated_capacity = common
-
-    VllmBenchScheduler._bench_generate_prefill_grid(larger_rank)
-    VllmBenchScheduler._bench_generate_prefill_grid(smaller_rank)
-
-    larger_grid = [point.__dict__ for point in larger_rank._bench_grid]
-    smaller_grid = [point.__dict__ for point in smaller_rank._bench_grid]
-    assert larger_grid == smaller_grid
-
-    for stub in (larger_rank, smaller_rank):
-        stub._bench_negotiated_capacity = None
-        assert all(
-            VllmBenchScheduler._bench_prefill_point_feasible(
-                stub,
-                point.total_prefill_tokens,
-                point.batch_size,
-                point.total_kv_read_tokens,
-            )
-            for point in stub._bench_grid
-        )
-
-
-def test_explicit_prefill_point_uses_negotiated_scheduled_token_limit():
-    """An explicit point at the negotiated ``max_num_scheduled_tokens`` must
-    get identical cudagraph metadata on every rank regardless of the rank's
-    local limit — otherwise ``sample_reasons`` (engine_limit vs
-    geometric_tail) and therefore the per-point digests diverge."""
-    at_limit_rank = _prefill_grid_stub()
-    above_limit_rank = _prefill_grid_stub()
-    above_limit_rank.max_num_scheduled_tokens = 48
-    common = _benchmark_capacity(
-        max_model_len=128,
-        max_num_scheduled_tokens=40,
-        max_num_running_reqs=8,
-        usable_blocks_without_watermark=63,
-    )
-    candidate = PrefillPointCandidate(total_prefill_tokens=40, batch_size=1, total_kv_read_tokens=0)
-
-    points = []
-    for stub in (at_limit_rank, above_limit_rank):
-        stub._bench_negotiated_capacity = common
-        points.append(VllmBenchScheduler._bench_materialize_prefill_candidate(stub, candidate, "points[0]"))
-
-    assert points[0] == points[1]
-    assert "engine_limit" in points[0].sample_reasons
-    assert "geometric_tail" not in points[1].sample_reasons
-
-
-def test_agg_grid_contains_piecewise_prefill_then_full_decode_points():
-    stub = _prefill_grid_stub()
-    stub._bench_grid = deque()
-    stub._bench_grid_built = False
-    stub._bench_missing_phases = []
-    stub._bench_grid_error = None
-    stub._bench_feasible_max_decode_batch_size = 0
-    stub._bench_config.mode = "agg"
-    stub._bench_explicit_points = None
-    stub._bench_decode_capture_sizes = [1, 2, 4, 8]
-    stub._bench_decode_cudagraph_mode = "FULL"
-
-    VllmBenchScheduler._bench_build_grid(stub)
-
-    points = list(stub._bench_grid)
-    point_types = [point.point_type for point in points]
-    first_decode = point_types.index("decode")
-    assert all(point_type == "prefill" for point_type in point_types[:first_decode])
-    assert all(point_type == "decode" for point_type in point_types[first_decode:])
-    assert {
-        point.expected_cudagraph_mode
-        for point in points
-        if point.point_type == "prefill" and point.expected_capture_size is not None
-    } == {"PIECEWISE"}
-    assert {
-        point.expected_cudagraph_mode
-        for point in points
-        if point.point_type == "prefill" and point.expected_capture_size is None
-    } == {"NONE"}
-    assert {point.expected_cudagraph_mode for point in points if point.point_type == "decode"} == {"FULL"}
-
-
-def test_agg_eager_warmups_stay_contiguous_with_their_phase():
-    """``_bench_pop_next()`` treats a type mismatch at the queue front as
-    "phase complete", so eager warmups of both types prepended as a single
-    run would end PREFILL_SWEEP at the first decode warmup and DECODE_SWEEP
-    at the first real prefill point, silently dropping every real point."""
-    stub = _prefill_grid_stub()
-    stub._bench_grid = deque()
-    stub._bench_grid_built = False
-    stub._bench_missing_phases = []
-    stub._bench_grid_error = None
-    stub._bench_results = []
-    stub._bench_feasible_max_decode_batch_size = 0
-    stub._bench_config.mode = "agg"
-    stub._bench_explicit_points = None
-    # Captures end below the feasible max batch so decode also has eager
-    # shapes; prefill already has them (max tokens 40 > largest capture 16).
-    stub._bench_decode_capture_sizes = [1, 2, 4]
-    stub._bench_decode_cudagraph_mode = "FULL"
-
-    VllmBenchScheduler._bench_build_grid(stub)
-
-    points = list(stub._bench_grid)
-    warmup_types = {
-        point.point_type for point in points if scheduler_module.EAGER_WARMUP_REASON in point.sample_reasons
+def test_the_queue_runs_the_planned_points_in_order_with_the_replicas_in_front_of_their_phase(
+    tiny_model_config, tmp_path
+):
+    """``_bench_pop_next()`` treats a type mismatch at the queue front as "phase complete", so a replica that does
+    not stand with its phase would drop every real point behind it."""
+    scheduler = _real_scheduler(tiny_model_config, tmp_path, points=None)
+    # Captures end below the largest token total and the largest batch, so both phases have eager shapes.
+    scheduler._bench_graph = {
+        **scheduler._bench_graph,
+        "prefill_mode": "PIECEWISE",
+        "decode_mode": "FULL",
+        "prefill_capture_sizes": [8, 16],
+        "decode_capture_sizes": [1, 2, 4],
     }
-    assert warmup_types == {"prefill", "decode"}, "need warmups on both phases"
+    scheduler._bench_step()
 
-    # Drain the grid exactly as the phase machine does: prefill until the
-    # front stops matching, then decode.
-    drained = 0
-    for phase in ("prefill", "decode"):
-        while VllmBenchScheduler._bench_pop_next(stub, phase) is not None:
-            drained += 1
-    assert not stub._bench_grid, "phase transitions must consume every point"
-    assert drained == len(points)
+    queue, plan = list(scheduler._bench_grid), scheduler._bench_plan
+    replicas = [point for point in queue if EAGER_WARMUP_REASON in point.sample_reasons]
+    planned = [point for point in queue if point not in replicas]
+    assert [asdict(point) for point in planned] == list(plan.points)
+    assert [point.benchmark_id for point in planned] == list(range(1, len(planned) + 1))
+    # Replicas take the ids behind the plan, though they run first.
+    assert sorted(point.benchmark_id for point in replicas) == list(
+        range(len(planned) + 1, len(planned) + len(replicas) + 1)
+    )
+    for phase, shape in (("prefill", "total_prefill_tokens"), ("decode", "batch_size")):
+        of_phase = [getattr(point, shape) for point in replicas if point.point_type == phase]
+        captured = 16 if phase == "prefill" else 4
+        eager = {
+            getattr(point, shape) for point in planned if point.point_type == phase and getattr(point, shape) > captured
+        }
+        # One replica for each eager shape, and no other.
+        assert sorted(of_phase) == sorted(eager) and eager
+        popped = []
+        while (point := scheduler._bench_pop_next(phase)) is not None:
+            popped.append(point)
+        assert popped == [point for point in queue if point.point_type == phase]
+        assert popped[: len(of_phase)] == [point for point in replicas if point.point_type == phase]
+    assert not scheduler._bench_grid
+    scheduler._bench_deactivate()
 
 
-def test_prefill_kv_read_ladder_is_total_block_aligned():
-    stub = _prefill_grid_stub(block_size=8)
+def test_warmed_points_and_their_replicas_run_before_the_others(tiny_moe_model_config, tmp_path, monkeypatch):
+    request = _moe_request(tmp_path, phases=["decode"], points=None)
+    benchmark = _with_dataset(_benchmark(tmp_path, request), tmp_path, monkeypatch)
+    scheduler = _real_scheduler(tiny_moe_model_config, tmp_path, benchmark=benchmark)
+    scheduler._bench_graph = {**scheduler._bench_graph, "decode_mode": "FULL", "decode_capture_sizes": [1]}
+    scheduler._bench_step()
 
-    points = VllmBenchScheduler._bench_prefill_kv_read_points(stub, 16, 3)
-
-    assert points == [0, 24, 32, 64, 128, 256, 360]
-    assert all(total % stub._bench_hash_block_size == 0 for total in points)
-    for total in points[1:]:
-        per_request = VllmBenchScheduler._bench_prefill_kv_read_lengths(stub, total, 3)
-        assert sum(per_request) == total
-        assert max(per_request) - min(per_request) <= stub._bench_hash_block_size
-
-
-def test_prefill_kv_read_ladder_is_uniformly_limited_with_endpoints():
-    stub = _prefill_grid_stub(block_size=8)
-    stub._bench_config.prefill_max_kv_read_token_samples = 4
-
-    assert VllmBenchScheduler._bench_prefill_kv_read_points(stub, 16, 3) == [
-        0,
-        32,
-        128,
-        360,
+    plan = scheduler._bench_plan
+    order = [
+        (plan.covers(point.batch_size, point.total_kv_read_tokens), EAGER_WARMUP_REASON in point.sample_reasons)
+        for point in scheduler._bench_grid
     ]
+    # A stage needs a request slot for each chain and for each request that borrows it: batch 16 of 16 slots is
+    # not warmed.
+    assert {covered for covered, _ in order} == {True, False}
+    assert order == sorted(order, reverse=True)
+    # A replica has the smallest context of its shape, and a stage depth of its own is not needed: the rung's.
+    for point in scheduler._bench_grid:
+        if EAGER_WARMUP_REASON in point.sample_reasons:
+            same = [p["total_kv_read_tokens"] for p in plan.points if p["batch_size"] == point.batch_size]
+            assert point.total_kv_read_tokens == min(same)
+    assert scheduler._kvwarm_plan == {batch: depth for (batch, _), depth in plan.depths.items()} | {
+        point.batch_size: 0 for point in scheduler._bench_grid if (point.batch_size, None) not in plan.depths
+    }
+    scheduler._bench_deactivate()
 
 
-def test_decode_kv_read_ladder_keeps_every_power_of_two_and_exact_maximum():
-    stub = _grid_stub_with_kv_capacity(num_gpu_blocks=64, block_size=16)
+@pytest.mark.parametrize("cached", [0, 12288])
+def test_the_split_rule_is_asked_about_a_waiting_request_with_a_local_prefix(cached):
+    stub = _bare_scheduler(_mamba_block_aligned_split=MagicMock(side_effect=[128, 192]))
 
-    # Presets 9 (all ctx=1) and 16 (mixed ctx 1/2) both measure at 18 after
-    # the admission clamp, so they normalize into a single steady coordinate;
-    # every preset at or above 2 * batch_size keeps its exact value.
-    assert VllmBenchScheduler._bench_decode_kv_read_points(stub, 9) == [
-        18,
-        32,
-        64,
-        128,
-        256,
-        512,
-        999,
+    assert stub._bench_runs_whole(192, cached) is False
+    assert stub._bench_runs_whole(192, cached) is True
+
+    (request, new_tokens), kwargs = stub._mamba_block_aligned_split.call_args
+    assert new_tokens == 192
+    assert request.num_computed_tokens == 0
+    assert request.num_prompt_tokens == request.num_tokens == cached + 192
+    assert request.shared_prefix_boundary == 0
+    assert kwargs == {"num_new_local_computed_tokens": cached}
+
+
+def test_a_hybrid_layout_is_planned_again_from_the_recorded_answers_of_the_split_rule(tiny_model_config, tmp_path):
+    groups = [_make_full_attention_group(["layer"]), _make_mamba_group(["state"])]
+    asked = []
+    scheduler = _real_scheduler(tiny_model_config, tmp_path, phases=["prefill"], points=None, groups=groups)
+    split = scheduler._mamba_block_aligned_split
+
+    def spy(request, new_tokens, **kwargs):
+        asked.append((new_tokens, kwargs["num_new_local_computed_tokens"]))
+        return split(request, new_tokens, **kwargs)
+
+    scheduler._mamba_block_aligned_split = spy
+    scheduler._bench_step()
+
+    reports = _read_reports(scheduler)
+    planning = reports.plan[0]["planning"]
+    # Each question once, and every answer in the report: the launcher and the host plan the same points from it.
+    assert [(new, cached) for new, cached, _ in planning["splits"]] == sorted(asked)
+    assert {whole for _, _, whole in planning["splits"]} == {True, False}
+    assert planning["cache"]["block_aligned_split"] is True
+    managers = planning["cache"]["managers"]
+    assert [(m["type"], m["mamba_mode"], m["state_role"]) for m in managers] == [
+        ("FullAttentionManager", None, None),
+        ("MambaManager", "align", None),
     ]
+    reports.hold()
+    scheduler._bench_deactivate()
 
 
-def test_decode_kv_read_points_are_normalized_steady_coordinates():
-    stub = _grid_stub_with_kv_capacity(num_gpu_blocks=64, block_size=16)
+@pytest.mark.parametrize("state", ["real", "synthetic"])
+def test_cached_tokens_of_a_layout_with_several_groups_are_planned_in_the_unit_vllm_hits(
+    tiny_model_config, tmp_path, state
+):
+    """Groups with blocks of 16 and of 4 tokens, as DeepSeek-V4 has them: vLLM hashes every 4 tokens, and its prefix
+    cache hits whole blocks of 16 only."""
+    groups = [
+        _make_full_attention_group(["layer"]),
+        _make_sliding_window_group(["window"], sliding_window=32, block_size=4),
+    ]
+    scheduler = _real_scheduler(
+        tiny_model_config,
+        tmp_path,
+        phases=["prefill"],
+        points=None,
+        groups=groups,
+        hash_block_size=4,
+        state={"prefill_prefix": state},
+    )
+    _FakeEngineCore(scheduler, _FakeWorkerTimer()).run()
 
-    for batch_size in (1, 8, 24):
-        points = VllmBenchScheduler._bench_decode_kv_read_points(stub, batch_size)
-        assert points, f"batch_size={batch_size} produced an empty ladder"
-        assert len(points) == len(set(points))
-        assert points[0] == 2 * batch_size
-        assert all(VllmBenchScheduler._bench_decode_steady_kv_tokens(batch_size, value) == value for value in points), (
-            "normalization must be idempotent: labels equal measured coordinates"
+    reports = _read_reports(scheduler)
+    reports.hold()
+    cache = reports.plan[0]["planning"]["cache"]
+    assert (cache["hash_block_tokens"], scheduler._bench_hash_block_size) == (16, 4)
+    cached = [row["point"] for row in reports.measured if row["point"]["total_kv_read_tokens"]]
+    assert len(reports.measured) == reports.plan[0]["expected_points"] > len(cached) > 3
+
+
+def test_the_plan_leaves_the_watermark_free_and_keeps_a_token_for_the_drafter(tiny_model_config, tmp_path):
+    scheduler = _real_scheduler(tiny_model_config, tmp_path, points=None)
+    scheduler.kv_cache_manager.watermark_blocks = 3
+    scheduler.num_spec_tokens = 1
+
+    scheduler._bench_step()
+
+    planning = _read_reports(scheduler).plan[0]["planning"]
+    limits, cache = planning["limits"], planning["cache"]
+    assert limits["usable_blocks_with_watermark"] == limits["usable_blocks_without_watermark"] - 3
+    assert (cache["prefix_proof_tokens"], cache["minimum_tail_tokens"]) == (0, 1)
+    scheduler._bench_deactivate()
+
+
+def test_a_batch_above_the_last_graph_it_can_use_gets_a_replica(tiny_model_config, tmp_path):
+    """The engine runs 16 requests. Its next graph is for 32, which no batch of the run reaches."""
+    scheduler = _real_scheduler(tiny_model_config, tmp_path, phases=["decode"], points=None)
+    graph = {"mode": "FULL_AND_PIECEWISE", "decode_mode": "FULL", "decode_capture_sizes": [1, 2, 4, 8, 32]}
+    scheduler._bench_graph = {**scheduler._bench_graph, **graph}
+
+    scheduler._bench_step()
+
+    replicas = {point.batch_size for point in scheduler._bench_grid if EAGER_WARMUP_REASON in point.sample_reasons}
+    assert 16 in replicas and not replicas & {1, 2, 4, 8}
+    scheduler._bench_deactivate()
+
+
+def test_a_rank_gives_a_point_up_before_its_peers_stop_waiting_for_it(tiny_model_config, tmp_path):
+    scheduler = _real_scheduler(tiny_model_config, tmp_path)
+    timeout = scheduler_module._BenchmarkSynchronizer.MAX_SYNC_TIMEOUT_SECONDS
+    assert 0 < scheduler._bench_point_result_timeout_seconds < timeout
+    scheduler._bench_deactivate()
+
+
+def _lookup_stub(**attributes):
+    return _bare_scheduler(
+        block_size=16,
+        _bench_hash_block_size=8,
+        num_hash_lookahead_tokens=0,
+        connector=None,
+        has_mamba_layers=False,
+        **attributes,
+    )
+
+
+@pytest.mark.parametrize(
+    ("eagle", "partial_hits", "lookahead", "tokens"),
+    [(False, False, 0, 0), (True, False, 0, 16), (True, True, 0, 8), (False, False, 3, 3)],
+    ids=["none", "eagle_block", "eagle_hash_unit", "lookahead_hashes"],
+)
+def test_the_tokens_that_prove_a_cache_hit_go_into_the_plan_and_the_seed_prompt(eagle, partial_hits, lookahead, tokens):
+    stub = _lookup_stub(
+        kv_cache_manager=SimpleNamespace(
+            use_eagle=eagle, coordinator=SimpleNamespace(enable_partial_hash_hits=partial_hits)
         )
-
-
-def test_decode_kv_read_points_merge_colliding_sub_2b_presets():
-    # Non-power-of-two batch: presets 24 (all ctx=1) and 32 (8 ctx=2 +
-    # 16 ctx=1) both measure at 48, a coordinate absent from the raw preset
-    # ladder. They must collapse into one point instead of duplicating it.
-    stub = _grid_stub_with_kv_capacity(num_gpu_blocks=64, block_size=16)
-
-    assert VllmBenchScheduler._bench_decode_steady_kv_tokens(24, 24) == 48
-    assert VllmBenchScheduler._bench_decode_steady_kv_tokens(24, 32) == 48
-
-    points = VllmBenchScheduler._bench_decode_kv_read_points(stub, 24)
-    assert 48 in points
-    assert 24 not in points
-    assert 32 not in points
-    assert points.count(48) == 1
-
-
-def test_decode_kv_read_ladder_boundaries_at_model_len_floor():
-    stub = _grid_stub_with_kv_capacity(num_gpu_blocks=64, block_size=16)
-
-    # max_model_len=4 bounds every request to ctx=2, so max_kv is exactly
-    # 2 * batch_size and the ladder collapses to that single steady point.
-    stub.max_model_len = 4
-    assert VllmBenchScheduler._bench_decode_kv_read_points(stub, 4) == [8]
-
-    # Below the two-step floor (ctx=2 needs max(ctx, 2) + 2 slots) no point
-    # is feasible: the ladder must be empty rather than emit a normalized
-    # coordinate above the validated maximum.
-    stub.max_model_len = 3
-    assert VllmBenchScheduler._bench_decode_kv_read_points(stub, 4) == []
-
-
-def test_decode_grid_uniformly_limits_batch_and_kv_axes():
-    stub = _grid_stub_with_kv_capacity(num_gpu_blocks=64, block_size=16)
-    stub._bench_decode_capture_sizes = list(range(1, 64))
-    stub._bench_config.decode_max_batch_size_samples = 4
-    stub._bench_config.decode_max_kv_read_token_samples = 3
-
-    VllmBenchScheduler._bench_generate_decode_grid(stub)
-
-    assert sorted({point.batch_size for point in stub._bench_grid}) == [1, 22, 42, 63]
-    for batch_size in (1, 22, 42, 63):
-        sampled = [point.total_kv_read_tokens for point in stub._bench_grid if point.batch_size == batch_size]
-        full_axis = VllmBenchScheduler._bench_decode_kv_read_points(stub, batch_size)
-        assert len(sampled) <= 3
-        assert sampled[0] == full_axis[0]
-        assert sampled[-1] == full_axis[-1]
-
-
-def test_prefill_kv_read_ladder_falls_back_to_miss_when_cache_is_disabled():
-    stub = _prefill_grid_stub(block_size=8)
-    stub.cache_config.enable_prefix_caching = False
-
-    assert VllmBenchScheduler._bench_prefill_kv_read_points(stub, 16, 3) == [0]
-
-
-def test_prefill_batch_axis_keeps_first_configured_number_of_samples():
-    stub = _prefill_grid_stub(
-        block_size=8,
-        num_gpu_blocks=8,
     )
+    stub.num_hash_lookahead_tokens = lookahead
 
-    assert VllmBenchScheduler._bench_prefill_batch_sizes(stub, 10) == [1, 2, 4]
-
-    stub._bench_config.prefix_max_batch_size_samples = 4
-    assert VllmBenchScheduler._bench_prefill_batch_sizes(stub, 10) == [
-        1,
-        2,
-        4,
-        7,
-    ]
-
-
-def test_prefill_batch_axis_filters_per_request_model_length():
-    stub = _prefill_grid_stub()
-    stub.max_model_len = 5
-
-    assert not VllmBenchScheduler._bench_prefill_point_feasible(stub, 8, 1, 0)
-    assert VllmBenchScheduler._bench_prefill_point_feasible(stub, 8, 2, 0)
-    assert VllmBenchScheduler._bench_prefill_batch_sizes(stub, 8) == [2, 4, 8]
-
-
-def test_prefill_batch_grid_uses_live_free_block_count_after_manager_reservations():
-    stub = _prefill_grid_stub(
-        block_size=8,
-        num_gpu_blocks=100,
-    )
-    stub.kv_cache_manager = SimpleNamespace(block_pool=SimpleNamespace(get_num_free_blocks=lambda: 7))
-
-    # The live pool, rather than configured capacity, determines the legal max.
-    assert VllmBenchScheduler._bench_prefill_batch_sizes(stub, 10) == [1, 2, 4]
-
-
-def test_prefill_kv_read_grid_accounts_for_eagle_cache_block_drop():
-    stub = _prefill_grid_stub(block_size=8)
-    stub.kv_cache_manager = SimpleNamespace(use_eagle=True)
-
-    assert VllmBenchScheduler._bench_prefill_kv_read_points(stub, 8, 1) == [0]
-
-    points = VllmBenchScheduler._bench_prefill_kv_read_points(stub, 40, 1)
-    assert points[0] == 0
-    assert all(point % 8 == 0 for point in points)
-    assert VllmBenchScheduler._bench_seed_prompt_len(stub, 16) == 24
-
-    # The extra seed block must also fit under max_model_len.
-    assert VllmBenchScheduler._bench_prefill_kv_read_points(stub, 9, 1)[-1] == 112
-
-
-def test_prefill_eagle_kv_read_requires_more_than_one_drop_block_per_request():
-    stub = _prefill_grid_stub(block_size=8)
-    stub.kv_cache_manager = SimpleNamespace(use_eagle=True)
-
-    assert not VllmBenchScheduler._bench_prefill_point_feasible(stub, 17, 2, 16)
-    assert VllmBenchScheduler._bench_prefill_point_feasible(stub, 18, 2, 16)
-
-
-def test_prefill_eagle_partial_hash_hit_uses_hash_drop_granularity():
-    stub = _prefill_grid_stub(block_size=16)
-    stub._bench_hash_block_size = 8
-    stub.kv_cache_manager = SimpleNamespace(
-        use_eagle=True,
-        coordinator=SimpleNamespace(enable_partial_hash_hits=True),
-    )
-
-    assert VllmBenchScheduler._bench_eagle_cache_drop_tokens(stub) == 8
-    assert VllmBenchScheduler._bench_seed_prompt_len(stub, 16) == 24
-    assert not VllmBenchScheduler._bench_prefill_point_feasible(stub, 8, 1, 8)
-    assert VllmBenchScheduler._bench_prefill_point_feasible(stub, 9, 1, 8)
-
-
-def test_prefill_fake_seed_feasibility_uses_uncapped_allocation():
-    stub = _prefill_grid_stub(block_size=8)
-    stub._bench_prefill_blocks_per_req = MagicMock(return_value=1)
-    stub._bench_blocks_per_req = MagicMock(return_value=1)
-    stub._bench_usable_blocks = MagicMock(return_value=8)
-
-    assert VllmBenchScheduler._bench_prefill_point_feasible(stub, 8, 1, 8)
-
-    stub._bench_blocks_per_req.assert_called_once_with(
-        8,
-        has_cache_hit=False,
-        apply_admission_cap=False,
-    )
+    assert stub._bench_prefix_proof_tokens() == tokens
+    assert stub._bench_seed_prompt_len(16) == 16 + tokens
 
 
 def test_mamba_connector_uses_scheduler_per_group_cache_lookup():
-    stub = _prefill_grid_stub(block_size=8)
     coordinator = SimpleNamespace(find_longest_cache_hit_per_group=MagicMock(return_value=(([], []), (16, 8))))
-    stub.kv_cache_manager = SimpleNamespace(
-        use_eagle=True,
-        coordinator=coordinator,
-        get_computed_blocks=MagicMock(side_effect=AssertionError("wrong lookup")),
+    stub = _lookup_stub(
+        kv_cache_manager=SimpleNamespace(
+            use_eagle=True,
+            coordinator=coordinator,
+            get_computed_blocks=MagicMock(side_effect=AssertionError("wrong lookup")),
+        )
     )
-    stub.connector = object()
-    stub.has_mamba_layers = True
+    stub.connector, stub.has_mamba_layers = object(), True
     request = SimpleNamespace(block_hashes=[b"hash"], num_tokens=40)
 
-    assert VllmBenchScheduler._bench_eagle_cache_drop_tokens(stub) == 0
-    assert VllmBenchScheduler._bench_seed_prompt_len(stub, 16) == 16
-    assert VllmBenchScheduler._bench_cached_kv_read_tokens(stub, request) == 16
+    assert stub._bench_eagle_cache_drop_tokens() == 0
+    assert stub._bench_seed_prompt_len(16) == 16
+    assert stub._bench_cached_kv_read_tokens(request) == 16
     coordinator.find_longest_cache_hit_per_group.assert_called_once_with(request.block_hashes, request.num_tokens - 1)
 
 
 def test_prefill_kv_read_validation_does_not_record_prefix_cache_stats():
-    stub = _prefill_grid_stub(block_size=8)
     coordinator = SimpleNamespace(find_longest_cache_hit=MagicMock(return_value=(([],), 16, 0)))
     get_computed_blocks = MagicMock(side_effect=AssertionError("stats-recording lookup should not be used"))
-    stub.kv_cache_manager = SimpleNamespace(
-        coordinator=coordinator,
-        get_computed_blocks=get_computed_blocks,
+    stub = _lookup_stub(
+        kv_cache_manager=SimpleNamespace(coordinator=coordinator, get_computed_blocks=get_computed_blocks)
     )
-    stub.connector = None
-    stub.has_mamba_layers = False
     request = SimpleNamespace(block_hashes=[b"hash"], num_tokens=40)
 
-    assert VllmBenchScheduler._bench_cached_kv_read_tokens(stub, request) == 16
+    assert stub._bench_cached_kv_read_tokens(request) == 16
     coordinator.find_longest_cache_hit.assert_called_once_with(request.block_hashes, request.num_tokens - 1)
     get_computed_blocks.assert_not_called()
 
 
-def test_prefill_kv_read_uses_fake_cache_and_measures_immediately():
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=25,
-        total_kv_read_tokens=40,
-        batch_size=3,
-    )
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_grid = deque([point])
-    stub._bench_config = SimpleNamespace(mode="prefill")
-    stub._bench_active_req_ids = set()
-    stub._bench_current_point = None
-    stub._bench_current_fpms = []
-    stub._bench_drain_pending = False
-    stub._bench_seq = 7
-    stub._bench_hash_block_size = 8
-    stub._schedule_times = deque()
-    stub.requests = {}
-    stub._bench_sync_pending = False
-    stub.kv_cache_manager = SimpleNamespace(new_step_starts=MagicMock())
+# ---------------------------------------------------------------------------
+# The texts of the prompts
+# ---------------------------------------------------------------------------
 
-    calls = []
 
-    def inject(**kwargs):
-        calls.append(kwargs)
-        stub._bench_active_req_ids.add(f"request-{len(calls)}")
-        return len(kwargs["prompt_lens"])
+def test_the_plan_carries_the_dataset_record_of_the_launcher_and_what_was_read(
+    tiny_moe_model_config, tmp_path, monkeypatch
+):
+    benchmark = _with_dataset(_benchmark(tmp_path, _moe_request(tmp_path)), tmp_path, monkeypatch)
 
-    stub._bench_inject_prefill = inject
-    stub._bench_cache_fake_prefixes = MagicMock(return_value=True)
+    scheduler = _planned_scheduler(tiny_moe_model_config, tmp_path, benchmark=benchmark)
 
-    VllmBenchScheduler._bench_step_prefill(stub)
+    plan = _read_reports(scheduler).plan[0]
+    kept = plan["dataset"].pop("conversations")
+    assert plan["dataset"] == {**benchmark["dataset"], "collection_pool": "conversation_sha256_even"}
+    assert kept == len(scheduler._kvwarm_texts) > 0
+    assert plan["planning"]["warmup"] == {"strategy": "shared_chains", "skip_reason": None}
+    scheduler._bench_deactivate()
+    # Nothing of the texts outlives the benchmark.
+    assert scheduler._kvwarm_texts is None and scheduler._kvwarm_tok is None
 
-    # The measured point carries the prefill provenance stamp.
-    assert stub._bench_current_point == replace(point, sample_reasons=[*point.sample_reasons, "prefill_fake_prefix"])
-    assert VllmBenchScheduler._kvwarm_seed_regime(stub, stub._bench_current_point) == "fake_prefix"
-    seed_salts = stub._bench_cache_fake_prefixes.call_args.kwargs["cache_salts"]
-    assert len(seed_salts) == point.batch_size
-    assert len(set(seed_salts)) == point.batch_size
-    stub._bench_cache_fake_prefixes.assert_called_once_with(
-        prefix_lengths=[16, 16, 8],
-        cache_salts=seed_salts,
-        content_salts=stub._bench_cache_fake_prefixes.call_args.kwargs["content_salts"],
-    )
-    stub.kv_cache_manager.new_step_starts.assert_called_once_with()
-    assert calls == [
-        {
-            "prompt_lens": [25, 24, 16],
-            "max_tokens": 1,
-            "cache_salts": seed_salts,
-            "expected_kv_read_tokens": [16, 16, 8],
-            "content_salts": stub._bench_cache_fake_prefixes.call_args.kwargs["content_salts"],
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("no_dataset", "dataset_unavailable"),
+        ("failed_fetch", "dataset_digest_mismatch"),
+        ("changed_file", "dataset_digest_mismatch"),
+        ("no_text", "dataset_empty"),
+        ("no_tokenizer", "tokenizer_unavailable"),
+        ("shallow", "content_too_shallow"),
+    ],
+)
+def test_text_that_cannot_give_every_prompt_ends_the_run_before_the_plan_is_reported(
+    tiny_moe_model_config, tmp_path, monkeypatch, case, reason
+):
+    benchmark = _benchmark(tmp_path, _moe_request(tmp_path, phases=["prefill"]))
+    if case == "failed_fetch":
+        benchmark["dataset_problem"] = {"reason": reason, "text": "the file has another digest"}
+    elif case != "no_dataset":
+        benchmark = _with_dataset(
+            benchmark, tmp_path, monkeypatch, conversations={"shallow": 6}.get(case, 400), words=20
+        )
+    if case == "changed_file":
+        (tmp_path / "dataset.json").write_text("[]")
+    elif case == "no_text":
+        (tmp_path / "dataset.json").write_text("[]")
+        benchmark["dataset"]["sha256"] = contract.sha256_hex(b"[]")
+    elif case == "no_tokenizer":
+        monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", MagicMock(side_effect=OSError("no files")))
+    scheduler = _real_scheduler(tiny_moe_model_config, tmp_path, benchmark=benchmark)
+
+    with pytest.raises(Exception):  # noqa: B017 - the report below says which
+        scheduler.schedule()
+
+    reports = _read_reports(scheduler)
+    assert reports.order() == ["facts", "failed"]
+    failed = reports.failed[0]
+    assert (failed["reason"], failed["origin"], failed["end"]) == (reason, "own", None)
+    assert failed["detail"]
+
+
+def test_a_dense_model_needs_no_dataset_and_ignores_a_failed_fetch(tiny_model_config, tmp_path):
+    problem = {"reason": "dataset_unavailable", "text": "no network"}
+    benchmark = _benchmark(tmp_path, _request(tmp_path, points=_GPU_POINTS), dataset_problem=problem)
+
+    scheduler = _planned_scheduler(tiny_model_config, tmp_path, benchmark=benchmark)
+
+    assert _read_reports(scheduler).plan[0]["dataset"] is None
+    scheduler._bench_deactivate()
+
+
+# ---------------------------------------------------------------------------
+# Whole runs behind the FAKE engine
+# ---------------------------------------------------------------------------
+
+
+def test_a_generated_dense_run_reports_every_planned_point(tiny_model_config, tmp_path):
+    _, _, reports = _gpu_run(tiny_model_config, tmp_path, points=None)
+
+    assert len(reports.measured) == reports.plan[0]["expected_points"] > 10
+    states = {(row["point"]["point_type"], row["state"], row["state_method"]) for row in reports.measured}
+    assert states == {
+        ("prefill", "not_applicable", None),
+        ("prefill", "synthetic", "fake_prefix"),
+        ("decode", "synthetic", "skip:dense_model_content_insensitive"),
+    }
+    end = reports.end[0]
+    assert end["elapsed_seconds"] > 0
+    assert end["kvwarm"]["stages"] == [] and end["kvwarm"]["points_gate_skipped"] >= 6
+    # The ledger holds the global warm-up and one replica for each shape without a graph.
+    kinds = [record["kind"] for record in end["warmup_records"]]
+    assert kinds[0] == "global" and set(kinds[1:]) <= {"eager_shape"}
+    assert {record["status"] for record in end["warmup_records"]} == {"completed"}
+
+
+def test_a_warmed_run_measures_real_contexts_over_the_repeats(tiny_moe_model_config, tmp_path, monkeypatch):
+    benchmark = _with_dataset(_benchmark(tmp_path, _moe_request(tmp_path, phases=["decode"])), tmp_path, monkeypatch)
+
+    def without_graphs(engine):
+        if engine.scheduler._bench_plan is None:
+            _make_every_shape_eager(engine.scheduler)
+
+    scheduler, _, reports = _gpu_run(tiny_moe_model_config, tmp_path, benchmark=benchmark, each_pass=without_graphs)
+
+    # Batch 4 before batch 2: the order of the plan.
+    assert [row["point"]["batch_size"] for row in reports.measured] == [4, 2]
+    for row, record in zip(reports.measured, reports.records(), strict=True):
+        assert (row["state"], row["state_method"]) == ("real", "real_kv")
+        assert row["point"]["sample_reasons"][-1] == "kvwarm_real_kv"
+        contexts = [counters["sum_decode_kv_tokens"] for counters in record["vllm"]["scheduled"]]
+        total, batch = row["point"]["total_kv_read_tokens"], row["point"]["batch_size"]
+        assert contexts == [total - batch, total, total + batch, total + 2 * batch]
+    kvwarm = reports.end[0]["kvwarm"]
+    # The replicas go from the small batch up, so the stage of batch 2 is built for them and again for its point.
+    assert [stage["batch"] for stage in kvwarm["stages"]] == [2, 4, 2]
+    assert (kvwarm["points_real_kv"], kvwarm["points_fake_fallback"]) == (4, 0)  # each point and its replica
+    assert scheduler._kvwarm_chain_ids == []
+
+
+@pytest.mark.parametrize(
+    ("decode_context", "ends"), [("auto", False), ("real", True)], ids=["auto_falls_back", "real_ends_the_run"]
+)
+def test_a_stage_that_fails_during_the_run(tiny_moe_model_config, tmp_path, monkeypatch, decode_context, ends):
+    """The chains of batch 4 are lost while they are built. Under ``auto`` its point falls back to a synthetic
+    context; a request for real contexts cannot be answered with one."""
+    request = _moe_request(tmp_path, phases=["decode"], state={"decode_context": decode_context})
+    benchmark = _with_dataset(_benchmark(tmp_path, request), tmp_path, monkeypatch)
+    scheduler = _real_scheduler(tiny_moe_model_config, tmp_path, benchmark=benchmark)
+    _make_every_shape_eager(scheduler)
+    monitor = scheduler._kvwarm_monitor_build
+
+    def lose_batch_4():
+        if scheduler._kvwarm_stage_batch == 4:
+            return scheduler._kvwarm_stage_outcome(False, {"vanished": 1})
+        return monitor()
+
+    scheduler._kvwarm_monitor_build = lose_batch_4
+    engine = _FakeEngineCore(scheduler, _FakeWorkerTimer())
+
+    if not ends:
+        engine.run()
+        reports = _read_reports(scheduler)
+        reports.hold()
+        assert {row["point"]["batch_size"]: row["state_method"] for row in reports.measured} == {
+            4: "fake_fallback",
+            2: "real_kv",
         }
+        return
+    with pytest.raises(RuntimeError, match="^cached_state_unavailable: "):
+        engine.run()
+    reports = _read_reports(scheduler)
+    failed = reports.failed[0]
+    assert (failed["reason"], failed["benchmark_id"]) == ("cached_state_unavailable", 1)
+    assert "'batch': 4, 'failed': True, 'vanished': 1" in failed["detail"]
+    # The replica of the shape was discarded for the same reason before, and the ledger says so.
+    assert failed["end"]["kvwarm"]["stages"][1:] == [{"batch": 4, "failed": True, "vanished": 1}]
+    assert [r["validation"]["reason"] for r in failed["end"]["warmup_records"] if r["kind"] == "eager_shape"] == [
+        None,
+        "cached_state_unavailable",
     ]
-    assert stub._bench_sync_pending is True
 
 
-def _realseed_prefill_stub(point, monkeypatch, seq=0, drop=0, points=None):
-    monkeypatch.setenv("DYN_BENCH_PREFILL_REAL_SEED", "on")
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_grid = deque(points if points is not None else [point])
-    stub._bench_config = SimpleNamespace(mode="prefill")
-    stub._bench_active_req_ids = set()
-    stub._bench_current_point = None
-    stub._bench_current_fpms = []
-    stub._bench_drain_pending = False
-    stub._bench_seq = seq
-    stub._bench_hash_block_size = 8
-    stub._schedule_times = deque()
-    stub._bench_skipped_points = []
-    stub._bench_results = []
-    stub._bench_sync_pending = False
-    stub.requests = {}
-    stub.kv_cache_manager = SimpleNamespace(new_step_starts=MagicMock())
-    stub._bench_eagle_cache_drop_tokens = lambda: drop
-    # Injective, prefix-consistent content: a fresh id per salt, repeated.
-    ids: dict[str, int] = {}
-    stub._salts_requested = []
+# ---------------------------------------------------------------------------
+# The time budget
+# ---------------------------------------------------------------------------
 
-    def synthetic(salt, n):
-        stub._salts_requested.append(salt)
-        return [ids.setdefault(salt, 100 + len(ids))] * n
 
-    stub._bench_synthetic_token_ids = synthetic
-    stub._bench_cache_fake_prefixes = MagicMock(
-        side_effect=AssertionError("fake prefix path must not run under real-seed")
+def _expire(scheduler) -> None:
+    config = scheduler._bench_config
+    scheduler._bench_config = type(config)(**{**vars(config), "deadline": time.monotonic() - 1.0})
+
+
+# Where the budget ends, by a look at the scheduler before a pass, and the rows that are there then.
+_BUDGET_ENDS = {
+    "before_the_first_point": (lambda s: s._bench_phase is _BenchPhase.WARMUP, 0),
+    "during_an_eager_replica": (
+        lambda s: s._bench_current_point is not None and EAGER_WARMUP_REASON in s._bench_current_point.sample_reasons,
+        0,
+    ),
+    # The point that is measured when the budget ends is still a measured point.
+    "during_a_point": (lambda s: s._bench_current_point is not None and s._bench_current_point.benchmark_id == 2, 2),
+    "during_the_last_point": (
+        lambda s: s._bench_current_point is not None and s._bench_current_point.benchmark_id == 4,
+        4,
+    ),
+}
+
+
+@pytest.mark.parametrize("when", _BUDGET_ENDS)
+def test_the_budget_ends_a_run_of_one_rank(tiny_model_config, tmp_path, when):
+    reached, rows = _BUDGET_ENDS[when]
+    scheduler = _real_scheduler(tiny_model_config, tmp_path)
+    expired = []
+
+    def watch(engine):
+        if not expired and reached(engine.scheduler):
+            _expire(engine.scheduler)
+            expired.append(True)
+
+    _FakeEngineCore(scheduler, _FakeWorkerTimer(), each_pass=watch).run()
+
+    reports = _read_reports(scheduler)
+    assert expired and len(reports.measured) == rows
+    reports.hold()
+    budget = [] if rows == 4 else [{"next_benchmark_id": rows + 1, "completed_points": rows}]
+    assert [{key: report[key] for key in reports_module.REPORT_KEYS["budget"]} for report in reports.budget] == budget
+    assert reports.order()[-1] == "end"
+
+
+@needs_iteration_records
+@pytest.mark.parametrize("late_rank", [0, 1])
+@pytest.mark.parametrize("when", _BUDGET_ENDS)
+def test_the_budget_ends_a_run_of_two_ranks_when_it_ends_on_one(
+    tiny_model_config, tmp_path, monkeypatch, when, late_rank
+):
+    """The ranks read their clocks on their own; one that is past the deadline stops the group."""
+    reached, rows = _BUDGET_ENDS[when]
+
+    def prepare(schedulers):
+        scheduler = schedulers[late_rank]
+        step = scheduler._bench_step
+
+        def watched():
+            if reached(scheduler):
+                _expire(scheduler)
+            return step()
+
+        scheduler._bench_step = watched
+
+    engines, reports = _dp_run(
+        tiny_model_config, tmp_path, monkeypatch, (_FakeWorkerTimer(), _FakeWorkerTimer()), prepare=prepare
     )
+
+    assert [engine.error for engine in engines] == [None, None]
+    assert len(reports.measured) == rows
+    # Rank 0 alone reports the budget, once.
+    assert [report["rank"] for report in reports.budget] == [0] * (rows < 4)
+    assert all(report["next_benchmark_id"] == rows + 1 for report in reports.budget)
+    assert [reports.order(rank)[-1] for rank in (0, 1)] == ["end", "end"]
+
+
+@needs_iteration_records
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_a_budget_that_ends_while_a_stage_is_built_is_no_failure(tiny_moe_model_config, tmp_path, monkeypatch, ranks):
+    request = _moe_request(tmp_path, phases=["decode"], ranks=ranks)
+    benchmark = _with_dataset(_benchmark(tmp_path, request), tmp_path, monkeypatch)
+
+    def watch(scheduler):
+        step = scheduler._bench_step
+
+        def watched():
+            if scheduler._kvwarm_building and scheduler._bench_completed_points == 1:
+                _expire(scheduler)
+            return step()
+
+        scheduler._bench_step = watched
+
+    if ranks == 1:
+        scheduler = _real_scheduler(tiny_moe_model_config, tmp_path, benchmark=benchmark)
+        watch(scheduler)
+        _FakeEngineCore(scheduler, _FakeWorkerTimer()).run()
+        reports = _read_reports(scheduler)
+    else:
+        engines, reports = _dp_run(
+            tiny_moe_model_config,
+            tmp_path,
+            monkeypatch,
+            (_FakeWorkerTimer(), _FakeWorkerTimer()),
+            benchmark=benchmark,
+            prepare=lambda schedulers: watch(schedulers[1]),
+        )
+        assert [engine.error for engine in engines] == [None, None]
+
+    assert len(reports.measured) == 1
+    assert [report["next_benchmark_id"] for report in reports.budget] == [2]
+    assert reports.end[ranks - 1]["kvwarm"]["stages"][-1]["soft_timeout"] is True
+    assert reports.failed == {}
+
+
+@needs_iteration_records
+@pytest.mark.parametrize(("new_tokens", "replica"), [(32, False), (64, True)], ids=["point", "replica"])
+@pytest.mark.parametrize("shot", ["warm", "measure"])
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_a_budget_that_ends_while_a_prefix_is_computed_drops_the_point(
+    tiny_model_config, tmp_path, monkeypatch, ranks, shot, new_tokens, replica
+):
+    """``shot`` is the one that waits: for the steps that compute the prefix, or for those that warm the shape.
+
+    The second point reads 400 cached tokens in each request, which take 7 steps to compute. No graph is captured for
+    64 new tokens, so a replica of that point runs before both.
+    """
+    points = {
+        "schema_version": 1,
+        "prefill": [
+            {"batch_size": 1, "total_prefill_tokens": 32, "total_kv_read_tokens": 0},
+            {"batch_size": 2, "total_prefill_tokens": new_tokens, "total_kv_read_tokens": 800},
+        ],
+        "decode": [],
+    }
+    request = _request(tmp_path, phases=["prefill"], points=points, ranks=ranks, state={"prefill_prefix": "real"})
+    benchmark = _benchmark(tmp_path, request)
+    steps = {}
+
+    def watch(scheduler):
+        step = scheduler._bench_step
+
+        def watched():
+            parked = scheduler._bench_realseed_ready
+            if parked and scheduler._bench_realseed_stage == shot and scheduler._bench_active_req_ids and not steps:
+                assert (EAGER_WARMUP_REASON in parked[0].sample_reasons) is replica
+                steps["at"] = scheduler._bench_forward_index
+                _expire(scheduler)
+            return step()
+
+        scheduler._bench_step = watched
+
+    if ranks == 1:
+        scheduler = _real_scheduler(tiny_model_config, tmp_path, benchmark=benchmark)
+        watch(scheduler)
+        _FakeEngineCore(scheduler, _FakeWorkerTimer()).run()
+        reports, schedulers = _read_reports(scheduler), [scheduler]
+    else:
+        # The deadline passes on the follower alone.
+        engines, reports = _dp_run(
+            tiny_model_config,
+            tmp_path,
+            monkeypatch,
+            (_FakeWorkerTimer(), _FakeWorkerTimer()),
+            benchmark=benchmark,
+            prepare=lambda group: watch(group[1]),
+        )
+        assert [engine.error for engine in engines] == [None, None]
+        schedulers = [engine.scheduler for engine in engines]
+
+    rows = 0 if replica else 1
+    assert len(reports.measured) == rows and reports.failed == {}
+    assert [report["next_benchmark_id"] for report in reports.budget] == [rows + 1]
+    for rank, scheduler in enumerate(schedulers):
+        assert reports.order(rank)[-1] == "end"
+        assert scheduler._bench_open_point is None
+        ledger = reports.end[rank]["warmup_records"]
+        assert "running" not in {record["status"] for record in ledger}
+        shots = [record for record in ledger if record["kind"] in ("real_prefix_seed", "real_prefix_shape")]
+        assert [record["kind"] for record in shots] == ["real_prefix_seed", "real_prefix_shape"][
+            : 1 if shot == "warm" else 2
+        ]
+        # One rank stops at once. Several ranks finish the shot, and none starts another.
+        assert shots[-1]["validation"]["reason"] == ("time_budget" if ranks == 1 else None)
+        if replica:
+            assert [r["validation"]["reason"] for r in ledger if r["kind"] == "eager_shape"][-1] == "time_budget"
+    if ranks == 1:
+        assert schedulers[0]._bench_forward_index <= steps["at"] + 2
+
+
+@pytest.mark.parametrize("killed_in", ["build", "hold", "sweep"])
+def test_an_engine_whose_launcher_is_gone_ends(tiny_model_config, tmp_path, monkeypatch, killed_in):
+    """vLLM does not look after the process that started it; a killed launcher would leave the engine on the GPU."""
+    launcher = SimpleNamespace(pid=4711)
+    monkeypatch.setattr(scheduler_module.multiprocessing, "parent_process", lambda: launcher)
+    parent = {"pid": 1 if killed_in == "build" else launcher.pid}
+    monkeypatch.setattr(scheduler_module.os, "getppid", lambda: parent["pid"])
+    scheduler = _real_scheduler(tiny_model_config, tmp_path)
+    if killed_in != "build":
+        scheduler.schedule()
+        assert scheduler._bench_phase is _BenchPhase.HOLD
+    if killed_in == "sweep":
+        plan = scheduler._bench_plan
+        reports_module.write_go(scheduler._bench_config.reports, scheduler._bench_config.run_id, plan.digest)
+        scheduler.schedule()
+        assert scheduler._bench_phase is not _BenchPhase.HOLD
+
+    parent["pid"] = 1
+    with pytest.raises(RuntimeError, match="the launcher of the run has ended"):
+        scheduler.schedule()
+
+    assert scheduler._bench_active is False
+    assert _read_reports(scheduler).order() == ["facts", *(["plan"] if killed_in != "build" else []), "failed"]
+
+
+def test_an_engine_in_the_process_of_its_launcher_has_no_launcher_to_lose(tiny_model_config, tmp_path, monkeypatch):
+    monkeypatch.setattr(scheduler_module.multiprocessing, "parent_process", lambda: None)
+    scheduler = _real_scheduler(tiny_model_config, tmp_path)
+    monkeypatch.setattr(scheduler_module.os, "getppid", lambda: 1)
+
+    scheduler.schedule()
+
+    assert scheduler._bench_phase is _BenchPhase.HOLD
+
+
+# ---------------------------------------------------------------------------
+# Prefill points: synthetic and computed prefixes
+# ---------------------------------------------------------------------------
+
+
+def _prefill_stub(points, **attributes):
+    """A scheduler in the prefill sweep whose injections are recorded and succeed."""
     calls = []
+    stub = _bare_scheduler(
+        _bench_grid=deque(points),
+        _bench_phases=["prefill"],
+        _bench_expected_points=len(points),
+        _bench_cache={"hash_block_tokens": 8},
+        _bench_prefix_proof_tokens=lambda: 0,
+        num_hash_lookahead_tokens=0,
+        kv_cache_manager=SimpleNamespace(new_step_starts=MagicMock()),
+        **attributes,
+    )
 
     def inject(**kwargs):
         calls.append(kwargs)
@@ -1354,35 +985,102 @@ def _realseed_prefill_stub(point, monkeypatch, seq=0, drop=0, points=None):
     return stub, calls
 
 
-def _stamped(point, reason="prefill_real_seed"):
-    return replace(point, sample_reasons=[*point.sample_reasons, reason])
+def _prefill_point(new=25, cached=40, batch=3, benchmark_id=1, reasons=()):
+    return BenchmarkPoint("prefill", benchmark_id, batch, new, cached, list(reasons))
 
 
-def test_prefill_real_seed_stages_warms_then_measures(monkeypatch):
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=25,
-        total_kv_read_tokens=40,
-        batch_size=3,
+def test_prefill_kv_read_uses_fake_cache_and_measures_immediately():
+    stub, calls = _prefill_stub([_prefill_point()], _bench_seq=7)
+    stub._bench_cache_fake_prefixes = MagicMock(return_value=True)
+
+    assert stub._bench_step_prefill() is None
+
+    # The measured point carries the prefill provenance stamp.
+    assert stub._bench_current_point == _prefill_point(reasons=["prefill_fake_prefix"])
+    seeded = stub._bench_cache_fake_prefixes.call_args.kwargs
+    assert len(set(seeded["cache_salts"])) == len(set(seeded["content_salts"])) == 3
+    assert seeded["prefix_lengths"] == [16, 16, 8]
+    stub.kv_cache_manager.new_step_starts.assert_called_once_with()
+    assert calls == [
+        {
+            "prompt_lens": [25, 24, 16],
+            "max_tokens": 1,
+            "cache_salts": seeded["cache_salts"],
+            "expected_kv_read_tokens": [16, 16, 8],
+            "content_salts": seeded["content_salts"],
+        }
+    ]
+    assert stub._bench_sync_pending is True
+
+
+@pytest.mark.parametrize(
+    ("allocated", "cached", "reason"),
+    [
+        (False, 40, "cached_state_unavailable"),
+        (True, 40, "cached_state_validation_failed"),
+        (True, 0, "vllm:injection_failed"),
+    ],
+    ids=["pool_too_small", "cache_miss", "no_prefix"],
+)
+@pytest.mark.parametrize("replica", [False, True], ids=["point", "replica"])
+def test_a_prefill_point_that_cannot_be_prepared_ends_the_run_and_a_replica_is_discarded(
+    allocated, cached, reason, replica
+):
+    point = _prefill_point(cached=cached, reasons=[EAGER_WARMUP_REASON] if replica else ["capture"])
+    stub, _ = _prefill_stub([point])
+    stub._bench_cache_fake_prefixes = MagicMock(return_value=allocated)
+    stub._bench_inject_prefill = MagicMock(return_value=0)
+
+    if not replica:
+        with pytest.raises(RuntimeError, match=f"^{reason}: ") as failure:
+            stub._bench_step_prefill()
+        report = stub._bench_failure_report(failure.value)
+        assert (report["benchmark_id"], report["reason"], report["origin"]) == (1, reason, "own")
+        return
+    assert stub._bench_step_prefill() is None
+    assert stub._bench_current_point is None and stub._bench_open_point is None
+    (record,) = stub._bench_warmup_evidence
+    assert (record.kind, record.status) == ("eager_shape", "failed")
+    assert record.validation == {"status": "not_performed", "reason": reason}
+
+
+def _realseed_prefill_stub(points, drop=0, **attributes):
+    stub, calls = _prefill_stub(points, _bench_real_prefix=True, **attributes)
+    stub._bench_prefix_proof_tokens = lambda: drop
+    # Injective, prefix-consistent content: a fresh id per salt, repeated.
+    ids: dict[str, int] = {}
+    stub._salts_requested = []
+
+    def synthetic(salt, n, *, keep=False):
+        stub._salts_requested.append(salt)
+        return [ids.setdefault(salt, 100 + len(ids))] * n
+
+    stub._bench_synthetic_token_ids = synthetic
+    stub._bench_cache_fake_prefixes = MagicMock(
+        side_effect=AssertionError("fake prefix path must not run under real-seed")
     )
-    stub, calls = _realseed_prefill_stub(point, monkeypatch)
+    return stub, calls
+
+
+def _stamped(**point):
+    return _prefill_point(reasons=["prefill_real_seed"], **point)
+
+
+def test_prefill_real_seed_stages_warms_then_measures():
+    stub, calls = _realseed_prefill_stub([_prefill_point()])
 
     # Shot 1: staging computes the seeded prefixes (unbooked, one fixed salt
     # per slot); the stamped point is parked.
-    VllmBenchScheduler._bench_step_prefill(stub)
+    stub._bench_step_prefill()
     chain = stub._bench_rsc[3]
-    assert chain["salts"] == [
-        "__bench_rsc_bp3_slot0",
-        "__bench_rsc_bp3_slot1",
-        "__bench_rsc_bp3_slot2",
-    ]
+    assert chain["salts"] == ["__bench_rsc_bp3_slot0", "__bench_rsc_bp3_slot1", "__bench_rsc_bp3_slot2"]
     assert calls == [{"prompt_lens": [16, 16, 8], "max_tokens": 1, "cache_salts": chain["salts"]}]
     assert stub._bench_current_point is None
-    assert stub._bench_realseed_ready[0] == _stamped(point)
+    assert stub._bench_realseed_ready[0] == _stamped()
     assert stub._bench_sync_pending is False
 
     # Shot 2: same-shape warm pass, unbooked; chain depth recorded.
-    VllmBenchScheduler._bench_step_prefill(stub)
+    stub._bench_step_prefill()
     assert chain["depth"] == [16, 16, 8]
     warm = calls[1]
     assert warm["prompt_lens"] == [25, 24, 16]
@@ -1398,7 +1096,7 @@ def test_prefill_real_seed_stages_warms_then_measures(monkeypatch):
 
     # Shot 3: measured pass validates the hit; the fresh tail comes from a
     # different salt than the warm tail.
-    VllmBenchScheduler._bench_step_prefill(stub)
+    stub._bench_step_prefill()
     measured = calls[2]
     assert measured["prompt_lens"] == [25, 24, 16]
     assert measured["expected_kv_read_tokens"] == [16, 16, 8]
@@ -1407,8 +1105,7 @@ def test_prefill_real_seed_stages_warms_then_measures(monkeypatch):
     assert any("rswarm" in s for s in stub._salts_requested)
     assert any(":rsm:" in s for s in stub._salts_requested)
     assert measured["prompt_token_ids_list"][0][16:] != warm["prompt_token_ids_list"][0][16:]
-    assert stub._bench_current_point == _stamped(point)
-    assert VllmBenchScheduler._kvwarm_seed_regime(stub, stub._bench_current_point) == "real_prefix"
+    assert stub._bench_current_point == _stamped()
     assert stub._bench_sync_pending is True
     assert stub._bench_realseed_ready is None
     assert stub._bench_realseed_stage == "warm"
@@ -1416,23 +1113,21 @@ def test_prefill_real_seed_stages_warms_then_measures(monkeypatch):
     # Seeded blocks have a producer (the staging/warm passes), so the fake
     # path's same-step hit guard must not be touched here.
     stub.kv_cache_manager.new_step_starts.assert_not_called()
+    assert [(r.kind, r.status) for r in stub._bench_warmup_evidence] == [
+        ("real_prefix_seed", "completed"),
+        ("real_prefix_shape", "completed"),
+    ]
 
 
-def test_prefill_real_seed_measured_prompt_covers_eagle_drop_block(monkeypatch):
+def test_prefill_real_seed_measured_prompt_covers_eagle_drop_block():
     """Under EAGLE/MTP the lookup drops the last matched block, so the chain
     holds kv+drop tokens and the measured prompt must reproduce all of them
     for the hit to come back as exactly kv."""
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=48,
-        total_kv_read_tokens=40,
-        batch_size=3,
-    )
-    stub, calls = _realseed_prefill_stub(point, monkeypatch, drop=8)
-    VllmBenchScheduler._bench_step_prefill(stub)  # staging
+    stub, calls = _realseed_prefill_stub([_prefill_point(new=48)], drop=8)
+    stub._bench_step_prefill()  # staging
     assert calls[0]["prompt_lens"] == [24, 24, 16]
-    VllmBenchScheduler._bench_step_prefill(stub)  # warm
-    VllmBenchScheduler._bench_step_prefill(stub)  # measured
+    stub._bench_step_prefill()  # warm
+    stub._bench_step_prefill()  # measured
     measured = calls[2]
     chain = stub._bench_rsc[3]
     assert chain["depth"] == [24, 24, 16]
@@ -1441,186 +1136,81 @@ def test_prefill_real_seed_measured_prompt_covers_eagle_drop_block(monkeypatch):
     assert measured["expected_kv_read_tokens"] == [16, 16, 8]
     prefix_ids = [stub._bench_synthetic_token_ids(s, 1)[0] for s in chain["salts"]]
     for slot, (prompt, seed_len, total) in enumerate(
-        zip(measured["prompt_token_ids_list"], [24, 24, 16], [32, 32, 24], strict=False)
+        zip(measured["prompt_token_ids_list"], [24, 24, 16], [32, 32, 24], strict=True)
     ):
         assert prompt[:seed_len] == [prefix_ids[slot]] * seed_len
         assert len(prompt) == total
         assert prompt[seed_len] != prefix_ids[slot], "tail is fresh content"
 
 
-def test_prefill_real_seed_staging_skips_zero_kv_slots(monkeypatch):
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=25,
-        total_kv_read_tokens=32,
-        batch_size=3,
-        rows=[[9, 0], [8, 16], [8, 16]],
-    )
-    stub, calls = _realseed_prefill_stub(point, monkeypatch)
-    VllmBenchScheduler._bench_step_prefill(stub)  # staging
-    chain = stub._bench_rsc[3]
-    assert calls[0]["prompt_lens"] == [16, 16], "no empty prompt is injected"
-    assert calls[0]["cache_salts"] == chain["salts"][1:]
-    assert stub._bench_realseed_ready is not None
-    VllmBenchScheduler._bench_step_prefill(stub)  # warm
-    VllmBenchScheduler._bench_step_prefill(stub)  # measured
-    measured = calls[2]
-    assert measured["expected_kv_read_tokens"] == [0, 16, 16]
-    assert measured["prompt_lens"] == [9, 24, 24]
-    assert len(measured["prompt_token_ids_list"][0]) == 9
-    assert stub._bench_sync_pending is True
-
-
-def test_prefill_real_seed_skips_staging_when_chain_is_deep_enough(monkeypatch):
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=25,
-        total_kv_read_tokens=40,
-        batch_size=3,
-    )
-    stub, calls = _realseed_prefill_stub(point, monkeypatch)
-    chain = VllmBenchScheduler._bench_realseed_chain(stub, 3)
-    chain["depth"] = [64, 64, 64]
-
-    VllmBenchScheduler._bench_step_prefill(stub)
-
-    assert calls == [], "a chain deeper than the point computes nothing"
-    assert stub._bench_realseed_ready[0] == _stamped(point)
-    assert chain["depth"] == [64, 64, 64]
-    assert stub._bench_realseed_staged is False
-
-
-def test_prefill_real_seed_reuses_chain_across_points_of_same_batch(monkeypatch):
-    a = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=25,
-        total_kv_read_tokens=40,
-        batch_size=3,
-    )
-    b = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=25,
-        total_kv_read_tokens=80,
-        batch_size=3,
-    )
-    c = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=25,
-        total_kv_read_tokens=24,
-        batch_size=3,
-    )
-    d = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=20,
-        total_kv_read_tokens=40,
-        batch_size=2,
-    )
-    stub, calls = _realseed_prefill_stub(a, monkeypatch, points=[a, b, c, d])
-    for _ in range(3):  # a: staging, warm, measured
-        VllmBenchScheduler._bench_step_prefill(stub)
-    stub._bench_current_point = None  # the measured requests have drained
-    VllmBenchScheduler._bench_step_prefill(stub)  # b: staging with the same salts
+def test_prefill_real_seed_reuses_chain_across_points_of_same_batch():
+    points = [
+        _prefill_point(benchmark_id=1),
+        _prefill_point(cached=80, benchmark_id=2),
+        _prefill_point(cached=24, benchmark_id=3),
+        _prefill_point(new=20, batch=2, benchmark_id=4),
+    ]
+    stub, calls = _realseed_prefill_stub(points)
+    for _ in range(3):  # 1: staging, warm, measured
+        stub._bench_step_prefill()
+    stub._bench_step_prefill()  # 2: staging with the same salts
     chain = stub._bench_rsc[3]
     assert calls[3]["prompt_lens"] == [32, 24, 24]
     assert calls[3]["cache_salts"] == chain["salts"]
     for _ in range(2):
-        VllmBenchScheduler._bench_step_prefill(stub)
+        stub._bench_step_prefill()
     assert chain["depth"] == [32, 24, 24]
-    stub._bench_current_point = None
     n = len(calls)
-    VllmBenchScheduler._bench_step_prefill(stub)  # c: shallower, no staging
-    assert len(calls) == n and stub._bench_realseed_staged is False
-    VllmBenchScheduler._bench_step_prefill(stub)  # c: warm
-    VllmBenchScheduler._bench_step_prefill(stub)  # c: measured
+    stub._bench_step_prefill()  # 3: shallower, a chain deeper than the point computes nothing
+    assert len(calls) == n and stub._bench_realseed_ready[0] == _stamped(cached=24, benchmark_id=3)
+    stub._bench_step_prefill()  # 3: warm
+    stub._bench_step_prefill()  # 3: measured
     assert calls[-1]["expected_kv_read_tokens"] == [8, 8, 8]
     assert calls[-1]["cache_salts"] == chain["salts"]
     assert chain["depth"] == [32, 24, 24], "depth is never lowered"
-    stub._bench_current_point = None
-    VllmBenchScheduler._bench_step_prefill(stub)  # d: other batch size, own chain
-    assert calls[-1]["cache_salts"] == [
-        "__bench_rsc_bp2_slot0",
-        "__bench_rsc_bp2_slot1",
-    ]
+    stub._bench_step_prefill()  # 4: other batch size, own chain
+    assert calls[-1]["cache_salts"] == ["__bench_rsc_bp2_slot0", "__bench_rsc_bp2_slot1"]
     assert stub._bench_rsc[2]["depth"] == [0, 0]
 
 
-def test_prefill_real_seed_staging_failure_skips_point(monkeypatch):
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=25,
-        total_kv_read_tokens=40,
-        batch_size=3,
-    )
-    stub, calls = _realseed_prefill_stub(point, monkeypatch)
+def test_prefill_real_seed_staging_that_cannot_be_injected_ends_the_run():
+    stub, _ = _realseed_prefill_stub([_prefill_point()])
     stub._bench_inject_prefill = MagicMock(return_value=0)
 
-    VllmBenchScheduler._bench_step_prefill(stub)
+    with pytest.raises(RuntimeError, match="^cached_state_unavailable: 0 of 3 requests"):
+        stub._bench_step_prefill()
 
-    skipped = stub._bench_skipped_points[0]
-    assert skipped.reason == "real_seed_injection_failed"
-    assert VllmBenchScheduler._kvwarm_seed_regime(stub, skipped.point) == "real_prefix"
-    assert getattr(stub, "_bench_realseed_ready", None) is None
-    assert stub._bench_current_point is None
+    assert stub._bench_open_point == _stamped()
+    assert stub._bench_warmup_evidence[0].status == "failed"
 
 
-def test_prefill_real_seed_explicit_point_failure_raises(monkeypatch):
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=25,
-        total_kv_read_tokens=40,
-        batch_size=3,
-        sample_reasons=["explicit"],
-    )
-    stub, calls = _realseed_prefill_stub(point, monkeypatch)
-    stub._bench_inject_prefill = MagicMock(return_value=0)
-    with pytest.raises(RuntimeError, match="real_seed_injection_failed"):
-        VllmBenchScheduler._bench_step_prefill(stub)
-
-
-def test_prefill_real_seed_validation_miss_restages_once_then_skips(monkeypatch):
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=25,
-        total_kv_read_tokens=40,
-        batch_size=3,
-    )
-    stub, calls = _realseed_prefill_stub(point, monkeypatch)
-    VllmBenchScheduler._bench_step_prefill(stub)  # staging
-    VllmBenchScheduler._bench_step_prefill(stub)  # warm
+def test_prefill_real_seed_validation_miss_restages_once_then_fails():
+    stub, calls = _realseed_prefill_stub([_prefill_point()])
+    stub._bench_step_prefill()  # staging
+    stub._bench_step_prefill()  # warm
     chain = stub._bench_rsc[3]
 
     def miss(**kwargs):
         calls.append(kwargs)
+        stub._bench_wrong_hit = (16, 8)
         return 0 if "expected_kv_read_tokens" in kwargs else len(kwargs["prompt_lens"])
 
     stub._bench_inject_prefill = miss
-    VllmBenchScheduler._bench_step_prefill(stub)  # measured: hit validation misses
+    stub._bench_step_prefill()  # measured: hit validation misses
     # Healed: the chain is forgotten and re-staged, the point is parked again.
-    assert stub._bench_skipped_points == []
-    assert calls[-1] == {
-        "prompt_lens": [16, 16, 8],
-        "max_tokens": 1,
-        "cache_salts": chain["salts"],
-    }
-    assert stub._bench_realseed_ready[0] == _stamped(point)
+    assert calls[-1] == {"prompt_lens": [16, 16, 8], "max_tokens": 1, "cache_salts": chain["salts"]}
+    assert stub._bench_realseed_ready[0] == _stamped()
     assert stub._bench_realseed_stage == "warm"
-    VllmBenchScheduler._bench_step_prefill(stub)  # warm again
-    VllmBenchScheduler._bench_step_prefill(stub)  # measured misses again -> skip
-    assert stub._bench_skipped_points[0].reason == "real_seed_cache_validation_failed"
-    assert VllmBenchScheduler._kvwarm_seed_regime(stub, stub._bench_skipped_points[0].point) == "real_prefix"
-    assert stub._bench_current_point is None
+    stub._bench_step_prefill()  # warm again
+    with pytest.raises(RuntimeError, match="^cached_state_validation_failed: .* a request read 8 cached tokens, pl"):
+        stub._bench_step_prefill()  # measured misses again
+    assert stub._bench_open_point.benchmark_id == 1
     assert stub._bench_realseed_ready is None
     assert stub._bench_sync_pending is False
 
 
-def test_prefill_real_seed_waits_for_each_shot_to_drain(monkeypatch):
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=25,
-        total_kv_read_tokens=40,
-        batch_size=3,
-    )
-    stub, calls = _realseed_prefill_stub(point, monkeypatch)
+def test_prefill_real_seed_waits_for_each_shot_to_drain():
+    stub, calls = _realseed_prefill_stub([_prefill_point()], finish_requests=MagicMock())
 
     def inject(**kwargs):
         calls.append(kwargs)
@@ -1631,156 +1221,77 @@ def test_prefill_real_seed_waits_for_each_shot_to_drain(monkeypatch):
         return len(kwargs["prompt_lens"])
 
     stub._bench_inject_prefill = inject
-    stub._bench_point_deadline = 0.0
-    stub._bench_stop_requested = False
-    stub._kvwarm_borrowed_ids = set()
-    stub.finish_requests = MagicMock()
-    stub._bench_transition_to_timeout_done = lambda: False
 
-    VllmBenchScheduler._bench_step_prefill(stub)  # staging injected
+    stub._bench_step_prefill()  # staging injected
     assert len(calls) == 1
-    VllmBenchScheduler._bench_step_prefill(stub)  # requests alive: nothing new
+    stub._bench_step_prefill()  # requests alive: nothing new
     assert len(calls) == 1 and stub._bench_realseed_stage == "warm"
     stub.requests.clear()  # staging requests finished
-    VllmBenchScheduler._bench_step_prefill(stub)  # cleanup + drain requested
+    stub._bench_step_prefill()  # cleanup + drain requested
     assert stub._bench_drain_pending is True and len(calls) == 1
-    VllmBenchScheduler._bench_step_prefill(stub)  # drained: warm shot
+    stub._bench_step_prefill()  # drained: warm shot
     assert len(calls) == 2 and stub._bench_realseed_stage == "measure"
 
 
-def test_prefill_real_seed_parked_point_finishes_before_stop_boundary(monkeypatch):
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=25,
-        total_kv_read_tokens=40,
-        batch_size=3,
-    )
-    stub, calls = _realseed_prefill_stub(point, monkeypatch)
-    VllmBenchScheduler._bench_step_prefill(stub)  # staging, point parked
-    stub._bench_stop_at_timeout_boundary = MagicMock(return_value=True)
-    VllmBenchScheduler._bench_step_prefill(stub)  # warm still runs
-    VllmBenchScheduler._bench_step_prefill(stub)  # measured still runs
+def test_prefill_real_seed_parked_point_asks_the_stop_boundary_before_each_shot():
+    points = [_prefill_point(), _prefill_point(benchmark_id=2)]
+    stub, calls = _realseed_prefill_stub(points)
+    asked = []
+
+    def boundary(point_type):
+        # The parked point stands in front of the queue, as the next one to start.
+        asked.append((point_type, [point.benchmark_id for point in stub._bench_grid]))
+        return False
+
+    stub._bench_stop_at_timeout_boundary = boundary
+    for _ in range(3):  # staging, warm, measured
+        stub._bench_step_prefill()
     assert len(calls) == 3 and stub._bench_sync_pending is True
-    stub._bench_stop_at_timeout_boundary.assert_not_called()
+    assert asked == [("prefill", [1, 2])] * 3
+    assert [point.benchmark_id for point in stub._bench_grid] == [2]
 
 
-def test_prefill_real_seed_staging_content_is_measured_prefix(monkeypatch):
+@pytest.mark.parametrize("dp_rank", [0, 1])
+def test_prefill_real_seed_staging_content_is_measured_prefix(monkeypatch, dp_rank):
     """The staging prompt is built inside _bench_inject_prefill from the
     slot salt; the measured prefix is built in the pending step from the
     same salt. Both must agree token for token (per DP rank)."""
-    for dp_rank in (0, 1):
-        created = []
+    created = []
 
-        class FakeRequest:
-            def __init__(self, request_id, prompt_token_ids, cache_salt, **kwargs):
-                self.request_id = request_id
-                self.prompt_token_ids = list(prompt_token_ids)
-                self.cache_salt = cache_salt
-                created.append(self)
+    class FakeRequest:
+        def __init__(self, request_id, prompt_token_ids, cache_salt, **kwargs):
+            self.request_id = request_id
+            self.prompt_token_ids = list(prompt_token_ids)
+            self.cache_salt = cache_salt
+            created.append(self)
 
-        monkeypatch.setattr(scheduler_module, "Request", FakeRequest)
-        monkeypatch.setattr(scheduler_module, "SamplingParams", lambda **kwargs: object())
-        point = BenchmarkPoint(
-            point_type="prefill",
-            total_prefill_tokens=25,
-            total_kv_read_tokens=40,
-            batch_size=3,
-        )
-        stub, _ = _realseed_prefill_stub(point, monkeypatch)
-        del stub._bench_inject_prefill  # use the real one
-        del stub._bench_synthetic_token_ids  # use the real generator
-        stub._bench_vocab_size = 1000
-        stub._fpm_dp_rank = dp_rank
-        stub._bench_block_hasher = None
-        stub.add_request = MagicMock()
-        stub._bench_cached_kv_read_tokens = lambda req: (16 if len(req.prompt_token_ids) > 16 else 8)
+    monkeypatch.setattr(scheduler_module, "Request", FakeRequest)
+    monkeypatch.setattr(scheduler_module, "SamplingParams", lambda **kwargs: object())
+    stub, _ = _realseed_prefill_stub([_prefill_point()], _fpm_dp_rank=dp_rank, add_request=MagicMock())
+    del stub._bench_inject_prefill  # use the real one
+    del stub._bench_synthetic_token_ids  # use the real generator
+    stub._bench_cached_kv_read_tokens = lambda req: 16 if len(req.prompt_token_ids) > 16 else 8
 
-        VllmBenchScheduler._bench_step_prefill(stub)  # staging
-        staged = {r.cache_salt: r.prompt_token_ids for r in created}
-        created.clear()
-        stub._bench_active_req_ids.clear()  # staging requests finished
-        VllmBenchScheduler._bench_step_prefill(stub)  # warm
-        stub._bench_active_req_ids.clear()
-        VllmBenchScheduler._bench_step_prefill(stub)  # measured
-        measured = created[-3:]
-        for req, kv, total in zip(measured, [16, 16, 8], [25, 24, 16], strict=False):
-            assert req.prompt_token_ids[:kv] == staged[req.cache_salt][:kv]
-            assert len(req.prompt_token_ids) == total
-        assert stub._bench_sync_pending is True
+    stub._bench_step_prefill()  # staging
+    staged = {r.cache_salt: r.prompt_token_ids for r in created}
+    stub._bench_active_req_ids.clear()  # staging requests finished
+    stub._bench_step_prefill()  # warm
+    stub._bench_active_req_ids.clear()
+    stub._bench_step_prefill()  # measured
+    for req, kv, total in zip(created[-3:], [16, 16, 8], [25, 24, 16], strict=True):
+        assert req.prompt_token_ids[:kv] == staged[req.cache_salt][:kv]
+        assert len(req.prompt_token_ids) == total
+    assert stub._bench_sync_pending is True
 
 
-def test_prefill_real_seed_switch_parsing(monkeypatch):
-    monkeypatch.delenv("DYN_BENCH_PREFILL_REAL_SEED", raising=False)
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    assert VllmBenchScheduler._bench_realseed_on(stub) is False
-    for value in ("on", "1", "true", "ON"):
-        monkeypatch.setenv("DYN_BENCH_PREFILL_REAL_SEED", value)
-        assert VllmBenchScheduler._bench_realseed_on(stub) is True
-    monkeypatch.setenv("DYN_BENCH_PREFILL_REAL_SEED", "off")
-    assert VllmBenchScheduler._bench_realseed_on(stub) is False
+# ---------------------------------------------------------------------------
+# Injection and the prefix cache
+# ---------------------------------------------------------------------------
 
 
-def _realseed_layout_stub(*specs):
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub.kv_cache_manager = SimpleNamespace(
-        kv_cache_config=SimpleNamespace(
-            kv_cache_groups=[
-                SimpleNamespace(kv_cache_spec=type(spec, (), {})() if isinstance(spec, str) else spec) for spec in specs
-            ]
-        )
-    )
-    return stub
-
-
-@pytest.mark.parametrize("value", [None, "auto", "AUTO"])
-def test_prefill_real_seed_auto_follows_recurrent_state_layout(monkeypatch, value):
-    """Synthetic prefix blocks carry no recurrent state, so a hybrid layout
-    never hits them; auto seeds real KV there and keeps fake seeding for
-    attention-only layouts."""
-    if value is None:
-        monkeypatch.delenv("DYN_BENCH_PREFILL_REAL_SEED", raising=False)
-    else:
-        monkeypatch.setenv("DYN_BENCH_PREFILL_REAL_SEED", value)
-    state_subclass = type("GatedDeltaStateSpec", (MambaSpec,), {})
-    hybrid = _realseed_layout_stub("FullAttentionSpec", "MambaSpec")
-    hybrid_subclass = _realseed_layout_stub("FullAttentionSpec", state_subclass.__new__(state_subclass))
-    dense = _realseed_layout_stub("FullAttentionSpec", "SlidingWindowSpec")
-    assert VllmBenchScheduler._bench_realseed_on(hybrid) is True
-    assert VllmBenchScheduler._bench_realseed_on(hybrid_subclass) is True
-    assert VllmBenchScheduler._bench_realseed_on(dense) is False
-
-
-@pytest.mark.parametrize(("value", "expected"), [("off", False), ("0", False), ("on", True)])
-def test_prefill_real_seed_explicit_value_overrides_layout(monkeypatch, value, expected):
-    monkeypatch.setenv("DYN_BENCH_PREFILL_REAL_SEED", value)
-    hybrid = _realseed_layout_stub("FullAttentionSpec", "MambaSpec")
-    dense = _realseed_layout_stub("FullAttentionSpec")
-    assert VllmBenchScheduler._bench_realseed_on(hybrid) is expected
-    assert VllmBenchScheduler._bench_realseed_on(dense) is expected
-
-
-@pytest.mark.parametrize(("value", "expected"), [("auto", False), ("on", True)])
-def test_prefill_real_seed_auto_stays_off_under_attention_dp(monkeypatch, value, expected):
-    monkeypatch.setenv("DYN_BENCH_PREFILL_REAL_SEED", value)
-    hybrid = _realseed_layout_stub("FullAttentionSpec", "MambaSpec")
-    hybrid._bench_dp_size = 2
-    assert VllmBenchScheduler._bench_realseed_on(hybrid) is expected
-
-
-def test_seed_regime_for_prefill_rows():
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    base = BenchmarkPoint(point_type="prefill", total_prefill_tokens=8, total_kv_read_tokens=16)
-    assert VllmBenchScheduler._kvwarm_seed_regime(stub, base) == "not_applicable"
-    real = replace(base, sample_reasons=["prefill_real_seed"])
-    fake = replace(base, sample_reasons=["prefill_fake_prefix"])
-    assert VllmBenchScheduler._kvwarm_seed_regime(stub, real) == "real_prefix"
-    assert VllmBenchScheduler._kvwarm_seed_regime(stub, fake) == "fake_prefix"
-    # The stamp is part of the point digest the DP READY handshake compares,
-    # so ranks that disagree on the switch fail loudly instead of mixing.
-    assert types_module._benchmark_point_digest(real) != types_module._benchmark_point_digest(base)
-
-
-def test_bench_inject_prefill_uses_explicit_prompt_token_ids(monkeypatch):
+@pytest.fixture
+def created_requests(monkeypatch):
+    """The requests the scheduler builds, as stand-ins that keep what they were given."""
     created = []
 
     class FakeRequest:
@@ -1792,17 +1303,17 @@ def test_bench_inject_prefill_uses_explicit_prompt_token_ids(monkeypatch):
 
     monkeypatch.setattr(scheduler_module, "Request", FakeRequest)
     monkeypatch.setattr(scheduler_module, "SamplingParams", lambda **kwargs: object())
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_seq = 4
-    stub._bench_block_hasher = None
-    stub._bench_active_req_ids = set()
-    stub._bench_synthetic_token_ids = MagicMock(
-        side_effect=AssertionError("explicit prompts must bypass salt generation")
-    )
-    stub.add_request = MagicMock()
+    return created
 
-    injected = VllmBenchScheduler._bench_inject_prefill(
-        stub,
+
+def test_bench_inject_prefill_uses_explicit_prompt_token_ids(created_requests):
+    stub = _bare_scheduler(
+        _bench_seq=4,
+        _bench_synthetic_token_ids=MagicMock(side_effect=AssertionError("explicit prompts bypass salt generation")),
+        add_request=MagicMock(),
+    )
+
+    injected = stub._bench_inject_prefill(
         prompt_lens=[3, 2],
         max_tokens=1,
         cache_salts=["seed-0", "seed-1"],
@@ -1810,242 +1321,21 @@ def test_bench_inject_prefill_uses_explicit_prompt_token_ids(monkeypatch):
     )
 
     assert injected == 2
-    assert [r.prompt_token_ids for r in created] == [[7, 7, 9], [5, 6]]
-    assert [r.cache_salt for r in created] == ["seed-0", "seed-1"]
+    assert [r.prompt_token_ids for r in created_requests] == [[7, 7, 9], [5, 6]]
+    assert [r.cache_salt for r in created_requests] == ["seed-0", "seed-1"]
+    assert stub._bench_prompt_evidence == scheduler_module.bench_record.prompt_evidence([[7, 7, 9], [5, 6]])
     with pytest.raises(ValueError, match="prompt_token_ids_list must match"):
-        VllmBenchScheduler._bench_inject_prefill(stub, prompt_lens=[3], max_tokens=1, prompt_token_ids_list=[[1], [2]])
+        stub._bench_inject_prefill(prompt_lens=[3], max_tokens=1, prompt_token_ids_list=[[1], [2]])
     with pytest.raises(ValueError, match="entry length"):
-        VllmBenchScheduler._bench_inject_prefill(stub, prompt_lens=[3], max_tokens=1, prompt_token_ids_list=[[1, 2]])
+        stub._bench_inject_prefill(prompt_lens=[3], max_tokens=1, prompt_token_ids_list=[[1, 2]])
 
 
-def test_prefill_fake_cache_validation_miss_skips_measured_point():
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=25,
-        total_kv_read_tokens=40,
-        batch_size=3,
-    )
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_grid = deque([point])
-    stub._bench_config = SimpleNamespace(mode="prefill")
-    stub._bench_active_req_ids = set()
-    stub._bench_current_point = None
-    stub._bench_current_fpms = []
-    stub._bench_drain_pending = False
-    stub._bench_seq = 0
-    stub._bench_hash_block_size = 8
-    stub._schedule_times = deque()
-    stub._bench_skipped_points = []
-    stub.kv_cache_manager = SimpleNamespace(new_step_starts=MagicMock())
-    stub._bench_cache_fake_prefixes = MagicMock(return_value=True)
-    stub._bench_inject_prefill = MagicMock(return_value=0)
-
-    VllmBenchScheduler._bench_step_prefill(stub)
-
-    assert stub._bench_current_point is None
-    assert stub._bench_skipped_points[0].reason == "fake_prefix_cache_validation_failed"
-    seed_salts = stub._bench_cache_fake_prefixes.call_args.kwargs["cache_salts"]
-    stub._bench_inject_prefill.assert_called_once_with(
-        prompt_lens=[25, 24, 16],
-        max_tokens=1,
-        cache_salts=seed_salts,
-        expected_kv_read_tokens=[16, 16, 8],
-        content_salts=stub._bench_cache_fake_prefixes.call_args.kwargs["content_salts"],
+def test_prefill_batch_validation_is_atomic(created_requests):
+    stub = _bare_scheduler(
+        _bench_seq=4, _bench_cached_kv_read_tokens=MagicMock(side_effect=[16, 8, 16]), add_request=MagicMock()
     )
 
-
-def test_fake_prefix_cache_allocates_caches_and_releases_blocks(monkeypatch):
-    created_requests = []
-
-    class FakeRequest:
-        def __init__(self, request_id, prompt_token_ids, cache_salt, **kwargs):
-            self.request_id = request_id
-            self.prompt_token_ids = prompt_token_ids
-            self.cache_salt = cache_salt
-            created_requests.append(self)
-
-    monkeypatch.setattr(scheduler_module, "Request", FakeRequest)
-    monkeypatch.setattr(scheduler_module, "SamplingParams", lambda **kwargs: object())
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_seq = 4
-    stub._bench_block_hasher = None
-    stub.kv_cache_manager = SimpleNamespace(
-        allocate_slots=MagicMock(side_effect=[object(), object(), object()]),
-        free=MagicMock(),
-        reset_prefix_cache=MagicMock(return_value=True),
-    )
-
-    assert VllmBenchScheduler._bench_cache_fake_prefixes(
-        stub,
-        prefix_lengths=[16, 16, 8],
-        cache_salts=["salt-0", "salt-1", "salt-2"],
-    )
-
-    assert [req.request_id for req in created_requests] == [
-        "__bench_fake_prefix_4",
-        "__bench_fake_prefix_5",
-        "__bench_fake_prefix_6",
-    ]
-    assert [len(req.prompt_token_ids) for req in created_requests] == [16, 16, 8]
-    assert stub.kv_cache_manager.allocate_slots.call_args_list == [
-        call(
-            created_requests[0],
-            16,
-            full_sequence_must_fit=True,
-            has_scheduled_reqs=False,
-        ),
-        call(
-            created_requests[1],
-            16,
-            full_sequence_must_fit=True,
-            has_scheduled_reqs=True,
-        ),
-        call(
-            created_requests[2],
-            8,
-            full_sequence_must_fit=True,
-            has_scheduled_reqs=True,
-        ),
-    ]
-    assert stub.kv_cache_manager.free.call_args_list == [
-        call(created_requests[0]),
-        call(created_requests[1]),
-        call(created_requests[2]),
-    ]
-    stub.kv_cache_manager.reset_prefix_cache.assert_not_called()
-    assert stub._bench_seq == 7
-
-
-def test_fake_prefix_cache_rolls_back_partial_allocation(monkeypatch):
-    class FakeRequest:
-        def __init__(self, request_id, **kwargs):
-            self.request_id = request_id
-
-    monkeypatch.setattr(scheduler_module, "Request", FakeRequest)
-    monkeypatch.setattr(scheduler_module, "SamplingParams", lambda **kwargs: object())
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_seq = 0
-    stub._bench_block_hasher = None
-    stub.kv_cache_manager = SimpleNamespace(
-        allocate_slots=MagicMock(side_effect=[object(), None]),
-        free=MagicMock(),
-        reset_prefix_cache=MagicMock(return_value=True),
-    )
-
-    assert not VllmBenchScheduler._bench_cache_fake_prefixes(
-        stub,
-        prefix_lengths=[8, 8],
-        cache_salts=["salt-0", "salt-1"],
-    )
-
-    assert stub.kv_cache_manager.free.call_count == 2
-    stub.kv_cache_manager.reset_prefix_cache.assert_called_once_with()
-    assert stub._bench_seq == 0
-
-
-def test_fake_prefix_cache_rolls_back_after_allocation_exception(monkeypatch):
-    class FakeRequest:
-        def __init__(self, request_id, **kwargs):
-            self.request_id = request_id
-
-    monkeypatch.setattr(scheduler_module, "Request", FakeRequest)
-    monkeypatch.setattr(scheduler_module, "SamplingParams", lambda **kwargs: object())
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_seq = 0
-    stub._bench_block_hasher = None
-    stub.kv_cache_manager = SimpleNamespace(
-        allocate_slots=MagicMock(side_effect=[object(), RuntimeError("allocate")]),
-        free=MagicMock(),
-        reset_prefix_cache=MagicMock(return_value=True),
-    )
-
-    with pytest.raises(RuntimeError, match="allocate"):
-        VllmBenchScheduler._bench_cache_fake_prefixes(
-            stub,
-            prefix_lengths=[8, 8],
-            cache_salts=["salt-0", "salt-1"],
-        )
-
-    assert stub.kv_cache_manager.free.call_count == 2
-    stub.kv_cache_manager.reset_prefix_cache.assert_called_once_with()
-    assert stub._bench_seq == 0
-
-
-def test_benchmark_clear_prefix_cache_is_required_and_idempotent():
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_prefix_cache_cleared = False
-    stub.kv_cache_manager = SimpleNamespace(reset_prefix_cache=MagicMock(return_value=True))
-    stub.deferred_frees = deque()  # nothing fenced
-
-    assert VllmBenchScheduler._bench_clear_prefix_cache(stub) is True
-    assert VllmBenchScheduler._bench_clear_prefix_cache(stub) is True
-
-    stub.kv_cache_manager.reset_prefix_cache.assert_called_once_with()
-    assert stub._bench_prefix_cache_cleared is True
-
-    failed = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    failed._bench_prefix_cache_cleared = False
-    failed.deferred_frees = deque()  # nothing fenced
-    failed.kv_cache_manager = SimpleNamespace(reset_prefix_cache=MagicMock(return_value=False))
-    with pytest.raises(RuntimeError, match="failed to clear synthetic prefix cache"):
-        VllmBenchScheduler._bench_clear_prefix_cache(failed)
-
-
-def test_benchmark_abort_clears_synthetic_prefix_cache_before_deactivation():
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_synchronizer = None
-    stub._bench_cleanup_requests = MagicMock()
-    stub._bench_clear_prefix_cache = MagicMock()
-    stub._bench_write_results = MagicMock()
-    stub._bench_deactivate = MagicMock()
-
-    VllmBenchScheduler._bench_abort(stub, RuntimeError("benchmark failed"))
-
-    stub._bench_cleanup_requests.assert_called_once_with()
-    # An abort has no later benchmark step to retry from, so it must attempt
-    # the reset even while released blocks are still fenced.
-    stub._bench_clear_prefix_cache.assert_called_once_with(allow_pending=True)
-    stub._bench_write_results.assert_called_once_with()
-    stub._bench_deactivate.assert_called_once_with()
-    assert stub._bench_grid_error == "benchmark failed"
-
-
-def test_benchmark_abort_is_fail_closed_when_prefix_cleanup_fails():
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_synchronizer = None
-    stub._bench_cleanup_requests = MagicMock()
-    stub._bench_clear_prefix_cache = MagicMock(side_effect=RuntimeError("cache still referenced"))
-    stub._bench_write_results = MagicMock()
-    stub._bench_deactivate = MagicMock()
-
-    with pytest.raises(RuntimeError, match="synthetic prefix-cache cleanup failed"):
-        VllmBenchScheduler._bench_abort(stub, RuntimeError("benchmark failed"))
-
-    stub._bench_write_results.assert_called_once_with()
-    stub._bench_deactivate.assert_called_once_with()
-    assert "cache still referenced" in stub._bench_grid_error
-
-
-def test_prefill_batch_validation_is_atomic(monkeypatch):
-    created_cache_salts = []
-
-    class FakeRequest:
-        def __init__(self, request_id, cache_salt, **kwargs):
-            self.request_id = request_id
-            self.cache_salt = cache_salt
-            created_cache_salts.append(cache_salt)
-
-    monkeypatch.setattr(scheduler_module, "Request", FakeRequest)
-    monkeypatch.setattr(scheduler_module, "SamplingParams", lambda **kwargs: object())
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_seq = 4
-    stub._bench_block_hasher = None
-    stub._bench_active_req_ids = set()
-    stub._bench_cached_kv_read_tokens = MagicMock(side_effect=[16, 8, 16])
-    stub.add_request = MagicMock()
-
-    injected = VllmBenchScheduler._bench_inject_prefill(
-        stub,
+    injected = stub._bench_inject_prefill(
         prompt_lens=[40, 41, 42],
         max_tokens=1,
         cache_salts=["seed-0", "seed-1", "seed-2"],
@@ -2053,428 +1343,348 @@ def test_prefill_batch_validation_is_atomic(monkeypatch):
     )
 
     assert injected == 0
-    assert created_cache_salts == ["seed-0", "seed-1"]
+    assert [request.cache_salt for request in created_requests] == ["seed-0", "seed-1"]
     assert stub._bench_seq == 4
     assert stub._bench_active_req_ids == set()
     stub.add_request.assert_not_called()
 
 
-def test_benchmark_output_marks_skipped_kv_point_invalid(tmp_path):
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=24,
-        total_kv_read_tokens=16,
+def _prefix_cache_stub(allocations, **attributes):
+    manager = SimpleNamespace(
+        allocate_slots=MagicMock(side_effect=allocations),
+        free=MagicMock(),
+        reset_prefix_cache=MagicMock(return_value=True),
     )
-    output_path = tmp_path / "benchmark.json"
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_vocab_size = 0
-    stub._bench_config = BenchmarkConfig(output_path=str(output_path))
-    stub._bench_expected_points = 1
-    stub._bench_results = []
-    stub._bench_skipped_points = [SkippedBenchmarkPoint(point=point, reason="seed_cache_validation_failed")]
-    stub._bench_missing_phases = []
-    stub.max_num_scheduled_tokens = 40
-    stub.max_num_running_reqs = 8
-    stub.max_model_len = 128
-    stub.block_size = 8
-    stub.cache_config = SimpleNamespace(num_gpu_blocks=64)
+    return _bare_scheduler(kv_cache_manager=manager, **attributes)
 
-    VllmBenchScheduler._bench_write_results(stub)
 
-    output = json.loads(output_path.read_text())
-    assert output["schema_version"] == 2
-    assert output["valid"] is False
-    assert output["coverage"] == {
-        "expected_points": 1,
-        "completed_points": 0,
-        "skipped_points": 1,
-    }
-    assert output["skipped_points"] == [
-        {
-            "point": point.__dict__,
-            "kv_seed_regime": "not_applicable",
-            "reason": "seed_cache_validation_failed",
-        }
+def test_fake_prefix_cache_allocates_caches_and_releases_blocks(created_requests):
+    stub = _prefix_cache_stub([object(), object(), object()], _bench_seq=4)
+
+    assert stub._bench_cache_fake_prefixes(prefix_lengths=[16, 16, 8], cache_salts=["salt-0", "salt-1", "salt-2"])
+
+    assert [request.request_id for request in created_requests] == [f"__bench_fake_prefix_{i}" for i in (4, 5, 6)]
+    assert [len(request.prompt_token_ids) for request in created_requests] == [16, 16, 8]
+    assert stub.kv_cache_manager.allocate_slots.call_args_list == [
+        call(request, tokens, full_sequence_must_fit=True, has_scheduled_reqs=index > 0)
+        for index, (request, tokens) in enumerate(zip(created_requests, [16, 16, 8], strict=True))
     ]
-    assert output["missing_phases"] == []
+    assert stub.kv_cache_manager.free.call_args_list == [call(request) for request in created_requests]
+    stub.kv_cache_manager.reset_prefix_cache.assert_not_called()
+    assert stub._bench_seq == 7
 
 
-def test_benchmark_timing_excludes_engine_startup_and_sums_measured_groups(monkeypatch, tmp_path):
-    timestamps = iter(["2026-07-10T12:00:00Z", "2026-07-10T12:00:09Z"])
-    monotonic_times = iter([100.0, 109.0])
-    monkeypatch.setattr(scheduler_module, "_utc_now_rfc3339", lambda: next(timestamps))
-    monkeypatch.setattr(
-        scheduler_module.time,
-        "monotonic",
-        lambda: next(monotonic_times),
-    )
+@pytest.mark.parametrize("second", [None, RuntimeError("allocation failed")], ids=["no_room", "error"])
+def test_fake_prefix_cache_rolls_back_partial_allocation(created_requests, second):
+    stub = _prefix_cache_stub([object(), second])
+    prefixes = {"prefix_lengths": [8, 8], "cache_salts": ["salt-0", "salt-1"]}
 
-    output_path = tmp_path / "benchmark.json"
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_vocab_size = 0
-    stub._bench_config = BenchmarkConfig(output_path=str(output_path))
-    stub._bench_start_monotonic = None
-    stub._bench_started_at = None
-    stub._bench_completed_at = None
-    stub._bench_elapsed_seconds = None
-    stub._bench_expected_points = 0
-    stub._bench_results = []
-    stub._bench_skipped_points = []
-    stub._bench_missing_phases = ["prefill"]
-    stub._bench_iteration_groups = [{"wall_time": 1.25}, {"wall_time": 2.5}]
-    stub.max_num_scheduled_tokens = 40
-    stub.max_num_running_reqs = 8
-    stub.max_model_len = 128
-    stub.block_size = 8
-    stub.cache_config = SimpleNamespace(num_gpu_blocks=64)
+    if second is None:
+        assert stub._bench_cache_fake_prefixes(**prefixes) is False
+    else:
+        with pytest.raises(RuntimeError, match="allocation failed"):
+            stub._bench_cache_fake_prefixes(**prefixes)
 
-    VllmBenchScheduler._bench_start_timing(stub)
-    VllmBenchScheduler._bench_write_results(stub)
-
-    output = json.loads(output_path.read_text())
-    assert output["timing"] == {
-        "started_at": "2026-07-10T12:00:00Z",
-        "completed_at": "2026-07-10T12:00:09Z",
-        "benchmark_elapsed_seconds": 9.0,
-        "measured_iteration_seconds": 3.75,
-    }
+    assert stub.kv_cache_manager.free.call_count == 2
+    stub.kv_cache_manager.reset_prefix_cache.assert_called_once_with()
+    assert stub._bench_seq == 0
 
 
-def test_benchmark_soft_timeout_stops_after_saving_current_point(monkeypatch):
-    point = BenchmarkPoint(
-        point_type="decode",
-        benchmark_id=1,
-        total_kv_read_tokens=48,
-        batch_size=3,
-    )
-    fpms = [
-        {
-            "scheduled_requests": {
-                "num_decode_requests": 3,
-                "sum_decode_kv_tokens": 48,
-            }
-        }
-    ]
-    stub = _benchmark_save_stub(point, fpms)
-    stub._bench_config = BenchmarkConfig(timeout=1)
-    stub._bench_start_monotonic = 0.0
-    stub._bench_deadline_monotonic = 1.0
-    stub._bench_expected_points = 2
-    stub._bench_stop_requested = False
-    stub._bench_stop_reason = None
-    stub._bench_drain_pending = True
-    stub._bench_phase = _BenchPhase.DECODE_SWEEP
-    monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: 2.0)
+def test_benchmark_clear_prefix_cache_is_required_and_idempotent():
+    stub = _prefix_cache_stub([], deferred_frees=deque())  # nothing fenced
 
-    VllmBenchScheduler._bench_save_current_point(stub)
+    assert stub._bench_clear_prefix_cache() is True
+    assert stub._bench_clear_prefix_cache() is True
 
-    assert len(stub._bench_results) == 1
-    assert stub._bench_stop_requested is True
-    assert stub._bench_stop_reason == "timeout"
-    assert VllmBenchScheduler._bench_transition_to_timeout_done(stub) is True
-    assert stub._bench_phase == _BenchPhase.DONE
-    assert stub._bench_drain_pending is False
+    stub.kv_cache_manager.reset_prefix_cache.assert_called_once_with()
+    assert stub._bench_prefix_cache_cleared is True
+
+    failed = _prefix_cache_stub([], deferred_frees=deque())
+    failed.kv_cache_manager.reset_prefix_cache.return_value = False
+    with pytest.raises(RuntimeError, match="failed to clear synthetic prefix cache"):
+        failed._bench_clear_prefix_cache()
 
 
-def test_benchmark_soft_timeout_is_checked_before_next_point(monkeypatch):
-    completed_point = BenchmarkPoint(point_type="decode", benchmark_id=1, batch_size=1)
-    next_point = BenchmarkPoint(point_type="decode", benchmark_id=2, batch_size=2)
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_config = BenchmarkConfig(timeout=1)
-    stub._bench_start_monotonic = 0.0
-    stub._bench_deadline_monotonic = 1.0
-    stub._bench_expected_points = 2
-    stub._bench_results = [scheduler_module.BenchmarkPointResult(point=completed_point, fpms=[])]
-    stub._bench_skipped_points = []
-    stub._bench_grid = deque([next_point])
-    stub._bench_synchronizer = None
-    stub._bench_stop_requested = False
-    stub._bench_stop_reason = None
-    stub._bench_drain_pending = False
-    stub._bench_phase = _BenchPhase.DECODE_SWEEP
-    monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: 2.0)
-
-    assert VllmBenchScheduler._bench_stop_at_timeout_boundary(stub, "decode")
-
-    assert list(stub._bench_grid) == [next_point]
-    assert stub._bench_phase == _BenchPhase.DONE
-    assert stub._bench_stop_reason == "timeout"
+# ---------------------------------------------------------------------------
+# The end of a run
+# ---------------------------------------------------------------------------
 
 
-def test_benchmark_done_coordinates_cleanup_and_deactivates_before_publish():
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_phase = _BenchPhase.DONE
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_benchmark_abort_clears_the_prefix_cache_then_reports_then_deactivates(cleanup_fails):
     calls = MagicMock()
-    stub._bench_start_timing = MagicMock()
-    stub._bench_build_grid = MagicMock()
-    stub._bench_clear_prefix_cache = MagicMock(return_value=True)  # nothing fenced
-    stub._bench_synchronizer = MagicMock()
-    stub._bench_finish_timing = MagicMock()
-    stub._bench_deactivate = MagicMock()
-    stub._bench_write_results = MagicMock()
-    calls.attach_mock(stub._bench_clear_prefix_cache, "clear")
-    calls.attach_mock(stub._bench_synchronizer.synchronize_cleanup, "sync_cleanup")
-    calls.attach_mock(stub._bench_finish_timing, "finish")
-    calls.attach_mock(stub._bench_deactivate, "deactivate")
-    calls.attach_mock(stub._bench_write_results, "write")
+    stub = _bare_scheduler(
+        _bench_cleanup_requests=calls.cleanup,
+        _bench_clear_prefix_cache=calls.clear,
+        _bench_report=calls.report,
+        _bench_deactivate=calls.deactivate,
+    )
+    failure = {
+        "benchmark_id": None,
+        "reason": "vllm:benchmark_aborted",
+        "detail": "RuntimeError: boom",
+        "origin": "own",
+    }
+    if cleanup_fails:
+        calls.clear.side_effect = RuntimeError("cache still referenced")
+        with pytest.raises(RuntimeError, match="synthetic prefix-cache cleanup failed"):
+            stub._bench_abort(RuntimeError("boom"))
+    else:
+        stub._bench_abort(RuntimeError("boom"))
 
-    VllmBenchScheduler._bench_step(stub)
+    assert calls.mock_calls == [
+        call.cleanup(),
+        # An abort has no later benchmark step to retry from, so it must attempt
+        # the reset even while released blocks are still fenced.
+        call.clear(allow_pending=True),
+        # No ``end``: the launcher never released this run.
+        call.report("failed", {**failure, "end": None}),
+        call.deactivate(),
+    ]
+
+
+def test_a_failure_report_names_the_open_point_and_describes_a_replica():
+    failure = scheduler_module._BenchmarkFailure("cached_state_unavailable", "no room")
+    stub = _bare_scheduler(_bench_open_point=_prefill_point(benchmark_id=7), _bench_peer_failed=True)
+    assert stub._bench_failure_report(failure) == {
+        "benchmark_id": 7,
+        "reason": "cached_state_unavailable",
+        "detail": "no room",
+        "origin": "peer",
+    }
+
+    # The id of a replica is no id of the plan.
+    stub._bench_open_point = _prefill_point(benchmark_id=99, reasons=[EAGER_WARMUP_REASON])
+    report = stub._bench_failure_report(failure)
+    assert report["benchmark_id"] is None
+    assert report["detail"] == (
+        "eager warm-up replica (prefill, batch_size 3, total_prefill_tokens 25, total_kv_read_tokens 40): no room"
+    )
+
+
+def test_benchmark_done_clears_the_cache_and_agrees_with_the_group_before_it_reports_the_end():
+    calls = MagicMock()
+    calls.clear.return_value = True  # nothing fenced
+    calls.sync.synchronize_cleanup.return_value = None
+    stub = _bare_scheduler(
+        _bench_phase=_BenchPhase.DONE,
+        _bench_go_monotonic=0.0,
+        _bench_clear_prefix_cache=calls.clear,
+        _bench_synchronizer=calls.sync,
+        _bench_end_payload=lambda: "payload",
+        _bench_report=calls.report,
+        _bench_deactivate=calls.deactivate,
+    )
+
+    assert stub._bench_step() is None
 
     assert calls.mock_calls == [
         call.clear(),
         # The cleanup round carries the state of GPU timing: None, it is not invalid on this rank.
-        call.sync_cleanup(None),
-        call.finish(),
+        call.sync.synchronize_cleanup(None),
+        call.report("end", "payload"),
         call.deactivate(),
-        call.write(),
     ]
 
 
-def test_benchmark_output_marks_timeout_result_partial_and_usable(tmp_path):
-    point = BenchmarkPoint(point_type="decode", benchmark_id=1, batch_size=1)
-    fpm = {"counter_id": 1, "dp_rank": 0, "wall_time": 0.25}
-    output_path = tmp_path / "benchmark.json"
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_vocab_size = 0
-    stub._bench_config = BenchmarkConfig(output_path=str(output_path), timeout=1)
-    stub._bench_expected_points = 2
-    stub._bench_results = [scheduler_module.BenchmarkPointResult(point=point, fpms=[fpm])]
-    stub._bench_iteration_groups = [
-        {
-            "benchmark_id": 1,
-            "point": point.__dict__,
-            "expected_dp_ranks": [0],
-            "complete": True,
-            "wall_time": 0.25,
-            "rank_results": [{"dp_rank": 0, "fpms": [fpm]}],
+# ---------------------------------------------------------------------------
+# The save of a point
+# ---------------------------------------------------------------------------
+
+
+def _save_stub(point, passes, **attributes):
+    """A scheduler whose current point has run ``passes``, on the host clock."""
+    return _bare_scheduler(
+        **{
+            "_bench_open_point": point,
+            "_bench_current_point": point,
+            "_bench_current_passes": [(record, None) for record in passes],
+            "_bench_expected_points": 2,
+            "_bench_prompt_evidence": {"sha256": "0" * 64, "requests": point.batch_size},
+            "_bench_skip_reason": "dense_model_content_insensitive",
+            **attributes,
         }
+    )
+
+
+def _decode_point(total=48, batch=3, **values):
+    return BenchmarkPoint("decode", **{"benchmark_id": 1, "batch_size": batch, "total_kv_read_tokens": total, **values})
+
+
+def _steady_passes(*contexts, batch=3):
+    """An admission pass and the steady ones after it, by their context totals."""
+    return [
+        _pass(num_decode=batch, context=context, index=index, start=1.0 + 0.01 * index, steady=index > 0)
+        for index, context in enumerate(contexts)
     ]
-    stub._bench_skipped_points = []
-    stub._bench_missing_phases = []
-    stub._bench_stop_reason = "timeout"
-    stub._bench_started_at = "2026-07-13T12:00:00Z"
-    stub._bench_completed_at = "2026-07-13T12:00:01Z"
-    stub._bench_start_monotonic = 0.0
-    stub._bench_elapsed_seconds = 1.0
-    stub.max_num_scheduled_tokens = 40
-    stub.max_num_running_reqs = 8
-    stub.max_model_len = 128
-    stub.block_size = 8
-    stub.cache_config = SimpleNamespace(num_gpu_blocks=64)
 
-    VllmBenchScheduler._bench_write_results(stub)
 
-    output = json.loads(output_path.read_text())
-    assert output["status"] == "partial"
-    assert output["valid"] is False
-    assert output["usable"] is True
-    assert output["stop_reason"] == "timeout"
-    assert output["coverage"] == {
-        "expected_points": 2,
-        "completed_points": 1,
-        "skipped_points": 0,
+@pytest.mark.parametrize(
+    ("point", "passes", "planned", "reason"),
+    [
+        (_prefill_point(24, 48), [_pass(3, 24, 48)], 1, None),
+        (_prefill_point(24, 48), [_pass(2, 24, 48)], 1, "measured_batch_size_mismatch"),
+        (_prefill_point(24, 48), [_pass(3, 23, 48)], 1, "measured_prefill_tokens_mismatch"),
+        (_prefill_point(24, 48), [_pass(3, 24, 40)], 1, "measured_kv_read_mismatch"),
+        (_decode_point(), _steady_passes(45, 48), 2, None),
+        (_decode_point(), _steady_passes(45, 48, 51, 54), 4, None),
+        # Fewer repeats than planned still measure the coordinate.
+        (_decode_point(), _steady_passes(45, 48), 4, None),
+        (_decode_point(), _steady_passes(30, 32, batch=2), 2, "measured_batch_size_mismatch"),
+        (_decode_point(), _steady_passes(45, 47), 2, "measured_decode_context_mismatch"),
+        # The admission pass alone: the steady one never came before the deadline.
+        (_decode_point(), _steady_passes(45), 2, "measured_decode_context_mismatch"),
+        (_decode_point(), _steady_passes(45), 4, "measured_decode_context_mismatch"),
+        (_decode_point(), [], 2, "no_step_record_before_deadline"),
+        (_prefill_point(24, 48), [], 1, "no_step_record_before_deadline"),
+    ],
+)
+def test_a_point_is_reported_when_its_kept_pass_is_the_planned_one_and_ends_the_run_otherwise(
+    point, passes, planned, reason
+):
+    stub = _save_stub(point, passes, _bench_expected_passes=planned)
+
+    if reason is not None:
+        with pytest.raises(RuntimeError, match=f"^{reason}: rank 0 measured "):
+            stub._bench_save_current_point()
+        # The failure is about this point.
+        assert stub._bench_open_point is point and stub.reported == []
+        return
+    stub._bench_save_current_point()
+
+    ((kind, payload),) = stub.reported
+    assert kind == "measured"
+    assert payload["point"] == asdict(point)
+    record = payload["rank_fpms"][0]
+    assert record["vllm"]["planned_samples"] == planned and len(record["samples"]) == len(passes)
+    assert record["vllm"]["preparation"] == {"completed_points_before": 0, "warmup_records_before": 0}
+    if point.point_type == "decode":
+        assert (payload["state"], payload["state_method"]) == ("synthetic", "skip:dense_model_content_insensitive")
+        assert record["estimate"]["sample_indices"] == list(range(1, len(passes)))
+    assert stub._bench_completed_points == 1
+    assert stub._bench_open_point is None and stub._bench_current_point is None
+    assert stub._bench_current_passes == [] and stub._bench_point_deadline == 0.0
+
+
+@pytest.mark.parametrize("context", [48, 47], ids=["right_shape", "wrong_shape"])
+def test_a_replica_is_discarded_whatever_it_measured(context):
+    point = _decode_point(benchmark_id=9, sample_reasons=[EAGER_WARMUP_REASON])
+    stub = _save_stub(point, _steady_passes(45, context), _bench_expected_passes=2)
+    stub._bench_begin_warmup("eager_shape", asdict(point), eager=True)
+
+    stub._bench_save_current_point()
+
+    assert stub.reported == [] and stub._bench_completed_points == 0
+    assert stub._bench_current_point is None and stub._bench_open_point is None
+    (record,) = stub._bench_warmup_evidence
+    passed = context == 48
+    assert record.status == ("completed" if passed else "failed")
+    assert record.validation == {
+        "status": "passed" if passed else "failed",
+        "reason": None if passed else "measured_decode_context_mismatch",
+        "scope": "attention_dp_group",
+        "failed_dp_rank": None if passed else 0,
     }
 
-    stub._bench_expected_points = 3
-    stub._bench_skipped_points = [
-        SkippedBenchmarkPoint(
-            point=BenchmarkPoint(point_type="decode", benchmark_id=2),
-            reason="shape mismatch",
+
+def test_records_of_other_ranks_or_points_are_a_fault_of_the_exchange():
+    point = _decode_point()
+    stub = _bare_scheduler(_bench_dp_size=2)
+    good = [{"dp_rank": rank, "fpms": [{"counter_id": 1, "dp_rank": rank}]} for rank in (0, 1)]
+    assert list(stub._bench_rank_records(point, good)) == [0, 1]
+    with pytest.raises(RuntimeError, match="result ranks do not match"):
+        stub._bench_rank_records(point, good[:1])
+    for wrong in ([{"counter_id": 2, "dp_rank": 1}], [{"counter_id": 1, "dp_rank": 0}], good[1]["fpms"] * 2):
+        with pytest.raises(RuntimeError, match="exactly one step record of the point: benchmark_id=1 rank=1"):
+            stub._bench_rank_records(point, [good[0], {"dp_rank": 1, "fpms": wrong}])
+
+
+def test_a_rank_that_misses_its_steady_pass_traverses_the_exchange_and_fails_the_point_with_its_peer():
+    """The short rank must still enter ``collect_result``, so that the whole group leaves it together."""
+    endpoint = f"inproc://benchmark-sync-{uuid.uuid4().hex}"
+    synchronizers = [
+        scheduler_module._BenchmarkSynchronizer(dp_rank=rank, dp_size=2, timeout=5, endpoint=endpoint, run_id="run")
+        for rank in (0, 1)
+    ]
+    contexts = [(45,), (45, 48)]
+    errors = {}
+
+    def save(rank):
+        stub = _save_stub(
+            _decode_point(),
+            _steady_passes(*contexts[rank]),
+            _bench_expected_passes=2,
+            _bench_synchronizer=synchronizers[rank],
+            _bench_dp_size=2,
+            _fpm_dp_rank=rank,
         )
-    ]
-    VllmBenchScheduler._bench_write_results(stub)
-    output_with_skip = json.loads(output_path.read_text())
-    assert output_with_skip["status"] == "partial"
-    assert output_with_skip["usable"] is False
+        try:
+            stub._bench_save_current_point()
+        except RuntimeError as error:
+            errors[rank] = (error.reason, stub._bench_peer_failed, stub.reported)
+
+    follower = threading.Thread(target=save, args=(1,))
+    follower.start()
+    try:
+        save(0)
+        follower.join(timeout=10)
+        assert not follower.is_alive(), "rank1 deadlocked in collect_result"
+    finally:
+        for synchronizer in reversed(synchronizers):
+            synchronizer.close()
+
+    # Both ranks judge the same records: each fails for the point, and neither because of its peer.
+    assert errors == dict.fromkeys((0, 1), ("measured_decode_context_mismatch", False, []))
 
 
-def test_benchmark_output_marks_requested_empty_phase_invalid(tmp_path):
-    output_path = tmp_path / "benchmark.json"
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_vocab_size = 0
-    stub._bench_config = BenchmarkConfig(mode="decode", output_path=str(output_path))
-    stub._bench_expected_points = 0
-    stub._bench_results = []
-    stub._bench_skipped_points = []
-    stub._bench_missing_phases = ["decode"]
-    stub.max_num_scheduled_tokens = 40
-    stub.max_num_running_reqs = 8
-    stub.max_model_len = 8
-    stub.block_size = 16
-    stub.cache_config = SimpleNamespace(num_gpu_blocks=64)
-
-    VllmBenchScheduler._bench_write_results(stub)
-
-    output = json.loads(output_path.read_text())
-    assert output["coverage"] == {
-        "expected_points": 0,
-        "completed_points": 0,
-        "skipped_points": 0,
-    }
-    assert output["missing_phases"] == ["decode"]
-    assert output["valid"] is False
+# ---------------------------------------------------------------------------
+# Deadlines of a point
+# ---------------------------------------------------------------------------
 
 
-def test_prefill_point_with_measured_kv_mismatch_is_skipped():
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=24,
-        total_kv_read_tokens=16,
-    )
-    stub = _benchmark_save_stub(
-        point,
-        [
-            {
-                "scheduled_requests": {
-                    "num_prefill_requests": 1,
-                    "sum_prefill_tokens": 24,
-                    "sum_prefill_kv_tokens": 8,
-                }
-            }
-        ],
-    )
-
-    VllmBenchScheduler._bench_save_current_point(stub)
-
-    assert stub._bench_results == []
-    assert stub._bench_skipped_points == [SkippedBenchmarkPoint(point=point, reason="measured_kv_read_mismatch")]
-
-
-def test_prefill_point_with_exact_batch_shape_is_saved():
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=24,
-        total_kv_read_tokens=48,
-        batch_size=3,
-    )
-    fpms = [
-        {
-            "scheduled_requests": {
-                "num_prefill_requests": 3,
-                "sum_prefill_tokens": 24,
-                "sum_prefill_kv_tokens": 48,
-            }
-        }
-    ]
-    stub = _benchmark_save_stub(point, fpms)
-
-    VllmBenchScheduler._bench_save_current_point(stub)
-
-    assert stub._bench_results == [scheduler_module.BenchmarkPointResult(point=point, fpms=fpms)]
-    assert stub._bench_skipped_points == []
-    assert stub._bench_iteration_groups == [
-        {
-            "benchmark_id": 0,
-            "point": point.__dict__,
-            "expected_dp_ranks": [0],
-            "complete": True,
-            "wall_time": 0.01,
-            "rank_results": [{"dp_rank": 0, "fpms": fpms}],
-        }
-    ]
-
-
-def _decode_point_and_fpm():
-    point = BenchmarkPoint(
-        point_type="decode",
-        benchmark_id=4,
-        total_kv_read_tokens=48,
-        batch_size=3,
-    )
-    fpm = {
-        "scheduled_requests": {
-            "num_decode_requests": 3,
-            "sum_decode_kv_tokens": 48,
-        }
-    }
-    return point, fpm
-
-
-def test_benchmark_point_rejects_multiple_fpms():
-    # Two FPMs under one benchmark_id means the point isolation broke: abort.
-    point, fpm = _decode_point_and_fpm()
-    stub = _benchmark_save_stub(point, [fpm.copy() for _ in range(2)])
-
-    with pytest.raises(RuntimeError, match="exactly one FPM"):
-        VllmBenchScheduler._bench_save_current_point(stub)
-
-
-def test_benchmark_point_with_no_fpm_is_skipped_not_aborted():
-    # The deadline passed before a single FPM was recorded (first pass at a
-    # fresh giant shape, kernel JIT): a group-synchronized skip, not a sweep abort.
-    point, _ = _decode_point_and_fpm()
-    stub = _benchmark_save_stub(point, [])
-
-    VllmBenchScheduler._bench_save_current_point(stub)
-
-    assert stub._bench_results == []
-    assert stub._bench_skipped_points == [SkippedBenchmarkPoint(point=point, reason="no_fpm_before_deadline")]
-
-
-def test_decode_point_with_no_fpm_stops_waiting_at_deadline(monkeypatch):
-    point = BenchmarkPoint(
-        point_type="decode",
-        benchmark_id=4,
-        total_kv_read_tokens=48,
-        batch_size=3,
-    )
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_drain_if_pending = MagicMock(return_value=False)
-    stub._bench_active_req_ids = {"request"}
-    stub._bench_current_point = point
-    stub._bench_current_fpms = []
-    stub._bench_point_deadline = 1.0
-    stub._bench_save_current_point = MagicMock(side_effect=RuntimeError("exactly one FPM"))
+def test_decode_point_with_no_pass_stops_waiting_at_deadline(monkeypatch):
+    stub = _save_stub(_decode_point(), [], _bench_active_req_ids={"request"}, _bench_point_deadline=1.0)
+    stub._bench_save_current_point = MagicMock(side_effect=RuntimeError("no pass"))
     monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: 2.0)
 
-    with pytest.raises(RuntimeError, match="exactly one FPM"):
-        VllmBenchScheduler._bench_step_decode(stub)
+    with pytest.raises(RuntimeError, match="no pass"):
+        stub._bench_step_decode()
     stub._bench_save_current_point.assert_called_once_with()
 
 
-def _prefill_deadline_stub(monkeypatch, *, deadline: float, now: float):
+def _prefill_deadline_stub(monkeypatch, *, deadline: float, now: float, replica: bool = False):
     """A prefill point without a sample whose request is still alive, at host-clock time ``now``."""
-    point = BenchmarkPoint(point_type="prefill", benchmark_id=4, total_prefill_tokens=16, total_kv_read_tokens=0)
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_drain_if_pending = MagicMock(return_value=False)
-    stub._bench_active_req_ids = {"request"}
-    stub.requests = {"request": object()}
-    stub._bench_current_point = point
-    stub._bench_current_fpms = []
-    stub._bench_point_deadline = deadline
-    stub._bench_cleanup_requests = MagicMock(side_effect=AssertionError("the request is alive: not reached"))
-
-    def save():
-        # What the save of a point without an FPM leaves behind.
-        stub._bench_current_point = None
-        stub._bench_current_fpms = []
-        stub._bench_point_deadline = 0.0
-
-    stub._bench_save_current_point = MagicMock(side_effect=save)
+    point = _prefill_point(16, 0, 1, benchmark_id=4, reasons=[EAGER_WARMUP_REASON] if replica else [])
+    stub = _save_stub(
+        point,
+        [],
+        _bench_active_req_ids={"request"},
+        requests={"request": object()},
+        _bench_point_deadline=deadline,
+        _bench_cleanup_requests=MagicMock(side_effect=AssertionError("the request is alive: not reached")),
+    )
     monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: now)
     return stub
 
 
-def test_prefill_point_without_a_sample_is_saved_once_at_its_deadline_while_its_request_lives(monkeypatch):
-    """The deadline of a prefill point is a group-synchronized skip, taken while the request is still alive."""
-    stub = _prefill_deadline_stub(monkeypatch, deadline=1.0, now=2.0)
+def test_a_prefill_replica_without_a_sample_is_discarded_once_at_its_deadline_while_its_request_lives(monkeypatch):
+    stub = _prefill_deadline_stub(monkeypatch, deadline=1.0, now=2.0, replica=True)
 
-    assert VllmBenchScheduler._bench_step_prefill(stub) is None
-    stub._bench_save_current_point.assert_called_once_with()
-
-    # The request is still alive: nothing new is injected and the point is not saved a second time.
-    assert VllmBenchScheduler._bench_step_prefill(stub) is None
-    stub._bench_save_current_point.assert_called_once_with()
+    # The second pass finds the request still alive: nothing new is injected and nothing is saved again.
+    for _ in range(2):
+        assert stub._bench_step_prefill() is None
+        assert len(stub._bench_warmup_evidence) == 1
     assert stub._bench_active_req_ids == {"request"}
 
 
-def test_prefill_point_without_a_sample_waits_before_its_deadline(monkeypatch):
-    stub = _prefill_deadline_stub(monkeypatch, deadline=3.0, now=2.0)
+def test_a_prefill_point_without_a_sample_ends_the_run_at_its_deadline_and_not_before(monkeypatch):
+    waiting = _prefill_deadline_stub(monkeypatch, deadline=3.0, now=2.0)
+    assert waiting._bench_step_prefill() is None
+    assert waiting._bench_current_point is not None
 
-    assert VllmBenchScheduler._bench_step_prefill(stub) is None
-
-    stub._bench_save_current_point.assert_not_called()
-    assert stub._bench_current_point is not None
+    late = _prefill_deadline_stub(monkeypatch, deadline=1.0, now=2.0)
+    with pytest.raises(RuntimeError, match="^no_step_record_before_deadline: rank 0 measured no pass"):
+        late._bench_step_prefill()
 
 
 def test_prefill_point_past_its_deadline_takes_the_flush_step_of_its_attention_dp_peers_first(monkeypatch):
@@ -2482,8 +1692,9 @@ def test_prefill_point_past_its_deadline_takes_the_flush_step_of_its_attention_d
     exchange. A rank past the deadline without a sample takes it too, and is saved when that wait is over."""
     stub = _prefill_deadline_stub(monkeypatch, deadline=1.0, now=2.0)
     stub._bench_gpu_begin_wait = MagicMock(return_value=True)
+    stub._bench_save_current_point = MagicMock()
 
-    assert VllmBenchScheduler._bench_step_prefill(stub) is None
+    assert stub._bench_step_prefill() is None
 
     stub._bench_gpu_begin_wait.assert_called_once_with()
     stub._bench_save_current_point.assert_not_called()
@@ -2492,133 +1703,34 @@ def test_prefill_point_past_its_deadline_takes_the_flush_step_of_its_attention_d
 def test_an_empty_step_clears_the_previous_output_anchor(monkeypatch):
     """The steady sample of a decode point is timed from the previous output only when that output was the
     step before it: an empty step in between clears the anchor."""
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_active = True
-    stub._last_update_time = 20.0
-    stub._cleanup_finished = MagicMock()
+    stub = _save_stub(
+        _decode_point(),
+        _steady_passes(45),
+        _bench_expected_passes=2,
+        _last_update_time=20.0,
+        _cleanup_finished=MagicMock(),
+    )
+    assert stub._bench_steady_pass_expected() is True
     monkeypatch.setattr(scheduler_module.AsyncScheduler, "update_from_output", lambda *_: "parent-result")
     output = SimpleNamespace(total_num_scheduled_tokens=0)
 
-    assert VllmBenchScheduler.update_from_output(stub, output, object()) == "parent-result"
+    assert stub.update_from_output(output, object()) == "parent-result"
 
     assert stub._last_update_time == 0.0
     stub._cleanup_finished.assert_called_once_with(output)
     # Without the anchor a steady decode sample falls back to the window from its own schedule stamp.
-    stub._bench_current_point = BenchmarkPoint(point_type="decode")
-    stub._bench_expected_fpms = 2
-    stub._bench_current_fpms = [{"admission": True}]
-    assert VllmBenchScheduler._bench_steady_fpm_expected(stub) is False
-    stub._last_update_time = 20.0
-    assert VllmBenchScheduler._bench_steady_fpm_expected(stub) is True
+    assert stub._bench_steady_pass_expected() is False
 
 
-def test_prefill_point_with_measured_batch_size_mismatch_is_skipped():
-    point = BenchmarkPoint(
-        point_type="prefill",
-        total_prefill_tokens=48,
-        total_kv_read_tokens=32,
-        batch_size=3,
-    )
-    stub = _benchmark_save_stub(
-        point,
-        [
-            {
-                "scheduled_requests": {
-                    "num_prefill_requests": 2,
-                    "sum_prefill_tokens": 48,
-                    "sum_prefill_kv_tokens": 32,
-                }
-            }
-        ],
-    )
+def test_only_the_second_pass_of_a_decode_point_is_steady():
+    def steady(point, passes, planned):
+        stub = _save_stub(point, passes, _bench_expected_passes=planned, _last_update_time=100.0)
+        return stub._bench_steady_pass_expected()
 
-    VllmBenchScheduler._bench_save_current_point(stub)
-
-    assert stub._bench_results == []
-    assert stub._bench_skipped_points == [SkippedBenchmarkPoint(point=point, reason="measured_batch_size_mismatch")]
-
-
-def test_decode_point_with_exact_shape_is_saved():
-    point = BenchmarkPoint(point_type="decode", total_kv_read_tokens=48, batch_size=3)
-    fpms = [
-        {
-            "scheduled_requests": {
-                "num_decode_requests": 3,
-                "sum_decode_kv_tokens": 48,
-            }
-        }
-    ]
-    stub = _benchmark_save_stub(point, fpms)
-
-    VllmBenchScheduler._bench_save_current_point(stub)
-
-    assert stub._bench_results == [scheduler_module.BenchmarkPointResult(point=point, fpms=fpms)]
-    assert stub._bench_skipped_points == []
-
-
-def test_decode_point_with_measured_batch_size_mismatch_is_skipped():
-    point = BenchmarkPoint(point_type="decode", total_kv_read_tokens=48, batch_size=3)
-    stub = _benchmark_save_stub(
-        point,
-        [
-            {
-                "scheduled_requests": {
-                    "num_decode_requests": 2,
-                    "sum_decode_kv_tokens": 32,
-                }
-            }
-        ],
-    )
-
-    VllmBenchScheduler._bench_save_current_point(stub)
-
-    assert stub._bench_results == []
-    assert stub._bench_skipped_points == [SkippedBenchmarkPoint(point=point, reason="measured_batch_size_mismatch")]
-
-
-def test_decode_point_with_measured_context_mismatch_is_skipped():
-    point = BenchmarkPoint(point_type="decode", total_kv_read_tokens=48, batch_size=3)
-    stub = _benchmark_save_stub(
-        point,
-        [
-            {
-                "scheduled_requests": {
-                    "num_decode_requests": 3,
-                    "sum_decode_kv_tokens": 47,
-                }
-            }
-        ],
-    )
-
-    VllmBenchScheduler._bench_save_current_point(stub)
-
-    assert stub._bench_results == []
-    assert stub._bench_skipped_points == [SkippedBenchmarkPoint(point=point, reason="measured_decode_context_mismatch")]
-
-
-def test_zero_request_decode_injection_is_skipped_immediately():
-    point = BenchmarkPoint(point_type="decode", total_kv_read_tokens=48, batch_size=3)
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_drain_if_pending = MagicMock(return_value=False)
-    stub._bench_active_req_ids = set()
-    stub._bench_grid = deque([point])
-    stub._bench_current_point = None
-    stub._bench_current_fpms = []
-    stub._bench_skipped_points = []
-    stub.deferred_frees = deque()  # nothing fenced
-    stub._bench_cleanup_requests = MagicMock()
-    stub._bench_inject_fake_decode = MagicMock(return_value=SimpleNamespace(total_num_scheduled_tokens=0))
-
-    output = VllmBenchScheduler._bench_step_decode(stub)
-
-    assert output is None
-    assert stub._bench_current_point is None
-    # The fake-injection path stamps the KV seed regime before skipping.
-    expected_point = replace(point, sample_reasons=["kvwarm_fake_fallback"])
-    assert stub._bench_skipped_points == [SkippedBenchmarkPoint(point=expected_point, reason="decode_injection_failed")]
-    # The admission step is injected one token short of the coordinate.
-    stub._bench_inject_fake_decode.assert_called_once_with([15, 15, 15])
-    stub._bench_cleanup_requests.assert_called_once_with()
+    assert steady(_decode_point(), _steady_passes(45), 2) is True
+    assert steady(_decode_point(), [], 2) is False  # the admission pass itself
+    assert steady(_decode_point(), _steady_passes(45), 1) is False
+    assert steady(_prefill_point(), [_pass(3, 25, 40)], 2) is False
 
 
 # ---------------------------------------------------------------------------
@@ -2626,142 +1738,174 @@ def test_zero_request_decode_injection_is_skipped_immediately():
 # ---------------------------------------------------------------------------
 
 
-def _steady_injection_stub(point: BenchmarkPoint):
-    """Populate only what the injection branch of ``_bench_step_decode``
-    reads; the injection itself is captured."""
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_drain_pending = False
-    stub._bench_active_req_ids = set()
-    stub._bench_grid = deque([point])
-    stub._bench_current_point = None
-    stub._bench_current_fpms = []
-    stub.deferred_frees = deque()  # nothing fenced
-    stub._bench_stop_at_timeout_boundary = MagicMock(return_value=False)
-    stub._bench_inject_fake_decode = MagicMock(
-        return_value=SimpleNamespace(total_num_scheduled_tokens=point.batch_size)
+def _steady_injection_stub(point: BenchmarkPoint, **attributes):
+    """A scheduler in front of one decode point; the injection itself is captured."""
+    return _bare_scheduler(
+        **{
+            "_bench_grid": deque([point]),
+            "_bench_expected_points": 1,
+            "_bench_skip_reason": "dense_model_content_insensitive",
+            "deferred_frees": deque(),  # nothing fenced
+            "_bench_inject_fake_decode": MagicMock(
+                return_value=SimpleNamespace(total_num_scheduled_tokens=point.batch_size)
+            ),
+            **attributes,
+        }
     )
-    return stub
 
 
 def test_decode_injection_admits_one_token_short():
-    point = BenchmarkPoint(point_type="decode", benchmark_id=5, total_kv_read_tokens=128, batch_size=2)
+    point = _decode_point(128, 2, benchmark_id=5)
     stub = _steady_injection_stub(point)
 
-    output = VllmBenchScheduler._bench_step_decode(stub)
+    output = stub._bench_step_decode()
 
     assert output is not None
     stub._bench_inject_fake_decode.assert_called_once_with([63, 63])
     assert stub._bench_admission_kv_tokens == 126
     assert stub._bench_extra_steps_left == 1
-    assert stub._bench_expected_fpms == 2
-    # No clamping: the point keeps its grid coordinate.
-    assert stub._bench_current_point.total_kv_read_tokens == 128
-    assert "context_clamped" not in stub._bench_current_point.sample_reasons
+    assert stub._bench_expected_passes == 2
+    # The point keeps the coordinate of the plan, and a point that no warm-up was planned for gets no stamp.
+    assert stub._bench_current_point is point
+    assert (point.total_kv_read_tokens, point.sample_reasons) == (128, [])
     assert stub._bench_sync_pending is True
 
 
-def test_decode_ctx1_point_is_clamped_and_recorded_at_measured_coordinate():
-    # total_kv == batch_size means every request targets a 1-token context,
-    # which cannot give up a token for the admission step.
-    point = BenchmarkPoint(point_type="decode", benchmark_id=6, total_kv_read_tokens=4, batch_size=4)
-    stub = _steady_injection_stub(point)
+def test_a_point_at_the_floor_admits_one_token_for_each_request():
+    # The plan names the coordinate that the steady step measures: two tokens for each request.
+    stub = _steady_injection_stub(_decode_point(8, 4))
 
-    output = VllmBenchScheduler._bench_step_decode(stub)
+    assert stub._bench_step_decode() is not None
 
-    assert output is not None
     stub._bench_inject_fake_decode.assert_called_once_with([1, 1, 1, 1])
     assert stub._bench_admission_kv_tokens == 4
-    # The steady step reads ctx=2 per request; the point is recorded at the
-    # coordinate it actually measures.
-    assert stub._bench_current_point.total_kv_read_tokens == 8
-    assert "context_clamped" in stub._bench_current_point.sample_reasons
-    assert stub._bench_current_point.benchmark_id == 6
+
+
+@pytest.mark.parametrize(
+    ("total", "skip_reason", "max_model_len", "free_blocks", "watermark", "steps"),
+    [
+        (999, "dense_model_content_insensitive", 4096, 1000, 0, 1),
+        (1000, "dense_model_content_insensitive", 4096, 1000, 0, 3),
+        # A request for synthetic contexts is never repeated.
+        (1000, "flag_off", 4096, 1000, 0, 1),
+        # The model length leaves room for two steps: 500 tokens and two more, below 504.
+        (1000, "dense_model_content_insensitive", 503, 1000, 0, 2),
+        # The pool does not hold the repeats, or only without its watermark.
+        (1000, "dense_model_content_insensitive", 4096, 60, 0, 1),
+        (1000, "dense_model_content_insensitive", 4096, 65, 0, 3),
+        (1000, "dense_model_content_insensitive", 4096, 65, 3, 1),
+    ],
+    ids=["below_the_threshold", "at_the_threshold", "flag_off", "model_length", "small_pool", "enough", "watermark"],
+)
+def test_a_synthetic_point_is_repeated_from_the_threshold_on(
+    total, skip_reason, max_model_len, free_blocks, watermark, steps
+):
+    cache = {"block_tokens": 16, "managers": []}
+    stub = _steady_injection_stub(
+        _decode_point(total, 2),
+        _bench_repeat_threshold=1000,
+        _bench_skip_reason=skip_reason,
+        _bench_max_model_len=max_model_len,
+        _bench_cache=cache,
+        kv_cache_manager=SimpleNamespace(
+            watermark_blocks=watermark, block_pool=SimpleNamespace(get_num_free_blocks=lambda: free_blocks)
+        ),
+    )
+
+    assert stub._bench_step_decode() is not None
+
+    assert (stub._bench_extra_steps_left, stub._bench_expected_passes) == (steps, steps + 1)
+
+
+def test_zero_request_decode_injection_ends_the_run_immediately():
+    point = _decode_point()
+    stub = _steady_injection_stub(
+        point,
+        _bench_cleanup_requests=MagicMock(),
+        _bench_inject_fake_decode=MagicMock(return_value=SimpleNamespace(total_num_scheduled_tokens=0)),
+    )
+
+    with pytest.raises(RuntimeError, match="^vllm:injection_failed: 0 of 3 decode requests fit the pool"):
+        stub._bench_step_decode()
+
+    stub._bench_cleanup_requests.assert_called_once_with()
+    assert stub._bench_open_point is point
 
 
 def test_steady_step_dispatch_then_wait_then_save():
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_drain_pending = False
-    stub._bench_active_req_ids = {"__bench_0"}
-    stub._bench_current_fpms = []
-    stub._bench_extra_steps_left = 1
-    stub._bench_expected_fpms = 2
-    stub._bench_point_deadline = 0.0
+    stub = _bare_scheduler(_bench_active_req_ids={"__bench_0"}, _bench_extra_steps_left=1, _bench_expected_passes=2)
     steady_output = object()
     stub._bench_make_steady_step = MagicMock(return_value=steady_output)
 
-    assert VllmBenchScheduler._bench_step_decode(stub) is steady_output
+    assert stub._bench_step_decode() is steady_output
     assert stub._bench_extra_steps_left == 0
 
-    # Only the admission FPM has arrived: keep waiting, no save.
+    # Only the admission pass has arrived: keep waiting, no save.
     stub._bench_save_current_point = MagicMock()
-    stub._bench_current_fpms = [{"admission": True}]
-    assert VllmBenchScheduler._bench_step_decode(stub) is None
+    stub._bench_current_passes = [("admission", None)]
+    assert stub._bench_step_decode() is None
     stub._bench_save_current_point.assert_not_called()
 
-    # Second (steady) FPM arrived: save and enter drain.
-    stub._bench_current_fpms = [{"admission": True}, {"steady": True}]
+    # Second (steady) pass arrived: save and enter drain.
+    stub._bench_current_passes = [("admission", None), ("steady", None)]
     stub._bench_cleanup_requests = MagicMock()
-    stub._bench_transition_to_timeout_done = MagicMock(return_value=False)
-    assert VllmBenchScheduler._bench_step_decode(stub) is None
+    assert stub._bench_step_decode() is None
     stub._bench_save_current_point.assert_called_once_with()
     assert stub._bench_drain_pending is True
 
 
 def test_steady_step_unavailable_waits_out_the_deadline():
-    import time
-
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._bench_drain_pending = False
-    stub._bench_active_req_ids = {"__bench_0"}
-    stub._bench_current_fpms = [{"admission": True}]
-    stub._bench_extra_steps_left = 1
-    stub._bench_expected_fpms = 2
-    stub._bench_point_deadline = 0.0  # no deadline yet -> not timed out
-    stub._bench_make_steady_step = MagicMock(return_value=None)
-    stub._bench_save_current_point = MagicMock()
+    stub = _bare_scheduler(
+        _bench_active_req_ids={"__bench_0"},
+        _bench_current_passes=[("admission", None)],
+        _bench_extra_steps_left=1,
+        _bench_expected_passes=2,
+        _bench_make_steady_step=MagicMock(return_value=None),
+        _bench_save_current_point=MagicMock(),
+        _bench_cleanup_requests=MagicMock(),
+    )
 
     # Builder failed: no dispatch, no save, state intact for a retry.
-    assert VllmBenchScheduler._bench_step_decode(stub) is None
+    assert stub._bench_step_decode() is None
     stub._bench_save_current_point.assert_not_called()
     assert stub._bench_extra_steps_left == 1
 
     # Once the deadline passes, the point flows into the normal save path
-    # (where the admission-only FPM fails shape validation and the group
-    # skips together).
+    # (where the admission pass alone fails shape validation).
     stub._bench_point_deadline = time.monotonic() - 1.0
-    stub._bench_cleanup_requests = MagicMock()
-    stub._bench_transition_to_timeout_done = MagicMock(return_value=False)
-    assert VllmBenchScheduler._bench_step_decode(stub) is None
+    assert stub._bench_step_decode() is None
     stub._bench_save_current_point.assert_called_once_with()
 
 
+def _running_request(index=0):
+    return SimpleNamespace(
+        request_id=f"__bench_{index}",
+        num_computed_tokens=63 + index,
+        num_output_tokens=0,
+        num_output_placeholders=1,
+        is_finished=lambda: False,
+    )
+
+
 def test_make_steady_step_builds_production_shaped_output():
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    requests = [
-        SimpleNamespace(
-            request_id=f"__bench_{index}",
-            num_computed_tokens=63 + index,
-            num_output_tokens=0,
-            num_output_placeholders=1,
-            is_finished=lambda: False,
-        )
-        for index in range(2)
-    ]
-    stub.running = requests
-    stub._bench_active_req_ids = {r.request_id for r in requests}
+    requests = [_running_request(index) for index in range(2)]
     blocks = MagicMock()
     blocks.get_block_ids.return_value = None
     kv = MagicMock()
     kv.allocate_slots.return_value = blocks
     kv.num_kv_cache_groups = 1
-    stub.kv_cache_manager = kv
-    stub.num_lookahead_tokens = 0
-    stub.needs_kv_cache_zeroing = False
-    stub.finished_req_ids = set()
-    stub.connector = None
-    stub.ec_connector = None
+    stub = _bare_scheduler(
+        running=requests,
+        _bench_active_req_ids={request.request_id for request in requests},
+        kv_cache_manager=kv,
+        num_lookahead_tokens=0,
+        needs_kv_cache_zeroing=False,
+        finished_req_ids=set(),
+        connector=None,
+        ec_connector=None,
+    )
 
-    output = VllmBenchScheduler._bench_make_steady_step(stub)
+    output = stub._bench_make_steady_step()
 
     assert output.scheduled_new_reqs == []
     cached = output.scheduled_cached_reqs
@@ -2776,138 +1920,10 @@ def test_make_steady_step_builds_production_shaped_output():
 
 
 def test_make_steady_step_returns_none_when_kv_exhausted():
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    request = SimpleNamespace(
-        request_id="__bench_0",
-        num_computed_tokens=63,
-        num_output_tokens=0,
-        num_output_placeholders=1,
-        is_finished=lambda: False,
-    )
-    stub.running = [request]
-    stub._bench_active_req_ids = {"__bench_0"}
     kv = MagicMock()
     kv.allocate_slots.return_value = None
-    stub.kv_cache_manager = kv
-    stub.num_lookahead_tokens = 0
-
-    assert VllmBenchScheduler._bench_make_steady_step(stub) is None
-
-
-def _steady_fpm(sum_kv: int, batch: int, bench_id: int = 1, rank: int = 0) -> dict:
-    return {
-        "counter_id": bench_id,
-        "dp_rank": rank,
-        "wall_time": 1.0,
-        "scheduled_requests": {
-            "num_decode_requests": batch,
-            "sum_decode_kv_tokens": sum_kv,
-        },
-    }
-
-
-def test_save_records_only_the_steady_fpm():
-    point = BenchmarkPoint(point_type="decode", benchmark_id=1, total_kv_read_tokens=128, batch_size=2)
-    admission = _steady_fpm(126, 2)
-    steady = _steady_fpm(128, 2)
-    stub = _benchmark_save_stub(point, [admission, steady])
-    stub._bench_expected_fpms = 2
-
-    VllmBenchScheduler._bench_save_current_point(stub)
-
-    assert len(stub._bench_results) == 1
-    # the kept sample is marked as a recorded steady step
-    (fpm,) = stub._bench_results[0].fpms
-    assert {k: v for k, v in fpm.items() if k != "benchmark_measurement"} == {
-        **steady,
-        "kvwarm_steady_sample": True,
-    }
-    assert fpm["benchmark_measurement"]["estimate"]["raw_sample_indices"] == [1]
-    assert stub._bench_skipped_points == []
-
-
-def test_save_admission_only_fpm_becomes_validation_skip():
-    point = BenchmarkPoint(point_type="decode", benchmark_id=1, total_kv_read_tokens=128, batch_size=2)
-    stub = _benchmark_save_stub(point, [_steady_fpm(126, 2)])
-    stub._bench_expected_fpms = 2  # steady FPM never arrived
-
-    VllmBenchScheduler._bench_save_current_point(stub)
-
-    assert stub._bench_results == []
-    assert stub._bench_skipped_points == [SkippedBenchmarkPoint(point=point, reason="measured_decode_context_mismatch")]
-
-
-def test_two_step_group_skip_traverses_barrier_without_deadlock():
-    """One rank misses its steady FPM while the other has both: the short
-    rank must still enter collect_result so the whole group leaves the
-    barrier together and skips the point consistently."""
-    import time
-
-    endpoint = f"inproc://benchmark-sync-{uuid.uuid4().hex}"
-    rank0 = scheduler_module._BenchmarkSynchronizer(
-        dp_rank=0, dp_size=2, master_ip="unused", port=0, timeout=5, endpoint=endpoint
+    stub = _bare_scheduler(
+        running=[_running_request()], _bench_active_req_ids={"__bench_0"}, kv_cache_manager=kv, num_lookahead_tokens=0
     )
-    rank1 = scheduler_module._BenchmarkSynchronizer(
-        dp_rank=1, dp_size=2, master_ip="unused", port=0, timeout=5, endpoint=endpoint
-    )
-    point = BenchmarkPoint(point_type="decode", benchmark_id=1, total_kv_read_tokens=128, batch_size=2)
 
-    def build(rank, synchronizer, fpms):
-        stub = _benchmark_save_stub(point, fpms)
-        stub._bench_expected_fpms = 2
-        stub._bench_synchronizer = synchronizer
-        stub._bench_dp_size = 2
-        stub._fpm_dp_rank = rank
-        stub._bench_deadline_monotonic = time.monotonic() + 30.0
-        return stub
-
-    # rank0 timed out with only the admission FPM; rank1 got both.
-    stub0 = build(0, rank0, [_steady_fpm(126, 2, rank=0)])
-    stub1 = build(1, rank1, [_steady_fpm(126, 2, rank=1), _steady_fpm(128, 2, rank=1)])
-
-    errors: dict[int, Exception] = {}
-
-    def save(rank, stub):
-        try:
-            VllmBenchScheduler._bench_save_current_point(stub)
-        except Exception as error:  # pragma: no cover - failure diagnostics
-            errors[rank] = error
-
-    follower = threading.Thread(target=save, args=(1, stub1))
-    follower.start()
-    try:
-        save(0, stub0)
-        follower.join(timeout=10)
-        assert not follower.is_alive(), "rank1 deadlocked in collect_result"
-    finally:
-        rank1.close()
-        rank0.close()
-
-    assert errors == {}
-    for stub in (stub0, stub1):
-        assert stub._bench_results == []
-        assert [s.reason for s in stub._bench_skipped_points] == ["measured_decode_context_mismatch"]
-
-
-def test_steady_fpm_gate_only_fires_for_two_step_decode_points():
-    stub = VllmBenchScheduler.__new__(VllmBenchScheduler)
-    stub._last_update_time = 100.0
-    stub._bench_current_point = BenchmarkPoint(point_type="decode")
-    stub._bench_expected_fpms = 2
-    stub._bench_current_fpms = [{"admission": True}]
-    assert VllmBenchScheduler._bench_steady_fpm_expected(stub) is True
-
-    stub._bench_current_fpms = []  # admission FPM not recorded yet
-    assert VllmBenchScheduler._bench_steady_fpm_expected(stub) is False
-
-    stub._bench_current_fpms = [{"admission": True}]
-    stub._bench_expected_fpms = 1  # single-step point
-    assert VllmBenchScheduler._bench_steady_fpm_expected(stub) is False
-
-    stub._bench_expected_fpms = 2
-    stub._bench_current_point = BenchmarkPoint(point_type="prefill")
-    assert VllmBenchScheduler._bench_steady_fpm_expected(stub) is False
-
-    stub._bench_current_point = BenchmarkPoint(point_type="decode")
-    stub._last_update_time = 0.0  # previous update was an empty step
-    assert VllmBenchScheduler._bench_steady_fpm_expected(stub) is False
+    assert stub._bench_make_steady_step() is None

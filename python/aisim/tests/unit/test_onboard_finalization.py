@@ -818,6 +818,26 @@ def test_public_finalize_checks_positive_immutable_revision_evidence(tmp_path, c
         assert not target.exists()
 
 
+def test_a_campaign_that_names_no_producer_is_finalized_as_one_of_dynamos_worker(
+    tmp_path, monkeypatch, old_request_form
+):
+    old_request_form()
+    request, root = build_completed_collection(tmp_path)
+    (plan,) = (root / "fpm-artifacts").glob("*/collection-plan.json")
+    assert request.collection.vllm_producer is None
+    assert "vllm_producer" not in json.loads(plan.read_text())["options"]
+    # Both were written before the option existed. Today the collector takes AISim's launcher for such a command.
+    monkeypatch.setattr("aisim.fpm_contract.FPM_DEFAULT_VLLM_PRODUCER", "aisim")
+    target = tmp_path / "resolved"
+    paths = ("--config", str(root / "request.yaml"), "--output-dir", str(root), "--resolved-output-dir", str(target))
+
+    assert cli.main(["onboard", "finalize", *paths]) == 0
+
+    resolved = SupportRequest.from_yaml(target / "request.yaml")
+    assert resolved.collection.vllm_producer is None
+    assert resolved.profile_deployment().resources.memory_source == "runtime"
+
+
 @pytest.mark.parametrize("version", ["0.27.0", "0.35.0"])
 def test_public_finalize_preserves_collection_and_resolves_ordinary_configs(tmp_path, capsys, version):
     from aisim_core.sdk.memory import estimate_kv_cache

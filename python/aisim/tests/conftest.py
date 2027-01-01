@@ -103,9 +103,33 @@ def dynamo_vllm_producer(monkeypatch: pytest.MonkeyPatch) -> None:
     A new FPM campaign of the vLLM backend takes AISim's own launcher (``--fpm-vllm-producer aisim``), and a new
     onboarding request names it (``collection.vllm_producer``). The test modules that exercise the cells of
     Dynamo's worker (its command, power window, runtime observers, model adapters and saved plans) name this
-    fixture in their ``pytestmark``. It has the effect of ``--fpm-vllm-producer dynamo`` on every collector
-    command line and argument namespace of the module, and it makes ``aisim onboard init`` write the request
-    form that names no producer, which Dynamo's worker collects, as it did before the option existed.
+    fixture in their ``pytestmark``; in a module about code that both producers share, the test that needs it does.
+    It has the effect of ``--fpm-vllm-producer dynamo`` on every collector command line and argument namespace of
+    the test, and ``aisim onboard init`` writes a request that names it. A test about a request that was saved before
+    the option existed removes the key. A process that a test starts does not see the fixture.
     """
     monkeypatch.setattr("aisim.fpm_contract.FPM_DEFAULT_VLLM_PRODUCER", "dynamo")
-    monkeypatch.setattr("aisim.support.cli.FRESH_REQUEST_VLLM_PRODUCER", None)
+
+
+@pytest.fixture
+def old_request_form(monkeypatch: pytest.MonkeyPatch):
+    """Call it, and ``aisim onboard init`` writes requests that name no producer.
+
+    That is the form of a request that was saved before ``collection.vllm_producer`` existed. Dynamo's vLLM worker
+    collects it, so the request is built as one of that producer, and then the key is removed.
+    """
+
+    def select() -> None:
+        from aisim.support import cli
+
+        build = cli._request_from_args
+
+        def without_the_key(args):
+            payload = build(args).model_dump(mode="json", exclude_none=True)
+            assert payload["collection"].pop("vllm_producer") == "dynamo"
+            return cli.SupportRequest.model_validate(payload)
+
+        monkeypatch.setattr("aisim.fpm_contract.FPM_DEFAULT_VLLM_PRODUCER", "dynamo")
+        monkeypatch.setattr(cli, "_request_from_args", without_the_key)
+
+    return select

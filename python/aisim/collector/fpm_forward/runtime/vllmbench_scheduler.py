@@ -3,24 +3,39 @@
 # Modified from ai-dynamo/dynamo (Apache-2.0, https://github.com/ai-dynamo/dynamo),
 # components/src/dynamo/vllm/instrumented_scheduler.py at 77723136624bbcb3270725443f9026dcd6f45d27:
 # class ``InstrumentedScheduler``, renamed ``VllmBenchScheduler``. The serving FPM publisher, its heartbeat and
-# worker id, and the power window are removed. The class check at the top of
-# ``_kvwarm_circular_table_manager`` is from the same file at 3f68b98bb74964b7ba3bbb7e70ccc38532e916ff (the head of
-# ai-dynamo/dynamo pull request 20187), and the call of ``get_benchmark_config`` is from it at
-# 53aada6332a98ca895dee588ca115710dc834f0e. GPU iteration timing is added. See THIRD_PARTY_NOTICES.md.
+# worker id, the power window, the planning of the points and the result file are removed. The class check at the
+# top of ``_kvwarm_circular_table_manager`` is from the same file at 3f68b98bb74964b7ba3bbb7e70ccc38532e916ff (the
+# head of ai-dynamo/dynamo pull request 20187), and the call of ``get_benchmark_config`` is from it at
+# 53aada6332a98ca895dee588ca115710dc834f0e. GPU iteration timing, the hold and the reports are added. See
+# THIRD_PARTY_NOTICES.md.
 
 """
 VllmBenchScheduler -- vLLM AsyncScheduler subclass that runs AISim's vLLM self-benchmark at engine start-up.
 
 This module runs inside the vLLM pod, in the EngineCore process, where AISim is not installed: standard library,
-the sibling ``vllmbench_*`` modules by flat name, and what a stock vLLM image has.
+the sibling ``selfbench_*`` and ``vllmbench_*`` modules by flat name, and what a stock vLLM image has.
 
-The benchmark is a start-up state machine (WARMUP -> PREFILL_SWEEP -> DECODE_SWEEP -> DONE). It is active only
-when ``vllm_config.additional_config`` carries a benchmark config. While it is active ``has_requests()`` returns
-True, ``schedule()`` drives the state machine and ``update_from_output()`` records one ForwardPassMetrics sample
-per measured step. Each attention-DP rank writes one result file. When the engine finishes every request while the
-benchmark is active (``finish_requests(None, ...)``, an engine shutdown), the benchmark ends at once with a
-failed result file. Without a benchmark config, and once the benchmark has finished, every override defers to
-``AsyncScheduler``.
+The benchmark is a start-up state machine (HOLD -> WARMUP -> PREFILL_SWEEP -> DECODE_SWEEP -> DONE). It is active
+only when ``vllm_config.additional_config`` carries a benchmark config. While it is active ``has_requests()``
+returns True, ``schedule()`` drives the state machine and ``update_from_output()`` notes every pass of the point
+that is measured. When the engine finishes every request while the benchmark is active
+(``finish_requests(None, ...)``, an engine shutdown), the benchmark ends at once. Without a benchmark config, and
+once the benchmark has finished, every override defers to ``AsyncScheduler``.
+
+What a run is and how it is told
+--------------------------------
+Everything the run asks for comes in the benchmark config (``vllmbench_types.BenchmarkConfig``); no environment
+variable is read. Everything the run finds goes out as reports (``vllmbench_reports``), and the launcher writes
+the result files from them:
+
+* ``facts`` at the end of the construction: what this engine is. A construction that fails says ``refused``.
+* ``plan`` in the first pass: the ranks agree on their capacity, ``vllmbench_grid`` plans the points from it, and
+  the texts of the prompts are proven to be there. Then the engine holds: passes stay empty until the launcher has
+  checked facts and plan and releases it (``go.json``). ``schedule()`` never blocks in the hold, or the engine
+  could not see a shutdown.
+* ``measured`` for every point, from rank 0, ``budget`` when the time is over, and ``end``.
+* ``failed`` at the first failure, or ``aborted`` when the engine is shut down. A point that cannot be measured as
+  planned ends the run; only a failed eager warm-up replica is discarded.
 
 Scheduling modes
 ----------------
@@ -75,22 +90,15 @@ How samples are measured
   parameter passed to ``update_from_output`` (the EngineCore always
   passes the correct output for the batch being processed, even in
   async mode where multiple batches are in flight).
-* **queued_requests**: computed from vLLM's waiting queues at that time.
 * **wall_time**: host clock (``time.monotonic``) of the EngineCore
   process. A prefill point is timed from the stamp taken when
   ``schedule()`` returned its step (after the attention-DP barrier) to
   the arrival of its output, paired through a FIFO queue. The steady
   step of a decode point is timed as the interval between the arrival of
   the previous output and the arrival of its own. That interval is the
-  step when the worker runs in a process of its own (``MultiprocExecutor``:
-  the engine thread only waits for the reply), and when the GPU sets the
-  pace of the step. With the in-process executor (``UniProcExecutor``: one
-  worker and no ``--distributed-executor-backend mp``) the engine thread
-  submits a step itself, before it reads the previous output, so the
-  submission of a step falls into the interval of the step before it. The
-  last step of a point, the one a two-step decode point keeps, has no step
-  after it: where the host sets the pace, its interval reads short by up
-  to the time its own submission took.
+  step because every worker runs in a process of its own (the launcher
+  builds no engine with another executor): the engine thread only waits
+  for the reply.
 * **gpu_time**: with GPU iteration timing (vLLM 0.35.0 and later, timing
   source ``auto`` or ``cuda-event``) every recorded step also gets the time
   of vLLM's iteration record, taken by two CUDA events on the output worker
@@ -103,12 +111,12 @@ How samples are measured
   still missing (``_bench_gpu_begin_wait``). A flush step is not a step of
   the sweep: it takes no forward index, enters no warm-up record and is
   never a sample. ``wall_time`` and its meaning are unchanged.
-  When the pairing fails, GPU timing is invalid for the run: under ``auto``
-  the run ends on the host clock and keeps no GPU field, under
-  ``cuda-event`` it fails. An attention-DP rank also gives GPU timing up,
+  When the pairing fails, GPU timing is invalid and the run fails, whatever
+  clock was asked for: rows that were handed over carry a GPU time, and a
+  run has one clock. An attention-DP rank gives GPU timing up
   before its first step, when the capacity exchange finds a rank of its
-  group without it (``_bench_gpu_follow_group``): it then ends like that
-  rank, as a run that never timed on the GPU, and names the rank as the
+  group without it (``_bench_gpu_follow_group``): it then runs like that
+  rank, as one that never timed on the GPU, and names the rank as the
   reason.
 
 Inject via:
@@ -117,28 +125,30 @@ Inject via:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import json
 import logging
-import math
+import multiprocessing
 import os
 import random
-import shutil
-import sys
 import time
-import uuid
 from array import array
 from collections import deque
-from collections.abc import Iterable, Sequence
-from copy import deepcopy
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
-from itertools import chain
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec.structs
+import selfbench_content as content
+import selfbench_contract as contract
 import vllm
+import vllmbench_engine as bench_engine
+import vllmbench_grid as bench_grid
+import vllmbench_record as bench_record
+import vllmbench_rules as rules
 import vllmbench_timing as bench_timing
 import zmq
 from vllm.sampling_params import SamplingParams
@@ -160,65 +170,34 @@ except ImportError:  # vLLM before 0.35.0: no iteration records, so a hand-built
     IterationDetails = ScheduledWorkload = None
 
 from vllm.v1.request import Request, RequestStatus
-from vllmbench_fpm import (
-    ForwardPassMetrics,
-    QueuedRequestMetrics,
-    ScheduledRequestMetrics,
-    WelfordAccumulator,
-)
+from vllmbench_fpm import ScheduledRequestMetrics, WelfordAccumulator
 from vllmbench_kv_groups import kv_group_is_state as _kv_group_is_state
 from vllmbench_kv_groups import kv_group_specs as _kv_group_specs
 from vllmbench_kv_groups import kv_spec_is_state as _kv_spec_is_state
 from vllmbench_points import (
-    BENCHMARK_MODES,
-    BENCHMARK_TIMING_SOURCES,
-    RANDOM_KDA_BOUND,
-    RANDOM_KDA_POLICY,
+    GLOBAL_WARMUP_PROMPT_TOKENS,
     RANDOM_KDA_REQUEST_PREFIX,
     RANDOM_KDA_WORKER,
-    BenchmarkMode,
-    BenchmarkPoints,
-    DecodePointCandidate,
-    PrefillPointCandidate,
     get_benchmark_config,
 )
+from vllmbench_reports import ReportWriter, read_go
 from vllmbench_sync import _BenchmarkSynchronizer
 from vllmbench_types import (
-    BENCHMARK_RESULT_SCHEMA_VERSION,
-    DEFAULT_FPM_PORT,
     EAGER_WARMUP_REASON,
-    ENV_BENCH_CONTENT_SEED,
-    ENV_FPM_BENCH_COLLECT_IMBALANCED,
-    ENV_FPM_BENCHMARK_OUTPUT_PATH,
-    ENV_FPM_PORT,
     PREFILL_FAKE_PREFIX_REASON,
     PREFILL_REAL_SEED_REASON,
     BenchmarkConfig,
     BenchmarkPoint,
-    BenchmarkPointResult,
-    SkippedBenchmarkPoint,
-    _balanced_partition,
-    _bench_capture_engine,
     _bench_observed_cudagraph,
-    _bench_origin_reason,
-    _bench_point_is_imbalanced,
     _BenchmarkCapacityEnvelope,
     _BenchmarkGroupResult,
     _BenchmarkWarmupEvidence,
     _BenchPhase,
-    _cudagraph_axis_points,
-    _imbalanced_partition,
     _kv_group_policy,
     _kv_manager_checkpoint_blocks,
     _kv_manager_group,
     _kv_manager_mamba_cache_mode,
     _kv_manager_specs,
-    _limit_cudagraph_axis,
-    _powers_of_two_up_to,
-    _uniformly_limit_axis,
-    _utc_now_rfc3339,
-    _warn_if_sync_port_ephemeral,
-    bench_producer_block,
     benchmark_content_point_key,
     recurrent_shadow_range,
 )
@@ -229,7 +208,7 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.structured_output import StructuredOutputManager
 
-# A child of vLLM's logger; see ``vllmbench_types``.
+# A child of vLLM's logger, the only tree vLLM configures.
 logger = logging.getLogger(f"vllm.{__name__}")
 
 
@@ -282,9 +261,6 @@ VLLM_SEAM_NAMES = tuple(
     for owner, fields in HAND_BUILT_FIELDS.items()
 )
 
-# GPU iteration timing. A recorded sample keeps the ordinal of its step under this key until its point is saved;
-# the key never reaches a result file.
-_GPU_ORDINAL_KEY = "_gpu_step_ordinal"
 # Request ids of flush steps: one-token requests that run after a point's measured steps so that the worker
 # hands out the iteration records of those steps.
 _GPU_FLUSH_REQUEST_PREFIX = "__bench_flush_"
@@ -298,6 +274,27 @@ _GPU_FLUSH_MAX_WAIT_PASSES = 64
 # The prompt of a flush request: one token of the vocabulary. A flush step is never measured, so the token is
 # the same for every flush request and goes through none of the content modes of the measured prompts.
 _GPU_FLUSH_TOKEN_ID = 1
+
+# The content salts of computed prefill prefixes start with this. Only these texts are asked for again, each time
+# as far as the point at hand reads.
+_REAL_SEED_SALT = "__bench_rsc_bp"
+# At how many places a text may start to differ from the earlier ones. A dataset in which every conversation opens
+# with the same words needs as many as it has prompts for one prefix. After that the check of the hit decides.
+_REAL_SEED_TAIL_STARTS = 1000
+
+
+class _BenchmarkFailure(RuntimeError):
+    """The benchmark cannot go on. ``reason`` is the reason word of the failed run, ``detail`` says what happened."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+
+
+def _no_fetch(address: str, target: str) -> None:
+    """The ``fetch`` of ``selfbench_content.load_dataset``: the launcher fetches the dataset, never the engine."""
+    raise OSError(f"the engine does not fetch {address}")
 
 
 @dataclass
@@ -354,8 +351,8 @@ class VllmBenchScheduler(AsyncScheduler):
         # preserves ``data_parallel_index`` (see ``vllm/v1/engine/core.py``:
         # ``parallel_config.data_parallel_index = dp_rank`` then
         # ``parallel_config.data_parallel_rank = 0``). Reading the rank field
-        # would make every DP child report rank 0, so the ranks would share one
-        # result file.
+        # would make every DP child report rank 0, and all but one would find
+        # its report file taken.
         dp_rank = getattr(parallel_config, "data_parallel_index", None)
         if dp_rank is None:
             dp_rank = getattr(parallel_config, "data_parallel_rank", 0) or 0
@@ -475,14 +472,15 @@ class VllmBenchScheduler(AsyncScheduler):
         with ``abort`` and when its fault recovery empties the scheduler (v1/engine/core.py
         ``EngineCoreProc._handle_shutdown`` and ``pause_scheduler``, v1/fault_tolerance/engine_core_sentinel.py).
         After a shutdown the engine keeps stepping for as long as ``has_requests()`` is true, which the active
-        benchmark makes it, so the sweep would run on after the stop and write a result file. Here the
-        benchmark aborts instead: it writes its failed result file and hands ``has_requests()`` back to the
-        parent. The benchmark's own calls name their requests and never pass ``None``.
+        benchmark makes it, so the sweep would run on after the stop. Here the benchmark aborts instead: it
+        reports that and hands ``has_requests()`` back to the parent. The benchmark's own calls name their
+        requests and never pass ``None``.
         """
         if request_ids is None and self._bench_active:
             try:
                 self._bench_abort(
-                    RuntimeError("engine_shutdown: the engine finished every request during the benchmark")
+                    RuntimeError("engine_shutdown: the engine finished every request during the benchmark"),
+                    shutdown=True,
                 )
             except Exception:
                 logger.exception("Benchmark abort at engine shutdown failed")
@@ -525,7 +523,7 @@ class VllmBenchScheduler(AsyncScheduler):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ):
-        """Process a step's output; a non-empty step is timed and its metrics extracted."""
+        """Process a step's output; a pass of the point that is measured is noted with its host interval."""
         model_output_arrival = time.monotonic() if scheduler_output.total_num_scheduled_tokens > 0 else 0.0
         result = super().update_from_output(scheduler_output, model_runner_output)
 
@@ -535,127 +533,41 @@ class VllmBenchScheduler(AsyncScheduler):
             # A flush step is not a step of the sweep. How many of them a point needs depends on when the
             # worker hands out iteration records, so a flush step took no schedule stamp, takes no forward
             # index, enters no warm-up record and is never a sample, whenever its output arrives.
-            is_flush_step = self._bench_gpu_is_flush_step(scheduler_output)
-            t_sched = self._schedule_times.popleft() if self._schedule_times and not is_flush_step else 0.0
-            scheduled = self._extract_scheduled(scheduler_output)
-            is_benchmark_point = (
-                self._bench_active and not is_flush_step and self._bench_should_record_scheduled(scheduled)
-            )
-            if is_benchmark_point and self._bench_steady_fpm_expected():
-                # Steady-state sample of a two-step decode point. Under async
-                # scheduling its schedule() ran while the admission step was
-                # still on the GPU, so the narrow schedule->output span would
-                # also count that wait. The inter-update period is the step
-                # when the worker runs in a process of its own or the GPU sets
-                # the pace; the module docstring ("wall_time") says what it
-                # holds with the in-process executor.
-                wall_time = model_output_arrival - self._last_update_time
-                timing_basis = "inter_output"
-                timing_start: float | None = self._last_update_time
-            else:
-                wall_time = self._iteration_wall_time(
-                    model_output_arrival,
-                    t_sched,
-                    is_benchmark_point=is_benchmark_point,
-                )
-                use_previous_output = not is_benchmark_point and self._last_update_time > 0
-                timing_basis = "inter_output" if use_previous_output else "schedule_to_output"
-                timing_start = self._last_update_time if use_previous_output else t_sched if t_sched > 0 else None
-            self._last_update_time = model_output_arrival
-
-            queued = self._compute_queued()
-            metrics = self._extract_metrics(
-                scheduler_output,
-                queued,
-                wall_time,
-                scheduled=scheduled,
-            )
-            benchmark_sample = None
-            if self._bench_active and not is_flush_step:
+            if not self._bench_gpu_is_flush_step(scheduler_output):
+                t_sched = self._schedule_times.popleft() if self._schedule_times else None
+                scheduled = self._extract_scheduled(scheduler_output)
                 forward_index = self._bench_forward_index
                 self._bench_forward_index += 1
                 self._bench_observe_warmup(scheduled)
-                if is_benchmark_point:
+                if self._bench_should_record_scheduled(scheduled):
+                    # Steady-state sample of a decode point. Under async
+                    # scheduling its schedule() ran while the admission step was
+                    # still on the GPU, so the narrow schedule->output span would
+                    # also count that wait. The inter-update period is the step
+                    # (module docstring, "wall_time").
+                    steady = self._bench_steady_pass_expected()
                     # Older vLLM versions may not expose this optional output
                     # field. Absence is unknown, never evidence of eager mode.
                     stats = getattr(model_runner_output, "cudagraph_stats", None)
-                    benchmark_sample = {
-                        "forward_index": forward_index,
-                        "timing": {
-                            "basis": timing_basis,
-                            "start_monotonic": timing_start,
-                            "end_monotonic": model_output_arrival,
-                        },
-                        "cudagraph": _bench_observed_cudagraph(stats),
-                        # The scheduler decision is not proof of the runner's
-                        # executed drafts (V1 and DP may handle it differently).
-                        "scheduler_skip_drafts": getattr(scheduler_output, "skip_drafts", None),
-                    }
-            if not is_flush_step:
-                self._bench_record_metrics(metrics, benchmark_sample, gpu_ordinal)
+                    record = bench_record.pass_record(
+                        start=self._last_update_time if steady else t_sched,
+                        end=model_output_arrival,
+                        basis=bench_record.BASIS_INTER_OUTPUT if steady else bench_record.BASIS_SCHEDULE_TO_OUTPUT,
+                        forward_index=forward_index,
+                        scheduled=msgspec.structs.asdict(scheduled),
+                        graph=_bench_observed_cudagraph(stats),
+                    )
+                    self._bench_current_passes.append((record, gpu_ordinal))
+            self._last_update_time = model_output_arrival
         else:
             self._last_update_time = 0.0
 
         self._cleanup_finished(scheduler_output)
         return result
 
-    def _bench_record_metrics(
-        self, metrics: ForwardPassMetrics, benchmark_sample: dict | None = None, gpu_ordinal: int | None = None
-    ) -> None:
-        """Keep the FPM of a measured step of the current point; it stays in this process.
-
-        ``gpu_ordinal`` is the ordinal the GPU iteration tracker gave the step. The sample keeps it until the
-        point is saved, where its iteration record is looked up.
-        """
-        if not self._bench_should_record_fpm(metrics):
-            return
-
-        point = self._bench_current_point
-        assert point is not None
-        benchmark_metrics = msgspec.structs.replace(
-            metrics,
-            counter_id=point.benchmark_id,
-        )
-        fpm = json.loads(msgspec.json.encode(benchmark_metrics))
-        if benchmark_sample is not None:
-            fpm["benchmark_sample"] = {
-                "sample_index": len(self._bench_current_fpms),
-                **benchmark_sample,
-            }
-        if gpu_ordinal is not None:
-            fpm[_GPU_ORDINAL_KEY] = gpu_ordinal
-        self._bench_current_fpms.append(fpm)
-
     # ------------------------------------------------------------------
     # Metric extraction (single-pass with WelfordAccumulator, no lists)
     # ------------------------------------------------------------------
-
-    def _extract_metrics(
-        self,
-        output: SchedulerOutput,
-        queued: QueuedRequestMetrics | None,
-        wall_time: float,
-        scheduled: ScheduledRequestMetrics | None = None,
-    ) -> ForwardPassMetrics:
-        return ForwardPassMetrics(
-            dp_rank=self._fpm_dp_rank,
-            wall_time=wall_time,
-            scheduled_requests=(scheduled if scheduled is not None else self._extract_scheduled(output)),
-            queued_requests=queued or QueuedRequestMetrics(),
-        )
-
-    def _iteration_wall_time(
-        self,
-        now: float,
-        t_sched: float,
-        *,
-        is_benchmark_point: bool,
-    ) -> float:
-        if is_benchmark_point:
-            return now - t_sched if t_sched > 0 else 0.0
-        if self._last_update_time > 0:
-            return now - self._last_update_time
-        return now - t_sched if t_sched > 0 else 0.0
 
     def _extract_scheduled(self, output: SchedulerOutput) -> ScheduledRequestMetrics:
         new_reqs: list[NewRequestData] = output.scheduled_new_reqs
@@ -701,20 +613,16 @@ class VllmBenchScheduler(AsyncScheduler):
     def _bench_new_request_counts_as_decode(self, req_id: str) -> bool:
         """Synthetic decode benchmark requests register as new requests."""
         return (
-            getattr(self, "_bench_active", False)
-            and getattr(self, "_bench_phase", _BenchPhase.IDLE) == _BenchPhase.DECODE_SWEEP
-            and req_id in getattr(self, "_bench_active_req_ids", set())
+            self._bench_active
+            and self._bench_phase == _BenchPhase.DECODE_SWEEP
+            and req_id in self._bench_active_req_ids
         )
 
-    def _bench_should_record_fpm(self, metrics: ForwardPassMetrics) -> bool:
-        """Keep only the forward-pass type represented by the current point."""
-        return self._bench_should_record_scheduled(metrics.scheduled_requests)
+    def _bench_steady_pass_expected(self) -> bool:
+        """True when the pass about to be recorded is a steady-state sample.
 
-    def _bench_steady_fpm_expected(self) -> bool:
-        """True when the FPM about to be recorded is a steady-state sample.
-
-        The admission FPM of a two-step decode point is already in
-        ``_bench_current_fpms``, so the update being processed belongs to
+        The admission pass of a decode point is already in
+        ``_bench_current_passes``, so the update being processed belongs to
         the steady step. ``_last_update_time`` is the admission step's
         arrival: the steady step is dispatched by the first ``schedule()``
         call after the admission step, so the two updates are adjacent in
@@ -722,19 +630,20 @@ class VllmBenchScheduler(AsyncScheduler):
         ``_last_update_time`` (empty outputs DO flow through
         ``update_from_output``) can only happen after the steady update.
         Should that adjacency ever break, the ``> 0`` guard fails closed
-        to the narrow window instead of recording a garbage timestamp.
+        to the narrow window instead of recording a garbage timestamp; the
+        launcher refuses such a pass by its basis.
         """
-        point = getattr(self, "_bench_current_point", None)
+        point = self._bench_current_point
         return (
             point is not None
-            and point.point_type == "decode"
-            and getattr(self, "_bench_expected_fpms", 1) > 1
-            and len(getattr(self, "_bench_current_fpms", [])) >= 1
+            and point.point_type == contract.PHASE_DECODE
+            and self._bench_expected_passes > 1
+            and len(self._bench_current_passes) >= 1
             and self._last_update_time > 0
         )
 
     def _bench_should_record_scheduled(self, scheduled: ScheduledRequestMetrics) -> bool:
-        point = getattr(self, "_bench_current_point", None)
+        point = self._bench_current_point
         if point is None or self._bench_gpu_wait is not None:
             # No point is open, or its measured steps are over and it waits for their iteration records:
             # what runs now is a flush step, or the late output of a step past the point deadline.
@@ -742,36 +651,6 @@ class VllmBenchScheduler(AsyncScheduler):
         if point.point_type == "prefill":
             return scheduled.num_prefill_requests > 0
         return scheduled.num_decode_requests > 0
-
-    def _compute_queued(self) -> QueuedRequestMetrics:
-        """Classify requests across vLLM's waiting queues by their next work."""
-        prefill = WelfordAccumulator()
-        decode_kv = WelfordAccumulator()
-        waiting_queues: tuple[Iterable[Request], ...] = (
-            self.waiting,
-            self.kv_holding_waiting,
-        )
-        # vLLM 0.33 (CPU, XPU and enterprise images) has no async_kv_waiting
-        # queue; remove the check once they ship 0.34.
-        if hasattr(self, "async_kv_waiting"):
-            waiting_queues += (self.async_kv_waiting,)
-        for request in chain.from_iterable(waiting_queues):
-            if request.status in (
-                RequestStatus.PREEMPTED,
-                RequestStatus.WAITING_FOR_REMOTE_KVS,
-            ):
-                decode_kv.add(request.num_computed_tokens)
-            else:
-                prefill.add(request.num_tokens)
-
-        return QueuedRequestMetrics(
-            num_prefill_requests=prefill.n,
-            sum_prefill_tokens=prefill.s,
-            var_prefill_length=prefill.variance(),
-            num_decode_requests=decode_kv.n,
-            sum_decode_kv_tokens=decode_kv.s,
-            var_decode_kv_tokens=decode_kv.variance(),
-        )
 
     # ------------------------------------------------------------------
     # State cleanup
@@ -790,40 +669,33 @@ class VllmBenchScheduler(AsyncScheduler):
 
         Also notes whether the parent's ``schedule()`` gives its steps iteration details, so that the
         hand-built steps get them under the same conditions (v1/core/sched/scheduler.py ``Scheduler.schedule``).
-        A run that requires GPU timing which vLLM does not offer is failed by ``_bench_init``, once the state
-        of a failed result file exists (``_bench_gpu_refuse_unavailable``).
+        A run that requires GPU timing which vLLM does not offer is refused.
         """
+        config = self._bench_config
         collect_stats = bool(getattr(self, "collect_stats", False))
-        self._bench_gpu_decision = bench_timing.decide_timing_source(
-            self._bench_config.timing_source,
+        decision = bench_timing.decide_timing_source(
+            config.clock,
             getattr(vllm, "__version__", None),
             collect_stats=collect_stats,
             **bench_timing.gate_facts(vllm_config),
         )
+        if decision.reason == bench_timing.REASON_DISABLED_BY_FLAG and config.clock_reason is not None:
+            # The launcher took the host clock itself, and it knows why.
+            decision = replace(decision, reason=config.clock_reason)
+        self._bench_gpu_decision = decision
         observability = getattr(vllm_config, "observability_config", None)
         self._bench_details_workload = bool(getattr(observability, "enable_logging_iteration_details", False))
         profiler = getattr(getattr(vllm_config, "profiler_config", None), "profiler", None)
         self._bench_details_on = IterationDetails is not None and (
             (collect_stats and self._bench_details_workload) or profiler is not None
         )
+        self._bench_gpu_require_available()
 
-    def _bench_gpu_refuse_unavailable(self) -> None:
-        """Fail a run that requires GPU timing (``cuda-event``) on a rank whose vLLM does not offer it.
-
-        The exception ends the engine start, and its text stays in the engine's log. So the rank leaves its
-        failed result file first, as an abort does later in the run: the launcher finds the reason there.
-        """
-        failure = bench_timing.timing_failure(self._bench_gpu_decision)
-        if failure is None:
-            return
-        self._bench_grid_error = failure
-        try:
-            self._bench_write_results()
-        except Exception:
-            logger.exception("Failed to write benchmark failure results")
-        self._bench_active = False
-        self._bench_phase = _BenchPhase.IDLE
-        raise ValueError(failure)
+    def _bench_gpu_require_available(self) -> None:
+        """Fail a run that requires GPU timing (``cuda-event``) on a rank that takes none."""
+        decision = self._bench_gpu_decision
+        if bench_timing.timing_failure(decision) is not None:
+            raise _BenchmarkFailure(rules.REASON_GPU_TIMING_UNAVAILABLE, str(decision.reason))
 
     def _bench_attach_iteration_details(self, output: SchedulerOutput) -> None:
         """Give a hand-built step the iteration details the parent's ``schedule()`` gives its own steps.
@@ -831,7 +703,7 @@ class VllmBenchScheduler(AsyncScheduler):
         With details, vLLM's output worker times the step with CUDA events and returns a record that echoes
         them. Without details on one step of a GPU-timed run the worker leaves that step untimed, and the
         record of every later step would be paired with the wrong step. The counts and the workload are those
-        of ``_extract_scheduled`` for this output, the classification the step's FPM uses: the requests a
+        of ``_extract_scheduled`` for this output, the classification of the step's record: the requests a
         decode point admits as new are decode requests.
         """
         if not self._bench_details_on or output.total_num_scheduled_tokens <= 0:
@@ -877,38 +749,22 @@ class VllmBenchScheduler(AsyncScheduler):
         tracker = self._bench_gpu
         return None if tracker is None else tracker.invalid_reason
 
-    def _bench_gpu_own_invalid_reason(self) -> str | None:
-        """What this rank tells the group: its own reason, not one it took over from the group."""
-        return None if self._bench_gpu_invalid_from_group else self._bench_gpu_invalid_reason()
-
     def _bench_gpu_check(self) -> None:
-        """Note once that GPU timing became invalid. A run that requires GPU timing fails here.
+        """Fail the run once GPU timing became invalid.
 
-        Under ``auto`` the benchmark goes on: the points saved from now on carry the host clock only, and the
-        GPU fields of the points saved so far are dropped when the result file is written.
+        The rows that were handed over carry a GPU time and the run has one clock, so it cannot go on without
+        one, whatever clock was asked for.
         """
         reason = self._bench_gpu_invalid_reason()
-        if reason is None or self._bench_gpu_invalid_noted:
-            return
-        self._bench_gpu_invalid_noted = True
-        failure = bench_timing.timing_failure(self._bench_gpu_decision, reason)
-        if failure is not None:
-            raise RuntimeError(failure)
-        logger.warning(
-            "GPU iteration timing is invalid for this run (%s); the benchmark continues on the host clock",
-            reason,
-        )
+        if reason is not None:
+            raise _BenchmarkFailure(rules.REASON_GPU_TIMING_INVALID, reason)
 
     def _bench_gpu_peer_invalid(self, reason: str | None) -> None:
         """Take the group's view of GPU timing: when it is invalid on any rank, it is invalid on this one."""
         tracker = self._bench_gpu
-        if reason is None or tracker is None:
-            return
-        # A rank that was invalid before keeps its own, earlier reason.
-        if tracker.valid:
-            self._bench_gpu_invalid_from_group = True
+        if reason is not None and tracker is not None and tracker.valid:
+            self._bench_peer_failed = True
             tracker.invalidate(reason)
-        self._bench_gpu_group_invalid = True
         self._bench_gpu_check()
 
     def _bench_gpu_follow_group(self, common_capacity: _BenchmarkCapacityEnvelope) -> None:
@@ -918,23 +774,17 @@ class VllmBenchScheduler(AsyncScheduler):
         flush steps that a rank on the host clock does not take, so the group can share one clock only. No
         step was issued yet, so this rank becomes what its peer is, a rank that never timed on the GPU: its
         decision says that GPU timing is unavailable, with a reason that names the peer, and its tracker goes.
-        From here on it takes no flush step, puts no GPU field into a sample, has no invalid state to report
-        to the group, and writes the status ``unavailable`` like its peer, so that the rank files of the group
-        agree. GPU timing that fails during the run is another case: every rank then ends ``invalid``
-        (``_bench_gpu_peer_invalid``). A group that requires GPU timing (``cuda-event``) is refused in the
-        exchange itself and does not get here with such an envelope; the decision taken here fails it as well.
+        From here on it takes no flush step and records no GPU time. GPU timing that fails during the run is
+        another case: the run then ends (``_bench_gpu_check``). A run that requires GPU timing (``cuda-event``)
+        fails here.
         """
-        if self._bench_gpu is None or common_capacity.gpu_timing_enabled is not False:
+        if self._bench_gpu is None or common_capacity.gpu_timing_enabled:
             return
-        rank = common_capacity.gpu_timing_off_rank
-        peer = "a peer rank" if rank is None else f"rank {rank}"
         self._bench_gpu_decision = bench_timing.give_up_gpu_timing(
-            self._bench_gpu_decision, f"{peer}: gpu_timing_unavailable"
+            self._bench_gpu_decision, f"rank {common_capacity.gpu_timing_off_rank}: gpu_timing_unavailable"
         )
         self._bench_gpu = None
-        failure = bench_timing.timing_failure(self._bench_gpu_decision)
-        if failure is not None:
-            raise RuntimeError(failure)
+        self._bench_gpu_require_available()
         logger.warning(
             "GPU iteration timing is given up for this run (%s); the benchmark runs on the host clock",
             self._bench_gpu_decision.reason,
@@ -951,13 +801,11 @@ class VllmBenchScheduler(AsyncScheduler):
         prefill and decode points: a flush step costs the same for every point, needs no KV headroom and no
         room below ``max_model_len``, and works on every KV layout.
 
-        Returns False when there is nothing to wait for: no GPU timing, GPU timing that is invalid, a warm-up
-        replica whose result is discarded, and for a single rank a point without a recorded sample or
-        records that are all there. Under attention DP every rank must take the same steps in the same
-        scheduler pass, because a forward pass is a collective of all ranks. What a rank does there depends
-        on nothing of its own: it waits although its records are there, although it recorded no sample
-        before the point deadline, and although its own tracker is invalid, until the group has learned of
-        the invalid state through the result exchange.
+        Returns False when there is nothing to wait for: no GPU timing, a warm-up replica whose result is
+        discarded, and for a single rank a point without a recorded sample or records that are all there.
+        Under attention DP every rank must take the same steps in the same scheduler pass, because a forward
+        pass is a collective of all ranks. What a rank does there depends on nothing of its own: it waits
+        although its records are there, and although it recorded no sample before the point deadline.
         """
         tracker = self._bench_gpu
         if tracker is None:
@@ -965,20 +813,12 @@ class VllmBenchScheduler(AsyncScheduler):
         point = self._bench_current_point
         if point is None or EAGER_WARMUP_REASON in point.sample_reasons:
             return False
-        single_rank = getattr(self, "_bench_dp_size", 1) == 1
-        known_invalid = not tracker.valid if single_rank else self._bench_gpu_group_invalid
-        if known_invalid:
+        ordinals = [ordinal for _, ordinal in self._bench_current_passes]
+        tracker.poll()
+        self._bench_gpu_check()
+        single_rank = self._bench_dp_size == 1
+        if single_rank and tracker.settled(ordinals):
             return False
-        ordinals = [fpm.get(_GPU_ORDINAL_KEY) for fpm in self._bench_current_fpms]
-        if single_rank:
-            if not ordinals or any(ordinal is None for ordinal in ordinals):
-                return False
-            tracker.poll()
-            if tracker.settled(ordinals):
-                return False
-        else:
-            ordinals = [ordinal for ordinal in ordinals if ordinal is not None]
-            tracker.poll()
         self._bench_cleanup_requests()
         self._bench_gpu_wait = _GpuRecordWait(
             budget=bench_timing.FlushBudget(
@@ -996,7 +836,7 @@ class VllmBenchScheduler(AsyncScheduler):
     def _bench_gpu_inject_flush(self) -> None:
         """Enqueue one flush request: one prompt token, one output token, scheduled by the parent.
 
-        The prompt is one fixed token and not a synthetic prompt of the content mode: under a dataset mode
+        The prompt is one fixed token and not a synthetic prompt of the content mode: with dataset text
         every new salt costs a tokenizer pass or a cached chain, and the wait's time limit is already running.
         """
         wait = self._bench_gpu_wait
@@ -1006,8 +846,7 @@ class VllmBenchScheduler(AsyncScheduler):
         self.add_request(
             Request(
                 request_id=req_id,
-                # Token 0 where the vocabulary size is not known, as for the synthetic prompts.
-                prompt_token_ids=[_GPU_FLUSH_TOKEN_ID if getattr(self, "_bench_vocab_size", 0) > 1 else 0],
+                prompt_token_ids=[_GPU_FLUSH_TOKEN_ID],
                 sampling_params=SamplingParams(max_tokens=1),
                 pooling_params=None,
                 block_hasher=self._bench_block_hasher,
@@ -1024,8 +863,7 @@ class VllmBenchScheduler(AsyncScheduler):
         self._bench_gpu_wait = None
         self._bench_finish_requests([req_id for req_id in wait.flush_request_ids if req_id in self.requests])
         steps = len(wait.flush_request_ids)
-        if self._bench_gpu_flush_steps is not None:
-            self._bench_gpu_flush_steps[steps] = self._bench_gpu_flush_steps.get(steps, 0) + 1
+        self._bench_gpu_flush_steps[steps] = self._bench_gpu_flush_steps.get(steps, 0) + 1
         self._bench_gpu_wait_seconds += time.monotonic() - wait.started
 
     def _bench_gpu_wait_step(self) -> None:
@@ -1037,8 +875,8 @@ class VllmBenchScheduler(AsyncScheduler):
         so that no late output lands in the next point. Under attention DP every rank waits for its one flush
         step, whatever its own records and its own clock say, and the state after that step decides: the
         time limit of ``FlushBudget`` makes a rank's GPU timing invalid there and never moves the pass in
-        which the rank leaves. Then the point is saved, with GPU times when its records arrived. A wait that
-        ends without them makes GPU timing invalid for the run.
+        which the rank leaves. Then the point is saved with its GPU times. A wait that ends without the
+        records makes GPU timing invalid and fails the run.
         """
         wait = self._bench_gpu_wait
         tracker = self._bench_gpu
@@ -1046,14 +884,14 @@ class VllmBenchScheduler(AsyncScheduler):
         wait.passes += 1
         verdict = wait.budget.check()
         alive = any(req_id in self.requests for req_id in wait.flush_request_ids)
-        if getattr(self, "_bench_dp_size", 1) == 1:
+        if self._bench_dp_size == 1:
             if verdict == bench_timing.FLUSH_KEEP_FLUSHING:
                 if not alive:
                     self._bench_gpu_inject_flush()
                 return
             if tracker.issued_steps > tracker.completed_steps:
-                # The records are there, or GPU timing is over, while a step that was issued is still in
-                # flight. A flush request that the parent never scheduled is retired below without a wait.
+                # The records are there while a step that was issued is still in flight, or GPU timing is over.
+                # A flush request that the parent never scheduled is retired below without a wait.
                 self._bench_gpu_check()
                 return
         elif alive and wait.passes <= _GPU_FLUSH_MAX_WAIT_PASSES:
@@ -1068,366 +906,175 @@ class VllmBenchScheduler(AsyncScheduler):
             return
         self._bench_drain_pending = True
 
-    def _bench_gpu_finish(self, iteration_groups: list[dict]) -> dict:
-        """The GPU-timing entries of the result file, after the fields of an incomplete run were dropped.
-
-        ``top_level`` holds the ``gpu_timing`` block and, for a run that tracked iteration records, the
-        diagnostic entry ``gpu_timing_diagnostics``; ``timing`` holds ``measured_gpu_iteration_seconds`` for a
-        complete run. A run whose GPU timing is not complete keeps no ``gpu_time`` anywhere.
-        """
-        decision = self._bench_gpu_decision
-        if decision is None:
-            return {}
+    def _bench_gpu_end(self) -> dict[str, Any]:
+        """``timing`` of the ``end`` payload: how GPU timing ended on this rank, and how its records arrived."""
         tracker = self._bench_gpu
-        if tracker is not None and tracker.valid and any("gpu_time" not in group for group in iteration_groups):
-            tracker.invalidate("iteration_group_without_gpu_time")
-        block = bench_timing.gpu_timing_block(decision, invalid_reason=self._bench_gpu_invalid_reason())
-        entries: dict[str, dict] = {"top_level": {"gpu_timing": block}}
-        if block["status"] == bench_timing.STATUS_COMPLETE:
-            entries["timing"] = {
-                "measured_gpu_iteration_seconds": sum(float(group["gpu_time"]) for group in iteration_groups)
+        if tracker is None:
+            return {
+                "status": bench_timing.STATUS_UNAVAILABLE,
+                "reason": self._bench_gpu_decision.reason,
+                "counters": None,
+                "delivery_lag_steps": None,
+                "flush": None,
             }
-        else:
-            for group in iteration_groups:
-                group.pop("gpu_time", None)
-                self._bench_gpu_strip(fpm for result in group.get("rank_results", []) for fpm in result["fpms"])
-            self._bench_gpu_strip(fpm for result in self._bench_results for fpm in result.fpms)
-        if tracker is not None:
-            flush_steps = self._bench_gpu_flush_steps or {}
-            entries["top_level"]["gpu_timing_diagnostics"] = {
-                "counters": tracker.counters(),
-                "delivery_lag_steps": {str(lag): count for lag, count in tracker.delivery_lags().items()},
-                "flush": {
-                    "request": "one_token_prefill",
-                    "points": sum(flush_steps.values()),
-                    "steps": sum(steps * count for steps, count in flush_steps.items()),
-                    "steps_per_point": {str(steps): count for steps, count in sorted(flush_steps.items())},
-                    "seconds": round(self._bench_gpu_wait_seconds, 6),
-                },
-            }
-        return entries
+        flush_steps = self._bench_gpu_flush_steps
+        return {
+            "status": bench_timing.STATUS_COMPLETE if tracker.valid else bench_timing.STATUS_INVALID,
+            "reason": tracker.invalid_reason,
+            "counters": tracker.counters(),
+            "delivery_lag_steps": {str(lag): count for lag, count in tracker.delivery_lags().items()},
+            "flush": {
+                "points": sum(flush_steps.values()),
+                "steps": sum(steps * count for steps, count in flush_steps.items()),
+                "steps_per_point": {str(steps): count for steps, count in sorted(flush_steps.items())},
+                "seconds": round(self._bench_gpu_wait_seconds, 6),
+            },
+        }
 
-    def _bench_gpu_take_sample_times(self, fpms: list[dict]) -> list[float] | None:
-        """Move the GPU times of a point's recorded samples into them; the times in sample order, or None.
-
-        Every sample loses the ordinal it carried. With a valid tracker and a record for every sample, each
-        sample gets ``gpu_time`` (seconds, the unit of ``wall_time``) and ``benchmark_sample.gpu_timing``;
-        otherwise none of them gets either.
-        """
-        ordinals = [fpm.pop(_GPU_ORDINAL_KEY, None) for fpm in fpms]
+    def _bench_gpu_iterations(self, point: BenchmarkPoint, ordinals: Sequence[int]) -> list[tuple[int, float]] | None:
+        """Index and time (ms) of vLLM's iteration record of each measured step, or None on the host clock."""
         tracker = self._bench_gpu
-        if tracker is None or not tracker.valid or not fpms or any(ordinal is None for ordinal in ordinals):
+        if tracker is None:
             return None
         if not tracker.settled(ordinals):
-            return None
-        gpu_times = []
-        for fpm, ordinal in zip(fpms, ordinals, strict=True):
-            record = tracker.sample_gpu_timing(ordinal)
-            if record is None:
-                return None
-            gpu_times.append(bench_timing.gpu_time_seconds(record["elapsed_ms"]))
-        for fpm, ordinal, gpu_time in zip(fpms, ordinals, gpu_times, strict=True):
-            fpm["gpu_time"] = gpu_time
-            sample = fpm.get("benchmark_sample")
-            if isinstance(sample, dict):
-                sample["gpu_timing"] = tracker.sample_gpu_timing(ordinal)
-        return gpu_times
-
-    @staticmethod
-    def _bench_gpu_strip(fpms: Iterable[dict]) -> None:
-        """Drop the GPU-timing fields of retained FPMs and of their raw samples."""
-        for fpm in fpms:
-            fpm.pop("gpu_time", None)
-            measurement = fpm.get("benchmark_measurement")
-            raw_fpms = measurement.get("raw_fpms") if isinstance(measurement, dict) else None
-            for raw in raw_fpms or []:
-                raw.pop("gpu_time", None)
-                sample = raw.get("benchmark_sample")
-                if isinstance(sample, dict):
-                    sample.pop("gpu_timing", None)
+            # A guard: the wait of the point ends with its records or fails the run.
+            tracker.invalidate(f"point_without_gpu_time:benchmark_id={point.benchmark_id}")
+        self._bench_gpu_check()
+        return [(tracker.iteration_index(ordinal), tracker.elapsed_ms(ordinal)) for ordinal in ordinals]
 
     # ------------------------------------------------------------------
     # Benchmark mode
     # ------------------------------------------------------------------
 
-    # GPU iteration timing (``vllmbench_timing``). The decision is made in ``_bench_init``; an attention-DP rank
+    # The benchmark config, and the writer of this rank's reports while the benchmark is active.
+    _bench_config: BenchmarkConfig
+    _bench_reports: ReportWriter | None = None
+    # The process that started this engine, None for an engine that runs in the launcher itself.
+    _bench_launcher_pid: int | None = None
+
+    # GPU iteration timing (``vllmbench_timing``). The decision is made in ``_bench_start``; an attention-DP rank
     # replaces it once, before its first step, when it gives GPU timing up for its group
     # (``_bench_gpu_follow_group``). The tracker exists exactly when the decision enables GPU timing; it sees
     # every non-empty step of the benchmark.
-    _bench_gpu_decision: bench_timing.TimingDecision | None = None
+    _bench_gpu_decision: bench_timing.TimingDecision
     _bench_gpu: bench_timing.IterationTracker | None = None
     # Whether a hand-built step gets iteration details, and whether they carry the scheduled workload: the
     # conditions under which the parent's schedule() gives its own steps the two.
     _bench_details_on: bool = False
     _bench_details_workload: bool = False
-    # Set once the invalid state of the tracker was noted (logged, or raised for a run that requires GPU timing).
-    _bench_gpu_invalid_noted: bool = False
-    # Set once every attention-DP rank knows that GPU timing is invalid on some rank. Until then a rank whose
-    # own tracker is invalid keeps taking the steps of the others, the flush steps included.
-    _bench_gpu_group_invalid: bool = False
-    # Set when this rank's tracker became invalid only because the group said so.
-    _bench_gpu_invalid_from_group: bool = False
     # The wait of the current point for the iteration records of its measured steps, or None.
     _bench_gpu_wait: _GpuRecordWait | None = None
     _bench_gpu_flush_seq: int = 0
     # Diagnostics: flush steps a waiting point issued -> number of points, and the seconds all waits took.
-    _bench_gpu_flush_steps: dict[int, int] | None = None
+    _bench_gpu_flush_steps: dict[int, int]
     _bench_gpu_wait_seconds: float = 0.0
 
+    # What the run is, settled when the engine starts: how decode contexts are warmed (a strategy of
+    # ``vllmbench_grid``) or why they are not, whether a cached prefill prefix is computed, where the token ids of
+    # the prompts come from, and how recurrent states of decode requests come to exist.
+    _bench_strategy: str = bench_grid.STRATEGY_NONE
+    _bench_skip_reason: str | None = None
+    _bench_real_prefix: bool = False
+    _bench_content_source: str = contract.CONTENT_SEEDED_TOKEN_IDS
+    _bench_content_seed: str = "0"
     _bench_random_kda: bool = False
     _bench_hybrid_live_state: bool = False
-    _bench_content_seed: str = "0"
-    # Read from the model config late in ``_bench_init``; a result file written before that says zero.
-    _bench_vocab_size: int = 0
+
+    # The plan of the run, None until the first pass, and three of its inputs that every step reads.
+    _bench_plan: bench_grid.Plan | None = None
+    _bench_cache: Mapping[str, Any]
+    _bench_max_model_len: int
+    _bench_repeats: int = bench_grid.DEFAULT_DECODE_REPEATS
+
+    # The point that was taken from the queue and is neither saved nor discarded: what a failure is about.
+    _bench_open_point: BenchmarkPoint | None = None
+    _bench_current_point: BenchmarkPoint | None = None
+    # Set when the failure of this rank came from its peers.
+    _bench_peer_failed: bool = False
     _bench_prompt_evidence: dict | None = None
     _bench_forward_index: int = 0
-    _bench_warmup_evidence: list[_BenchmarkWarmupEvidence] | None = None
+    _bench_completed_points: int = 0
+    _bench_warmup_evidence: list[_BenchmarkWarmupEvidence]
     _bench_active_warmup: _BenchmarkWarmupEvidence | None = None
     _bench_eager_warmup: _BenchmarkWarmupEvidence | None = None
 
     def _bench_init(self, vllm_config: VllmConfig) -> None:
-        """Parse benchmark config and initialise state machine."""
-        bench_cfg = get_benchmark_config(vllm_config.additional_config)
-        if not bench_cfg:
-            self._bench_active = False
+        """Start the benchmark this engine was built for, if any, and report what the engine is.
+
+        Any error ends the engine start. Its text stays in the log of this process, so the launcher gets it as
+        a report.
+        """
+        benchmark = get_benchmark_config(vllm_config.additional_config)
+        if not benchmark:
             return
+        self._bench_config = BenchmarkConfig.from_dict(benchmark)
+        reports = ReportWriter(self._bench_config.reports, self._bench_config.run_id, self._fpm_dp_rank)
+        try:
+            reports.write("facts", self._bench_start(vllm_config))
+        except Exception as error:
+            reason, text = contract.REASON_ENGINE_REFUSED, f"{type(error).__name__}: {error}"
+            if isinstance(error, _BenchmarkFailure):
+                reason, text = error.reason, error.detail
+            try:
+                reports.write("refused", {"reason": reason, "text": text})
+                reports.close()
+            except Exception:
+                # The error below ends the engine start and is what the log must show last.
+                logger.exception("Failed to report why the benchmark does not start")
+            raise
+        self._bench_reports = reports
+        # Not ``os.getppid()``: when the launcher was killed while the engine was built, that is another process by now.
+        launcher = multiprocessing.parent_process()
+        self._bench_launcher_pid = None if launcher is None else launcher.pid
+        self._bench_active = True
 
-        cfg = bench_cfg if isinstance(bench_cfg, dict) else {}
-        raw_mode = cfg.get("mode", "agg")
-        if not isinstance(raw_mode, str) or raw_mode not in BENCHMARK_MODES:
-            raise ValueError("benchmark mode must be one of prefill, decode, or agg")
-        mode = cast(BenchmarkMode, raw_mode)
-        raw_points = cfg.get("points")
-        self._bench_explicit_points = BenchmarkPoints.model_validate(raw_points) if raw_points is not None else None
-
-        # additional_config values arrive as strings from JSON; coerce to
-        # the types that BenchmarkConfig expects.
-        int_fields = {
-            "warmup_iterations",
-            "timeout",
-            "prefill_max_new_token_samples",
-            "prefill_max_kv_read_token_samples",
-            "decode_max_kv_read_token_samples",
-            "decode_max_batch_size_samples",
-            "prefix_max_batch_size_samples",
-        }
-        for k in int_fields:
-            if k in cfg and not isinstance(cfg[k], int):
-                cfg[k] = int(cfg[k])
-        if cfg.get("max_batch_size") is not None and not isinstance(cfg["max_batch_size"], int):
-            cfg["max_batch_size"] = int(cfg["max_batch_size"])
-        # A bool that arrives as JSON text: "false" is a non-empty string and
-        # would otherwise turn the collection on.
-        if "collect_imbalanced" in cfg and isinstance(cfg["collect_imbalanced"], str):
-            cfg["collect_imbalanced"] = cfg["collect_imbalanced"].strip().lower() in (
-                "1",
-                "true",
-                "yes",
-                "on",
-            )
-        known = {f.name for f in BenchmarkConfig.__dataclass_fields__.values()}
-        config_values = {k: v for k, v in cfg.items() if k in known}
-        config_values["mode"] = mode
-        self._bench_config = BenchmarkConfig(**config_values)
-        if self._bench_config.timing_source not in BENCHMARK_TIMING_SOURCES:
-            raise ValueError("benchmark timing_source must be one of auto, cuda-event, or host")
-        self._bench_content_seed = os.environ.get(ENV_BENCH_CONTENT_SEED, "0")
-        if not isinstance(self._bench_config.randomize_kda_state, bool):
-            raise ValueError("benchmark randomize_kda_state must be a boolean")
-        self._bench_random_kda = self._bench_config.randomize_kda_state
-        if not isinstance(self._bench_config.hybrid_live_state, bool):
-            raise ValueError("benchmark hybrid_live_state must be a boolean")
-        self._bench_hybrid_live_state = self._bench_config.hybrid_live_state
-        if self._bench_hybrid_live_state and self._bench_random_kda:
-            raise ValueError("benchmark hybrid_live_state and randomize_kda_state are mutually exclusive")
-        if self._bench_random_kda and vllm_config.parallel_config.worker_cls != RANDOM_KDA_WORKER:
+    def _bench_start(self, vllm_config: VllmConfig) -> dict[str, Any]:
+        """Settle what the run is and initialise the state machine; the payload of the ``facts`` report."""
+        request = self._bench_config.request
+        options = request["engine"]["options"].get(rules.BACKEND) or {}
+        self._bench_phases: list[str] = request["workload"]["phases"]
+        self._bench_content_seed = request["content"]["seed"]
+        threshold = options.get("repeat_threshold_tokens")
+        self._bench_repeat_threshold = rules.DEFAULT_REPEAT_THRESHOLD_TOKENS if threshold is None else threshold
+        recurrent_state = options.get("recurrent_state") or rules.STATE_NATIVE
+        self._bench_random_kda = recurrent_state == rules.STATE_RANDOM
+        self._bench_hybrid_live_state = recurrent_state == rules.STATE_HYBRID_LIVE
+        parallel_config = vllm_config.parallel_config
+        if self._bench_random_kda and parallel_config.worker_cls != RANDOM_KDA_WORKER:
             raise ValueError("Random KDA benchmarking requires BenchmarkWorker on every rank")
-        if self._bench_config.timeout <= 0:
-            raise ValueError("benchmark timeout must be positive")
-        if self._bench_config.max_batch_size is not None and self._bench_config.max_batch_size < 1:
-            raise ValueError("benchmark max_batch_size must be positive")
-        uniform_sample_limits = {
-            "prefill_max_new_token_samples": (self._bench_config.prefill_max_new_token_samples),
-            "prefill_max_kv_read_token_samples": (self._bench_config.prefill_max_kv_read_token_samples),
-            "decode_max_kv_read_token_samples": (self._bench_config.decode_max_kv_read_token_samples),
-            "decode_max_batch_size_samples": (self._bench_config.decode_max_batch_size_samples),
-        }
-        for name, value in uniform_sample_limits.items():
-            if value < 2:
-                raise ValueError(f"benchmark {name} must be at least 2")
-        if self._bench_config.prefix_max_batch_size_samples < 1:
-            raise ValueError("benchmark prefix_max_batch_size_samples must be positive")
-        self._bench_config.output_path = os.environ.get(
-            ENV_FPM_BENCHMARK_OUTPUT_PATH,
-            self._bench_config.output_path,
-        )
-        imbalanced_override = os.environ.get(ENV_FPM_BENCH_COLLECT_IMBALANCED)
-        if imbalanced_override is not None:
-            flag = imbalanced_override.strip().lower()
-            truthy, falsy = {"1", "true", "yes", "on"}, {"0", "false", "no", "off"}
-            if flag not in truthy | falsy:
-                # Silently reading a typo as "off" would turn a deliberately
-                # enabled run back into an ordinary sweep, and the results file
-                # looks the same either way.
-                raise ValueError(f"{ENV_FPM_BENCH_COLLECT_IMBALANCED}={imbalanced_override!r} is not a boolean")
-            self._bench_config.collect_imbalanced = flag in truthy
 
-        if (
-            self._bench_config.mode in {"decode", "agg"}
-            and getattr(vllm_config, "speculative_config", None) is not None
-        ):
-            raise ValueError(
-                "decode self-benchmarking does not yet support speculative "
-                "decoding because its CUDA graph key also depends on the "
-                "decode query length"
-            )
-
-        if (
-            self._bench_config.mode in {"decode", "agg"}
-            and getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) > 1
-        ):
-            raise ValueError(
-                "decode self-benchmarking does not yet support pipeline "
-                "parallelism: the steady-state step neither returns sampled "
-                "tokens through new_token_ids (required by non-last PP "
-                "stages) nor honors the pp_size decode cadence"
-            )
+        if contract.PHASE_DECODE in self._bench_phases:
+            if vllm_config.speculative_config is not None:
+                raise ValueError(
+                    "decode self-benchmarking does not yet support speculative "
+                    "decoding because its CUDA graph key also depends on the "
+                    "decode query length"
+                )
+            if parallel_config.pipeline_parallel_size > 1:
+                raise ValueError(
+                    "decode self-benchmarking does not yet support pipeline "
+                    "parallelism: the steady-state step neither returns sampled "
+                    "tokens through new_token_ids (required by non-last PP "
+                    "stages) nor honors the pp_size decode cadence"
+                )
 
         self._bench_gpu_decide(vllm_config)
 
-        compilation_config = getattr(vllm_config, "compilation_config", None)
-        cudagraph_mode = getattr(compilation_config, "cudagraph_mode", None)
-        self._bench_cudagraph_mode = getattr(cudagraph_mode, "name", None) or "NONE"
-        self._bench_cudagraph_capture_sizes = sorted(
-            {
-                int(size)
-                for size in (getattr(compilation_config, "cudagraph_capture_sizes", None) or [])
-                if int(size) > 0
-            }
-        )
-        self._bench_max_cudagraph_capture_size = int(
-            getattr(compilation_config, "max_cudagraph_capture_size", None)
-            or (self._bench_cudagraph_capture_sizes[-1] if self._bench_cudagraph_capture_sizes else 0)
-        )
-
-        mixed_mode = (
-            cudagraph_mode.mixed_mode()
-            if cudagraph_mode is not None and callable(getattr(cudagraph_mode, "mixed_mode", None))
-            else cudagraph_mode
-        )
-        decode_mode = (
-            cudagraph_mode.decode_mode()
-            if cudagraph_mode is not None and callable(getattr(cudagraph_mode, "decode_mode", None))
-            else cudagraph_mode
-        )
-        self._bench_prefill_cudagraph_mode = getattr(mixed_mode, "name", None) or "NONE"
-        self._bench_decode_cudagraph_mode = getattr(decode_mode, "name", None) or "NONE"
-        self._bench_prefill_capture_sizes = (
-            list(self._bench_cudagraph_capture_sizes) if self._bench_prefill_cudagraph_mode != "NONE" else []
-        )
-        self._bench_decode_capture_sizes = (
-            [size for size in self._bench_cudagraph_capture_sizes if size <= self.max_num_running_reqs]
-            if self._bench_decode_cudagraph_mode != "NONE"
-            else []
-        )
-
-        dp_rank = self._fpm_dp_rank
-        if dp_rank > 0:
-            base, ext = os.path.splitext(self._bench_config.output_path)
-            self._bench_config.output_path = f"{base}_dp{dp_rank}{ext}"
-
-        try:
-            os.unlink(self._bench_config.output_path)
-        except FileNotFoundError:
-            pass
-
-        self._bench_active = True
-        self._bench_phase = _BenchPhase.WARMUP
-        self._bench_grid: deque[BenchmarkPoint] = deque()
-        self._bench_current_point: BenchmarkPoint | None = None
-        self._bench_results: list[BenchmarkPointResult] = []
-        self._bench_iteration_groups: list[dict] = []
-        self._bench_skipped_points: list[SkippedBenchmarkPoint] = []
-        self._bench_missing_phases: list[str] = []
-        self._bench_current_fpms: list[dict] = []
-        self._bench_forward_index = 0
-        self._bench_warmup_evidence = []
-        self._bench_active_warmup = None
-        self._bench_eager_warmup = None
-        self._bench_active_req_ids: set[str] = set()
-        self._bench_seq = 0
-        self._bench_grid_built = False
-        self._bench_expected_points = 0
-        self._bench_drain_pending = False
-        self._bench_prefix_cache_cleared = False
-        self._bench_grid_error: str | None = None
-        self._bench_grid_digest: str | None = None
-        self._bench_local_capacity: _BenchmarkCapacityEnvelope | None = None
-        self._bench_negotiated_capacity: _BenchmarkCapacityEnvelope | None = None
-        self._bench_started_at: str | None = None
-        self._bench_completed_at: str | None = None
-        self._bench_start_monotonic: float | None = None
-        self._bench_deadline_monotonic: float | None = None
-        self._bench_elapsed_seconds: float | None = None
-        self._bench_feasible_max_decode_batch_size = 0
-        self._bench_sync_pending = False
-        self._bench_stop_requested = False
-        self._bench_stop_reason: str | None = None
-        self._bench_point_deadline = 0.0
-        # Steady-state decode measurement (see _bench_make_steady_step):
-        # how many extra production-shaped steps remain to dispatch for the
-        # current point, and how many FPMs the point must collect before it
-        # is saved (decode: admission + steady = 2; prefill: 1).
-        self._bench_extra_steps_left = 0
-        self._bench_expected_fpms = 1
-        self._bench_admission_kv_tokens = 0
-        self._bench_point_result_timeout_seconds = float(_BenchmarkSynchronizer.MAX_SYNC_TIMEOUT_SECONDS) * 0.8
-
-        parallel_config = vllm_config.parallel_config
+        self._bench_reset_state()
+        self._bench_phase = _BenchPhase.HOLD
         self._bench_dp_size = parallel_config.data_parallel_size
-        self._bench_run_id = uuid.uuid4().hex
         self._bench_gpu = (
             # Only an engine with data-parallel ranks runs dummy batches, whose records carry no step.
             bench_timing.IterationTracker(allow_dummy=self._bench_dp_size > 1)
             if self._bench_gpu_decision.enabled
             else None
         )
-        self._bench_gpu_invalid_noted = False
-        self._bench_gpu_group_invalid = False
-        self._bench_gpu_invalid_from_group = False
-        self._bench_gpu_wait = None
-        self._bench_gpu_flush_seq = 0
-        self._bench_gpu_flush_steps = {}
-        self._bench_gpu_wait_seconds = 0.0
-        # Before the synchronizer exists: a rank that fails here has opened no socket.
-        self._bench_gpu_refuse_unavailable()
-        if self._bench_dp_size > 1:
-            sync_port = int(os.environ.get(ENV_FPM_PORT, str(DEFAULT_FPM_PORT))) + self._bench_dp_size
-            if dp_rank == 0:
-                # Only rank 0 binds the port; the other ranks connect to it.
-                _warn_if_sync_port_ephemeral(sync_port)
-            self._bench_synchronizer = _BenchmarkSynchronizer(
-                dp_rank=dp_rank,
-                dp_size=self._bench_dp_size,
-                master_ip=parallel_config.data_parallel_master_ip,
-                port=sync_port,
-                timeout=_BenchmarkSynchronizer.MAX_SYNC_TIMEOUT_SECONDS,
-            )
-            if self._bench_synchronizer.run_id is not None:
-                self._bench_run_id = self._bench_synchronizer.run_id
-            logger.info(
-                "Attention-DP benchmark synchronization enabled: rank=%d size=%d port=%d",
-                dp_rank,
-                self._bench_dp_size,
-                sync_port,
-            )
 
         # Build block_hasher so benchmark requests work with prefix caching.
         if self.cache_config.enable_prefix_caching:
             caching_hash_fn = get_hash_fn_by_name(self.cache_config.prefix_caching_hash_algo)
             init_none_hash(caching_hash_fn)
-            # vLLM 0.33 hashes the drafter's lookahead tokens too. Earlier
-            # runtimes expose neither the config property nor the argument.
+            # vLLM 0.33 and later hash the drafter's lookahead tokens too.
             hash_lookahead = getattr(vllm_config, "num_hash_lookahead_tokens", 0)
             self._bench_block_hasher = get_request_block_hasher(
                 self._bench_hash_block_size,
@@ -1437,150 +1084,352 @@ class VllmBenchScheduler(AsyncScheduler):
         else:
             self._bench_block_hasher = None
 
-        # Vocabulary bound for synthetic token randomization (see
-        # _bench_synthetic_token_ids). Zero disables randomization and falls
-        # back to all-zero prompts.
-        self._bench_vocab_size = 0
-        model_config = getattr(vllm_config, "model_config", None)
-        get_vocab_size = getattr(model_config, "get_vocab_size", None)
-        if callable(get_vocab_size):
-            try:
-                self._bench_vocab_size = int(get_vocab_size())
-            except Exception:
-                logger.warning(
-                    "Could not determine vocab size; synthetic benchmark prompts fall back to all-zero tokens",
-                    exc_info=True,
-                )
-        if self._bench_vocab_size <= 1:
-            logger.warning(
-                "Synthetic benchmark prompts use all-zero tokens "
-                "(vocab_size=%d): MoE routing collapses on constant input and "
-                "biases measured latency",
-                self._bench_vocab_size,
-            )
-
-        # Engine provenance: one snapshot of what this engine was configured
-        # with. Worker-resolved facts are recorded later, out of process, by
-        # the launcher's one-shot worker probe in a sidecar next to the merged
-        # artifact; this block keeps its placeholders.
-        self._bench_engine = _bench_capture_engine(
-            vllm_config,
-            getattr(self, "kv_cache_config", None),
-            cudagraph_mode=self._bench_cudagraph_mode,
-            cudagraph_capture_sizes=self._bench_cudagraph_capture_sizes,
-            dp_rank=self._fpm_dp_rank,
-        )
-
+        try:
+            facts = self._bench_read_facts(vllm_config)
+        except Exception as error:
+            raise _BenchmarkFailure(rules.REASON_ENGINE_FACTS_UNREADABLE, f"{type(error).__name__}: {error}") from error
         logger.info(
-            "Benchmark mode enabled: %s (cudagraph_mode=%s, capture_sizes=%s)",
-            self._bench_config,
-            self._bench_cudagraph_mode,
-            self._bench_cudagraph_capture_sizes,
+            "Benchmark enabled: phases=%s strategy=%s skip_reason=%s content=%s graph=%s",
+            self._bench_phases,
+            self._bench_strategy,
+            self._bench_skip_reason,
+            self._bench_content_source,
+            self._bench_graph,
         )
         if self._bench_gpu is not None:
             logger.info("Benchmark timing source: vLLM's GPU iteration records; the host clock is recorded beside it")
         else:
             logger.info("Benchmark timing source: the host clock (%s)", self._bench_gpu_decision.reason)
 
-        # Started last so a config validation error above never leaves the
+        if self._bench_dp_size > 1:
+            self._bench_synchronizer = _BenchmarkSynchronizer(
+                dp_rank=self._fpm_dp_rank,
+                dp_size=self._bench_dp_size,
+                timeout=_BenchmarkSynchronizer.MAX_SYNC_TIMEOUT_SECONDS,
+                endpoint=self._bench_config.sync_endpoint,
+                run_id=self._bench_config.run_id,
+            )
+            logger.info(
+                "Attention-DP benchmark synchronization enabled: rank=%d size=%d endpoint=%s",
+                self._fpm_dp_rank,
+                self._bench_dp_size,
+                self._bench_config.sync_endpoint,
+            )
+
+        # Started last so an error above never leaves the
         # engine-core process with automatic gen2 collection disabled.
         import vllmbench_worker as _fpm_gc_policy
 
-        _fpm_gc_policy.start_gc_policy()
+        gc_config = self._bench_config.gc
+        _fpm_gc_policy.start_gc_policy(gc_config["policy"], gc_config["freeze_interval_seconds"])
+        return facts
 
-    # -- Grid generation ------------------------------------------------
+    def _bench_reset_state(self) -> None:
+        """The state machine before the first pass: nothing is planned, injected or measured."""
+        self._bench_grid: deque[BenchmarkPoint] = deque()
+        self._bench_expected_points = 0
+        self._bench_current_passes: list[tuple[dict, int | None]] = []
+        self._bench_warmup_evidence = []
+        self._bench_active_req_ids: set[str] = set()
+        self._bench_seq = 0
+        self._bench_drain_pending = False
+        self._bench_prefix_cache_cleared = False
+        # When the launcher released the run; the start of ``elapsed_seconds``.
+        self._bench_go_monotonic: float | None = None
+        self._bench_sync_pending = False
+        self._bench_stop_requested = False
+        self._bench_point_deadline = 0.0
+        # Steady-state decode measurement (see _bench_make_steady_step):
+        # how many extra production-shaped steps remain to dispatch for the
+        # current point, and how many passes the point must collect before it
+        # is saved (decode: admission + steady = 2; prefill: 1).
+        self._bench_extra_steps_left = 0
+        self._bench_expected_passes = 1
+        self._bench_admission_kv_tokens = 0
+        self._bench_point_result_timeout_seconds = float(_BenchmarkSynchronizer.MAX_SYNC_TIMEOUT_SECONDS) * 0.8
 
-    def _bench_grid_invariants_digest(self) -> str:
-        coordinator = getattr(getattr(self, "kv_cache_manager", None), "coordinator", None)
-        managers = getattr(coordinator, "single_type_managers", ())
-        manager_layout = []
-        for manager in managers:
-            manager_layout.append(
-                {
-                    "type": (f"{type(manager).__module__}.{type(manager).__qualname__}"),
-                    "block_size": getattr(manager, "block_size", None),
-                    "admission_cap": self._kvwarm_admission_cap(manager),
-                    "mamba_cache_mode": _kv_manager_mamba_cache_mode(manager),
-                    "num_prefill_checkpoint_blocks": _kv_manager_checkpoint_blocks(manager),
-                    "num_speculative_blocks": getattr(manager, "num_speculative_blocks", 0),
-                    "cross_attention": isinstance(manager, CrossAttentionManager),
-                }
+        self._kvwarm_plan = {}
+        self._kvwarm_meta: dict[str, Any] = {
+            "stages": [],
+            "points_real_kv": 0,
+            "points_fake_fallback": 0,
+            "points_gate_skipped": 0,
+        }
+        self._kvwarm_chain_ids: list = []
+        self._kvwarm_chain_prompts: dict = {}
+        self._kvwarm_borrowed_ids: set = set()
+        self._kvwarm_stage_batch = None
+        self._kvwarm_building = False
+        self._kvwarm_seq = 0
+        self._kvwarm_token_cache = {}
+        self._bench_gpu_flush_steps = {}
+
+    def _bench_read_facts(self, vllm_config: VllmConfig) -> dict[str, Any]:
+        """Read what this engine is, settle what depends on it, and return the payload of the ``facts`` report."""
+        request = self._bench_config.request
+        model_config = vllm_config.model_config
+        self._bench_graph = bench_engine.graph_block(vllm_config.compilation_config)
+        # Vocabulary bound of the synthetic token ids (see _bench_synthetic_token_ids).
+        self._bench_vocab_size = int(model_config.get_vocab_size())
+        if self._bench_vocab_size < 2:
+            raise ValueError(f"the model has a vocabulary of {self._bench_vocab_size} tokens")
+        has_expert_layers = rules.has_expert_layers(model_config.hf_config, model_config.hf_text_config)
+        has_state_layers = bool(self._kvwarm_state_layer_groups())
+        self._bench_strategy, self._bench_skip_reason = self._kvwarm_settle_strategy(has_expert_layers)
+        self._kvwarm_native = self._bench_strategy == bench_grid.STRATEGY_NATIVE
+        if self._bench_hybrid_live_state and self._bench_strategy != bench_grid.STRATEGY_SHARED:
+            # Only a request that borrows a chain copies its live state.
+            logger.info(
+                "KVWARM: the option recurrent_state = hybrid_live is unused (strategy %s)", self._bench_strategy
             )
-        benchmark_config = {
-            name: getattr(self._bench_config, name)
-            for name in self._bench_config.__dataclass_fields__
-            if name != "output_path"
-        }
-        scheduler_config = getattr(self, "scheduler_config", None)
-        payload = {
-            "benchmark_config": benchmark_config,
-            "measurement_protocol": self._bench_measurement_protocol(),
-            "block_size": self.block_size,
-            "hash_block_size": self._bench_hash_block_size,
-            "num_hash_lookahead_tokens": getattr(self, "num_hash_lookahead_tokens", 0),
-            "cache_block_size": getattr(self.cache_config, "block_size", None),
-            "enable_prefix_caching": getattr(self.cache_config, "enable_prefix_caching", True),
-            "num_lookahead_tokens": getattr(self, "num_lookahead_tokens", 0),
-            "long_prefill_token_threshold": getattr(scheduler_config, "long_prefill_token_threshold", 0),
-            "need_mamba_block_aligned_split": getattr(self, "need_mamba_block_aligned_split", False),
-            "prefill_real_seed": self._bench_realseed_on(),
-            "use_eagle": getattr(getattr(self, "kv_cache_manager", None), "use_eagle", False),
-            "uses_per_group_cache_lookup": self._bench_uses_per_group_cache_lookup(),
-            "manager_layout": manager_layout,
-            "prefill_cudagraph_mode": self._bench_prefill_cudagraph_mode,
-            "decode_cudagraph_mode": self._bench_decode_cudagraph_mode,
-            "prefill_capture_sizes": self._bench_prefill_capture_sizes,
-            # ``_bench_decode_capture_sizes`` is filtered by
-            # ``max_num_running_reqs`` — a negotiable capacity value that may
-            # legitimately differ across ranks — so hash the unfiltered
-            # configuration and re-filter after negotiation.
-            "decode_capture_sizes": (
-                list(self._bench_cudagraph_capture_sizes) if self._bench_decode_cudagraph_mode != "NONE" else []
+            self._bench_hybrid_live_state = False
+        self._bench_real_prefix = (
+            rules.prefill_prefix(request, has_state_layers=has_state_layers) == contract.STATE_REAL
+        )
+        self._bench_content_source = rules.content_source(
+            request, has_expert_layers=has_expert_layers, strategy=self._bench_strategy
+        )
+        recurrent_state = (
+            rules.STATE_RANDOM
+            if self._bench_random_kda
+            else rules.STATE_HYBRID_LIVE
+            if self._bench_hybrid_live_state
+            else rules.STATE_NATIVE
+        )
+        return {
+            "limits": {
+                "max_model_len": int(self.max_model_len),
+                "max_num_scheduled_tokens": int(self.max_num_scheduled_tokens),
+                "max_num_running_reqs": int(self.max_num_running_reqs),
+                "num_gpu_blocks": int(self.cache_config.num_gpu_blocks),
+            },
+            "block_tokens": int(self.block_size),
+            "vocab_size": self._bench_vocab_size,
+            "engine": bench_engine.snapshot(
+                vllm_config,
+                self.kv_cache_manager.kv_cache_config,
+                graph=self._bench_graph,
+                recurrent_state=bench_engine.recurrent_state_block(recurrent_state),
+                has_expert_layers=has_expert_layers,
+                has_state_layers=has_state_layers,
             ),
+            "timing": self._bench_timing_report(),
         }
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-        return hashlib.sha256(encoded).hexdigest()
 
-    def _bench_make_local_capacity(self) -> _BenchmarkCapacityEnvelope:
+    def _bench_timing_report(self) -> dict[str, Any]:
+        return {"enabled": self._bench_gpu_decision.enabled, "reason": self._bench_gpu_decision.reason}
+
+    def _bench_report(self, kind: str, payload: dict[str, Any]) -> None:
+        assert self._bench_reports is not None
+        self._bench_reports.write(kind, payload)
+
+    @contextlib.contextmanager
+    def _bench_peer_exchange(self) -> Iterator[None]:
+        """Around every call of the synchronizer: what it raises is about the group and not about this rank."""
+        try:
+            yield
+        except Exception:
+            self._bench_peer_failed = True
+            raise
+
+    # -- The plan and the hold -------------------------------------------
+
+    def _bench_hit_unit(self) -> int:
+        """The unit of a hit in vLLM's prefix cache, in tokens, as vLLM's coordinator settled it.
+
+        It is the hash block for a layout with one KV group, and where vLLM also finds hits that end inside a block
+        of a group. Any other layout with several groups (DeepSeek-V4) hits whole scheduler blocks only, and its
+        hash block is much smaller.
+        """
+        managers = self.kv_cache_manager.coordinator.single_type_managers
+        return int(managers[0].cache_hit_alignment_tokens if managers else self.block_size)
+
+    def _bench_planning_blocks(self) -> dict[str, Any]:
+        """What this engine gives to the planning of the points (``vllmbench_grid.PLANNING_KEYS``)."""
         available_blocks = self._bench_available_blocks()
-        watermark_blocks = max(
-            0,
-            int(getattr(getattr(self, "kv_cache_manager", None), "watermark_blocks", 0)),
-        )
+        proof_tokens = self._bench_prefix_proof_tokens()
+        graph = self._bench_graph
+        return {
+            "limits": {
+                "max_model_len": int(self.max_model_len),
+                "max_num_scheduled_tokens": int(self.max_num_scheduled_tokens),
+                "max_num_running_reqs": int(self.max_num_running_reqs),
+                "usable_blocks_without_watermark": available_blocks,
+                "usable_blocks_with_watermark": max(0, available_blocks - self.kv_cache_manager.watermark_blocks),
+            },
+            "cache": {
+                "block_tokens": int(self.block_size),
+                "hash_block_tokens": self._bench_hit_unit(),
+                "cache_block_tokens": int(self.cache_config.block_size),
+                "prefix_caching": bool(self.cache_config.enable_prefix_caching),
+                "lookahead_tokens": int(self.num_lookahead_tokens),
+                "prefix_proof_tokens": proof_tokens,
+                # Cached single-token admissions are padded even without EAGLE hashes.
+                "minimum_tail_tokens": max(proof_tokens, 1 if self.num_spec_tokens > 0 else 0),
+                "long_prefill_token_threshold": int(self.scheduler_config.long_prefill_token_threshold),
+                "block_aligned_split": bool(self.need_mamba_block_aligned_split),
+                "managers": [
+                    self._bench_manager_block(manager)
+                    for manager in self.kv_cache_manager.coordinator.single_type_managers
+                ],
+            },
+            "graphs": {
+                "prefill_mode": graph["prefill_mode"],
+                "decode_mode": graph["decode_mode"],
+                "prefill_sizes": list(graph["prefill_capture_sizes"]),
+                "decode_sizes": list(graph["decode_capture_sizes"]),
+            },
+            "splits": None,
+            "warmup": {"strategy": self._bench_strategy, "skip_reason": self._bench_skip_reason},
+        }
+
+    def _bench_manager_block(self, manager: Any) -> dict[str, Any]:
+        """What the block arithmetic of the grid needs of one KV-cache manager."""
+        block_size = getattr(manager, "block_size", None)
+        speculative_blocks = getattr(manager, "num_speculative_blocks", 0)
+        state_role = None
+        if self._kvwarm_random_state_manager(manager):
+            state_role = bench_grid.STATE_ROLE_RANDOM
+        elif self._kvwarm_live_state_manager(manager):
+            state_role = bench_grid.STATE_ROLE_HYBRID_LIVE
+        return {
+            "type": type(manager).__name__,
+            "block_tokens": block_size if isinstance(block_size, int) and block_size > 0 else None,
+            "cross_attention": isinstance(manager, CrossAttentionManager),
+            "admission_cap": self._kvwarm_admission_cap(manager),
+            "ring_blocks": (
+                self._kvwarm_ring_blocks(manager) if self._kvwarm_circular_table_manager(manager) else None
+            ),
+            "mamba_mode": _kv_manager_mamba_cache_mode(manager),
+            "checkpoint_blocks": _kv_manager_checkpoint_blocks(manager),
+            "speculative_blocks": speculative_blocks if isinstance(speculative_blocks, int) else 0,
+            "state_role": state_role,
+        }
+
+    def _bench_make_local_capacity(self, planning: Mapping[str, Any]) -> _BenchmarkCapacityEnvelope:
+        """The limits of this rank, and a digest of everything else its plan is made from."""
+        inputs = bench_grid.grid_inputs(self._bench_config.request, planning)
+        invariants = {key: inputs[key] for key in ("cache", "graphs", "warmup", "workload")}
+        encoded = json.dumps(invariants, sort_keys=True, separators=(",", ":")).encode()
         return _BenchmarkCapacityEnvelope(
-            max_model_len=int(self.max_model_len),
-            max_num_scheduled_tokens=int(self.max_num_scheduled_tokens),
-            max_num_running_reqs=int(self.max_num_running_reqs),
-            usable_blocks_without_watermark=available_blocks,
-            usable_blocks_with_watermark=max(0, available_blocks - watermark_blocks),
-            grid_invariants_digest=self._bench_grid_invariants_digest(),
-            # Resolve eligibility (and the seeding dataset) here, before the
-            # grid digest is negotiated, so a host-local failure demotes the
-            # whole group instead of forking one rank onto a different plan.
-            # The probe's cost is why the capacity phase waits on its own
-            # budget (``_BenchmarkSynchronizer.CAPACITY_TIMEOUT_SECONDS``).
-            kvwarm_eligible=(self._bench_config.mode in ("decode", "agg") and self._kvwarm_warm_eligible()),
-            # The requested timing source is part of the digest above; what this rank's vLLM and engine config
-            # made of it is not. A group whose ranks differ in it runs on the host clock
-            # (``_bench_gpu_follow_group``), or is refused by name when it requires GPU timing.
-            gpu_timing_enabled=bool(getattr(self._bench_gpu_decision, "enabled", False)),
+            **planning["limits"],
+            grid_invariants_digest=hashlib.sha256(encoded).hexdigest(),
+            # What this rank's vLLM and engine config made of the requested clock. A group whose ranks differ in
+            # it runs on the host clock, or fails when the run requires GPU timing (``_bench_gpu_follow_group``).
+            gpu_timing_enabled=self._bench_gpu_decision.enabled,
         )
 
-    def _bench_capacity_limit(self, name: str) -> int:
-        capacity = getattr(self, "_bench_negotiated_capacity", None)
-        if capacity is not None:
-            return int(getattr(capacity, name))
-        return int(getattr(self, name))
+    def _bench_runs_whole(self, new_tokens: int, cached_tokens: int) -> bool:
+        """Whether vLLM runs a waiting request of a hybrid layout in one step, by its own split rule.
 
-    def _bench_grid_usable_blocks(self, batch_size: int, *, reserve_watermark: bool = False) -> int:
-        capacity = getattr(self, "_bench_negotiated_capacity", None)
-        if capacity is None:
-            return self._bench_usable_blocks(batch_size, reserve_watermark=reserve_watermark)
-        if reserve_watermark or batch_size > 1:
-            return capacity.usable_blocks_with_watermark
-        return capacity.usable_blocks_without_watermark
+        A copied block-only rule misses finer KDA prefix checkpoints (e.g. a 192-token prompt with a 128-token
+        prefix-match unit runs 128+64), so the installed engine is asked. Only lengths are read there: no prompt
+        is made for every candidate, including million-token contexts.
+        """
+        tokens = new_tokens + cached_tokens
+        request = cast(
+            Request,
+            SimpleNamespace(
+                num_computed_tokens=0, num_prompt_tokens=tokens, num_tokens=tokens, shared_prefix_boundary=0
+            ),
+        )
+        scheduled = self._mamba_block_aligned_split(request, new_tokens, num_new_local_computed_tokens=cached_tokens)
+        return scheduled == new_tokens
 
-    def _bench_eager_warmup_points(self) -> list[BenchmarkPoint]:
+    def _bench_plan_points(self, planning: dict[str, Any]) -> bench_grid.Plan:
+        """Plan the points from the limits of the group. For a hybrid layout ``splits`` is filled in first."""
+        request = self._bench_config.request
+        if planning["cache"]["block_aligned_split"]:
+            recorder = bench_grid.SplitRecorder(self._bench_runs_whole)
+            bench_grid.plan(bench_grid.grid_inputs(request, planning), splits=recorder)
+            planning["splits"] = recorder.record()
+        return bench_grid.plan(bench_grid.grid_inputs(request, planning))
+
+    def _bench_build_grid(self) -> None:
+        """Agree on the capacity, plan the points, prove the texts of the prompts and report the plan."""
+        planning = self._bench_planning_blocks()
+        try:
+            local_capacity = self._bench_make_local_capacity(planning)
+        except ValueError as error:
+            raise _BenchmarkFailure(contract.REASON_REJECTED, str(error)) from error
+        common_capacity = local_capacity
+        if self._bench_synchronizer is not None:
+            with self._bench_peer_exchange():
+                common_capacity = self._bench_synchronizer.negotiate_capacity(local_capacity)
+        self._bench_gpu_follow_group(common_capacity)
+        logger.info(
+            "Benchmark capacity: rank=%d local=%s common=%s",
+            self._fpm_dp_rank,
+            asdict(local_capacity),
+            asdict(common_capacity),
+        )
+        planning["limits"] = {name: getattr(common_capacity, name) for name in planning["limits"]}
+        try:
+            plan = self._bench_plan_points(planning)
+        except ValueError as error:
+            raise _BenchmarkFailure(contract.REASON_REJECTED, str(error)) from error
+        for fallback in plan.fallbacks:
+            logger.warning("KVWARM: a stage does not fit the pool, its points get no real KV: %s", fallback)
+        for excluded in plan.excluded:
+            logger.warning("Benchmark points left out: %s", excluded)
+        for phase in plan.missing_phases:
+            logger.warning("Benchmark %s phase has no points", phase)
+        self._bench_take_plan(plan)
+        dataset = self._bench_prove_content(plan)
+        self._bench_report(
+            "plan",
+            {
+                "planning": planning,
+                "digest": plan.digest,
+                "expected_points": len(plan.points),
+                "dataset": dataset,
+                "timing": self._bench_timing_report(),
+            },
+        )
+        logger.info("Benchmark grid: %d points, digest %s; waiting for the launcher", len(plan.points), plan.digest)
+
+    def _bench_take_plan(self, plan: bench_grid.Plan) -> None:
+        """Set the queue of executions and the warm-up depth of each from a plan."""
+        self._bench_plan = plan
+        self._bench_cache = plan.inputs["cache"]
+        self._bench_max_model_len = plan.inputs["limits"]["max_model_len"]
+        self._bench_repeats = plan.inputs["workload"]["decode_repeats"]
+        self._bench_expected_points = len(plan.points)
+        points = [BenchmarkPoint.from_dict(planned) for planned in plan.points]
+        prefill = [point for point in points if point.point_type == contract.PHASE_PREFILL]
+        decode = [point for point in points if point.point_type == contract.PHASE_DECODE]
+        replicas = self._bench_eager_warmup_points(prefill, decode)
+        if replicas:
+            logger.info(
+                "Benchmark grid: prepending %d eager-shape warmup point(s); their results are discarded",
+                len(replicas),
+            )
+
+        def covered(point: BenchmarkPoint) -> bool:
+            return plan.covers(point.batch_size, point.total_kv_read_tokens)
+
+        # _bench_pop_next() treats a type mismatch at the queue front as
+        # "phase complete", so the replicas of a phase stay with its points.
+        self._bench_grid = deque([point for point in replicas if point.point_type == contract.PHASE_PREFILL] + prefill)
+        # The warmed decode points come first in the plan: fake injection fills the whole pool and evicts the
+        # chains' cached blocks. The replicas keep to that.
+        decode_replicas = [point for point in replicas if point.point_type == contract.PHASE_DECODE]
+        for real in (True, False):
+            self._bench_grid.extend(point for point in decode_replicas if covered(point) is real)
+            self._bench_grid.extend(point for point in decode if covered(point) is real)
+        # A copy: a stage that fails sets its depth to 0. A native stage serves one execution, so its key holds
+        # the id of the point; the replicas have ids of their own.
+        self._kvwarm_plan = {}
+        if self._bench_strategy != bench_grid.STRATEGY_NONE:
+            self._kvwarm_plan = {
+                self._kvwarm_plan_key(point): plan.depth(point.batch_size, point.total_kv_read_tokens)
+                for point in self._bench_grid
+                if point.point_type == contract.PHASE_DECODE
+            }
+
+    def _bench_eager_warmup_points(
+        self, prefill: Sequence[BenchmarkPoint], decode: Sequence[BenchmarkPoint]
+    ) -> list[BenchmarkPoint]:
         """One discarded replica per eager shape, executed before the sweep.
 
         Captured shapes are executed during cudagraph capture at startup, so
@@ -1593,755 +1442,124 @@ class VllmBenchScheduler(AsyncScheduler):
         the shape driver: token count for prefill, batch size for decode -
         puts eager and captured points on the same footing. Replicas run
         through the normal injection/lockstep/validation path on every rank
-        (grids stay identical by construction) and are dropped at save time.
+        and are dropped at save time. They are no part of the plan: their ids
+        follow those of the points, which are 1..N in the order of the run.
         """
+        graph = rules.cut_decode_sizes(self._bench_graph, self._bench_plan.inputs["limits"]["max_num_running_reqs"])
+        if self._bench_strategy != bench_grid.STRATEGY_NONE:
+            # The plan runs the largest points first. The replicas go the other way, from the smallest context.
+            decode = sorted(decode, key=lambda point: (point.batch_size, point.total_kv_read_tokens))
         seen: set[tuple[str, int]] = set()
         replicas: list[BenchmarkPoint] = []
-        for point in self._bench_grid:
-            if point.expected_capture_size is not None:
+        for point in (*prefill, *decode):
+            if rules.expected_graph(asdict(point), graph)["expected_capture_size"] is not None:
                 continue
             key = (
                 point.point_type,
-                point.total_prefill_tokens if point.point_type == "prefill" else point.batch_size,
+                point.total_prefill_tokens if point.point_type == contract.PHASE_PREFILL else point.batch_size,
             )
             if key in seen:
                 continue
             seen.add(key)
-            replicas.append(replace(point, sample_reasons=[EAGER_WARMUP_REASON]))
+            benchmark_id = self._bench_expected_points + len(replicas) + 1
+            replicas.append(replace(point, benchmark_id=benchmark_id, sample_reasons=[EAGER_WARMUP_REASON]))
         return replicas
 
-    def _bench_build_grid(self) -> None:
-        """Generate the sweep grid once scheduler limits are known."""
-        if self._bench_grid_built:
-            return
+    def _bench_prove_content(self, plan: bench_grid.Plan) -> dict[str, Any] | None:
+        """Prove that every prompt of the run can be built; the record of the dataset, or None without one.
 
-        local_capacity = self._bench_make_local_capacity()
-        self._bench_local_capacity = local_capacity
-        synchronizer = getattr(self, "_bench_synchronizer", None)
-        if synchronizer is not None:
-            common_capacity = synchronizer.negotiate_capacity(
-                local_capacity,
-                require_gpu_timing=(
-                    getattr(self._bench_gpu_decision, "requested", None) == bench_timing.TIMING_SOURCE_CUDA_EVENT
-                ),
-            )
-        else:
-            common_capacity = local_capacity
-        self._bench_negotiated_capacity = common_capacity
-        self._bench_gpu_follow_group(common_capacity)
-        logger.info(
-            "Benchmark capacity: rank=%d local=%s common=%s",
-            getattr(self, "_fpm_dp_rank", 0),
-            asdict(local_capacity),
-            asdict(common_capacity),
-        )
-        # The activation-time filter used the local request limit; re-filter
-        # with the negotiated one so every rank builds the decode grid from
-        # the same capture list.
-        self._bench_decode_capture_sizes = [
-            size for size in self._bench_decode_capture_sizes if size <= common_capacity.max_num_running_reqs
-        ]
-
-        self._bench_grid_built = True
-        mode = self._bench_config.mode
-        explicit_points = self._bench_explicit_points
-        if explicit_points is not None:
-            self._bench_build_explicit_grid(explicit_points)
-        else:
-            if mode in ("prefill", "agg"):
-                points_before = len(self._bench_grid)
-                self._bench_generate_prefill_grid()
-                if len(self._bench_grid) == points_before:
-                    self._bench_missing_phases.append("prefill")
-                    logger.warning("Benchmark prefill phase generated no points")
-            if mode in ("decode", "agg"):
-                points_before = len(self._bench_grid)
-                self._bench_generate_decode_grid()
-                if len(self._bench_grid) == points_before:
-                    self._bench_missing_phases.append("decode")
-                    logger.warning("Benchmark decode phase generated no points")
-        warmup_points = self._bench_eager_warmup_points()
-        if warmup_points:
-            # _bench_pop_next() treats a type mismatch at the queue front as
-            # "phase complete", so each warmup block must stay contiguous
-            # with its phase's real block; mixed-type warmups prepended as a
-            # single run would end PREFILL_SWEEP at the first decode warmup
-            # and DECODE_SWEEP at the first real prefill point.
-            warmup = {
-                point_type: [point for point in warmup_points if point.point_type == point_type]
-                for point_type in ("prefill", "decode")
-            }
-            real = {
-                point_type: [point for point in self._bench_grid if point.point_type == point_type]
-                for point_type in ("prefill", "decode")
-            }
-            self._bench_grid = deque(warmup["prefill"] + real["prefill"] + warmup["decode"] + real["decode"])
-            logger.info(
-                "Benchmark grid: prepending %d eager-shape warmup point(s); their results are discarded",
-                len(warmup_points),
-            )
-        self._bench_expected_points = len(self._bench_grid) - len(warmup_points)
-        # Native plans need a distinct key for every execution, including eager
-        # replicas and duplicate coordinates. These temporary IDs are translated
-        # to the public IDs after warm-up planning finalizes execution order.
-        for execution_id, point in enumerate(self._bench_grid, start=1):
-            point.benchmark_id = execution_id
-        # Finalize execution order BEFORE public numbering: IDs follow execution
-        # order, so a soft-timeout artifact holds the contiguous prefix 1..k
-        # the native-artifact contract requires, and the grid digest covers
-        # the order every rank will actually run.
-        self._kvwarm_prepare(mode)
-        # Published results must carry contiguous benchmark IDs starting at 1
-        # (the native-artifact contract), so real points are numbered first;
-        # discarded warmup replicas take IDs after the real range. counter_id
-        # stamping uses point.benchmark_id directly, so execution order and
-        # ID order are independent.
-        real_id = 0
-        warmup_id = self._bench_expected_points
-        public_ids = {}
-        for point in self._bench_grid:
-            execution_id = point.benchmark_id
-            if EAGER_WARMUP_REASON in point.sample_reasons:
-                warmup_id += 1
-                point.benchmark_id = warmup_id
-            else:
-                real_id += 1
-                point.benchmark_id = real_id
-            public_ids[execution_id] = point.benchmark_id
-        if self._kvwarm_native and getattr(self, "_kvwarm_plan", None):
-            # Rebase from the old dictionary in one pass: updating it in place
-            # could overwrite another execution's key during the permutation.
-            # Attention-DP removes uncovered points from the grid
-            # (``_kvwarm_prepare``): drop their plan entries and keep their
-            # capacity fallbacks without a public ID.
-            self._kvwarm_plan = {
-                (public_ids[execution_id], batch, kv_tokens): depth
-                for (execution_id, batch, kv_tokens), depth in self._kvwarm_plan.items()
-                if execution_id in public_ids
-            }
-            for fallback in self._kvwarm_meta.get("capacity_fallbacks", []):
-                fallback["benchmark_id"] = public_ids.get(fallback["benchmark_id"])
-        grid_payload = json.dumps(
-            [asdict(point) for point in self._bench_grid],
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-        self._bench_grid_digest = hashlib.sha256(grid_payload).hexdigest()
-        if synchronizer is not None:
-            synchronizer.synchronize_grid(
-                grid_digest=self._bench_grid_digest,
-                expected_points=self._bench_expected_points,
-                missing_phases=self._bench_missing_phases,
-            )
-        logger.info("Benchmark grid: %d points (%s mode)", len(self._bench_grid), mode)
-
-    def _bench_build_explicit_grid(self, points: BenchmarkPoints, *, generated: bool = False) -> None:
-        """Materialize a manifest into grid points.
-
-        ``generated`` marks a manifest this class planned itself rather than one
-        the operator wrote. The distinction is not cosmetic: an explicit point
-        is a request, so an infeasible one is an error and a failure at run time
-        aborts, whereas a planned point is this code's own guess at what the
-        scheduler will accept. The planner does not model every scheduler limit,
-        so it can emit a point this scheduler rejects -- and with no user
-        manifest that would stop engine startup on a run the ordinary generated
-        grid would have completed by skipping the same point.
+        Loads the texts from the file the launcher resolved, builds the tokenizer, then counts tokens until the
+        pool is shown to hold the longest prompt and the deepest chain any stage may ask for. A chain draws each
+        conversation at most once (``_kvwarm_chain_token_ids``), so the pool must hold that many tokens. The count
+        stops as soon as the bound is reached. Texts and tokenizer stay cached for the prompts
+        (``_kvwarm_release_heavy_state`` drops them afterwards).
         """
-        mode = self._bench_config.mode
-        if mode in ("prefill", "agg"):
-            prefill_points = list(enumerate(points.prefill))
-            if not self._bench_config.collect_imbalanced:
-                kept = [
-                    (index, candidate)
-                    for index, candidate in prefill_points
-                    if not _bench_point_is_imbalanced(candidate)
-                ]
-                skipped = len(prefill_points) - len(kept)
-                if skipped:
-                    # Say what was dropped. A manifest that silently measures
-                    # half its points reads as a complete run in the results
-                    # file, and the missing coordinates only surface much later
-                    # as unexplained holes in the fit.
-                    logger.info(
-                        "benchmark: skipping %d/%d imbalanced prefill points "
-                        "(enable with --benchmark-collect-imbalanced or %s=1)",
-                        skipped,
-                        len(prefill_points),
-                        ENV_FPM_BENCH_COLLECT_IMBALANCED,
-                    )
-                prefill_points = kept
-            materialized = [
-                self._bench_materialize_prefill_candidate(candidate, f"prefill[{index}]", generated=generated)
-                for index, candidate in prefill_points
-            ]
-            dropped = sum(1 for point in materialized if point is None)
-            if dropped:
-                # Only reachable on a planned manifest; an explicit one raises.
-                logger.warning(
-                    "benchmark: %d/%d planned prefill points are infeasible for this scheduler and were skipped",
-                    dropped,
-                    len(materialized),
-                )
-            self._bench_grid.extend(point for point in materialized if point is not None)
-        if mode in ("decode", "agg"):
-            self._bench_feasible_max_decode_batch_size = self._bench_decode_feasible_max_batch_size()
-            decode_points = [
-                self._bench_materialize_decode_candidate(candidate, f"decode[{index}]", generated=generated)
-                for index, candidate in enumerate(points.decode)
-            ]
-            self._bench_grid.extend(point for point in decode_points if point is not None)
-
-    def _bench_materialize_prefill_candidate(
-        self, candidate: PrefillPointCandidate, path: str, *, generated: bool = False
-    ) -> BenchmarkPoint | None:
-        if candidate.total_kv_read_tokens > 0 and not self.cache_config.enable_prefix_caching:
-            raise ValueError(f"{path}: total_kv_read_tokens requires prefix caching")
-        if not self._bench_prefill_point_feasible(
-            candidate.total_prefill_tokens,
-            candidate.batch_size,
-            candidate.total_kv_read_tokens,
-            candidate.partition.model_dump() if candidate.partition is not None else None,
-            candidate.rows,
-        ):
-            if generated:
-                return None
-            self._bench_raise_explicit_infeasible(path, candidate)
-
-        capture_size, padding_tokens, reasons = self._bench_cudagraph_metadata(
-            candidate.total_prefill_tokens,
-            self._bench_prefill_capture_sizes,
-            self._bench_capacity_limit("max_num_scheduled_tokens"),
+        if self._bench_content_source != contract.CONTENT_DATASET_TEXT:
+            return None
+        config = self._bench_config
+        if config.dataset is None:
+            problem = config.dataset_problem or {
+                "reason": contract.REASON_DATASET_UNAVAILABLE,
+                "text": "the prompts are built from dataset text, and the launcher resolved no dataset",
+            }
+            raise _BenchmarkFailure(problem["reason"], problem["text"])
+        t0 = time.monotonic()
+        loaded, texts = content.load_dataset(
+            config.dataset["path"], config.dataset["sha256"], None, hf_home=None, temp_root=None, fetch=_no_fetch
         )
-        return BenchmarkPoint(
-            point_type="prefill",
-            total_prefill_tokens=candidate.total_prefill_tokens,
-            total_kv_read_tokens=candidate.total_kv_read_tokens,
-            batch_size=candidate.batch_size,
-            expected_cudagraph_mode=(self._bench_prefill_cudagraph_mode if capture_size is not None else "NONE"),
-            expected_capture_size=capture_size,
-            padding_tokens=padding_tokens,
-            partition=(candidate.partition.model_dump() if candidate.partition is not None else None),
-            rows=candidate.rows,
-            sample_reasons=[_bench_origin_reason(generated), *reasons],
-        )
-
-    def _bench_materialize_decode_candidate(
-        self, candidate: DecodePointCandidate, path: str, *, generated: bool = False
-    ) -> BenchmarkPoint | None:
-        if candidate.batch_size > self._bench_feasible_max_decode_batch_size or not self._bench_decode_point_feasible(
-            candidate.batch_size, candidate.total_kv_read_tokens
-        ):
-            if generated:
-                return None
-            self._bench_raise_explicit_infeasible(path, candidate)
-
-        capture_size, padding_tokens, reasons = self._bench_cudagraph_metadata(
-            candidate.batch_size,
-            self._bench_decode_capture_sizes,
-            self._bench_feasible_max_decode_batch_size,
-        )
-        return BenchmarkPoint(
-            point_type="decode",
-            total_kv_read_tokens=candidate.total_kv_read_tokens,
-            batch_size=candidate.batch_size,
-            expected_cudagraph_mode=(self._bench_decode_cudagraph_mode if capture_size is not None else "NONE"),
-            expected_capture_size=capture_size,
-            padding_tokens=padding_tokens,
-            sample_reasons=[_bench_origin_reason(generated), *reasons],
-        )
-
-    def _bench_raise_explicit_infeasible(
-        self,
-        path: str,
-        candidate: PrefillPointCandidate | DecodePointCandidate,
-    ) -> None:
-        limits = {
-            "max_num_scheduled_tokens": self.max_num_scheduled_tokens,
-            "max_num_running_reqs": self.max_num_running_reqs,
-            "max_model_len": self.max_model_len,
-            "available_kv_blocks": self._bench_available_blocks(),
-        }
-        raise ValueError(
-            f"{path}: explicit benchmark point is infeasible: point={candidate.model_dump()} limits={limits}"
-        )
-
-    def _bench_generate_prefill_grid(self) -> None:
-        max_tokens = self._bench_capacity_limit("max_num_scheduled_tokens")
-        if max_tokens < 1:
-            logger.warning(
-                "max_num_scheduled_tokens=%d too small, skipping prefill grid",
-                max_tokens,
-            )
-            return
-
-        new_token_candidates = _cudagraph_axis_points(
-            self._bench_prefill_capture_sizes,
-            max_tokens,
-        )
-        if getattr(self, "need_mamba_block_aligned_split", False):
-            # Hybrid align mode splits any chunk that crosses a cache-block boundary at
-            # that boundary, so a point whose per-request new-token count is above one
-            # block and not block-aligned can never run as planned and fails the
-            # feasibility check below. The cudagraph axis (powers of two) has no such
-            # values, which leaves small-batch prefill with more than one block of new
-            # tokens uncollected -- exactly the steps a served long prompt produces
-            # (block-multiple chunks). Add block-multiple totals so those shapes are
-            # candidates; the configured sample limit applies to the combined axis.
-            new_token_candidates = self._bench_block_aligned_prefill_axis(new_token_candidates, max_tokens)
-        total_prefill_tokens = _limit_cudagraph_axis(
-            new_token_candidates,
-            self._bench_prefill_capture_sizes,
-            self._bench_config.prefill_max_new_token_samples,
-        )
-        prefill_points: list[BenchmarkPoint] = []
-        for total_tokens in total_prefill_tokens:
-            for batch_size in self._bench_prefill_batch_sizes(total_tokens):
-                for total_kv_read_tokens in self._bench_prefill_kv_read_points(total_tokens, batch_size):
-                    if not self._bench_prefill_point_feasible(total_tokens, batch_size, total_kv_read_tokens):
-                        continue
-                    (
-                        capture_size,
-                        padding_tokens,
-                        sample_reasons,
-                    ) = self._bench_cudagraph_metadata(
-                        total_tokens,
-                        self._bench_prefill_capture_sizes,
-                        max_tokens,
-                    )
-                    prefill_points.append(
-                        BenchmarkPoint(
-                            point_type="prefill",
-                            total_prefill_tokens=total_tokens,
-                            total_kv_read_tokens=total_kv_read_tokens,
-                            batch_size=batch_size,
-                            expected_cudagraph_mode=(
-                                self._bench_prefill_cudagraph_mode if capture_size is not None else "NONE"
-                            ),
-                            expected_capture_size=capture_size,
-                            padding_tokens=padding_tokens,
-                            sample_reasons=sample_reasons,
-                        )
-                    )
-
-        # Generate axes in their natural ascending order, then reverse only the
-        # prefill phase so larger workload coordinates run first.  Keep
-        # decode ordering and the aggregate prefill-before-decode boundary intact.
-        self._bench_grid.extend(reversed(prefill_points))
-
-    def _bench_block_aligned_prefill_axis(self, axis: Sequence[int], max_tokens: int) -> list[int]:
-        """Union of ``axis`` with the whole-block totals ``k * block_size`` (k >= 2)
-        that fit ``max_tokens``: per-request chunks of whole cache blocks are the only
-        multi-block chunks a hybrid align-mode scheduler runs unsplit, and every
-        small-batch multiple of the block size is itself such a total.
-        """
-        block_size = int(getattr(getattr(self, "cache_config", None), "block_size", 0) or self.block_size or 0)
-        if block_size <= 0:
-            return list(axis)
-        totals = set(int(t) for t in axis)
-        totals.update(range(2 * block_size, int(max_tokens) + 1, block_size))
-        return sorted(totals)
-
-    def _bench_prefill_batch_sizes(self, total_tokens: int) -> list[int]:
-        """Return the smallest configured presets from the legal batch axis."""
-        upper_bound = min(
-            total_tokens,
-            self._bench_capacity_limit("max_num_running_reqs"),
-            self._bench_capacity_limit("max_num_scheduled_tokens"),
-        )
-        legal_batches = [
-            batch_size
-            for batch_size in range(1, upper_bound + 1)
-            if self._bench_prefill_point_feasible(total_tokens, batch_size, 0)
-        ]
-        if not legal_batches:
-            return []
-
-        legal_set = set(legal_batches)
-        max_batch = legal_batches[-1]
-        presets = [value for value in _powers_of_two_up_to(max_batch) if value in legal_set]
-        presets.append(max_batch)
-        return sorted(set(presets))[: self._bench_config.prefix_max_batch_size_samples]
-
-    @staticmethod
-    def _bench_cudagraph_metadata(
-        num_tokens: int,
-        capture_sizes: Sequence[int],
-        axis_limit: int,
-    ) -> tuple[int | None, int | None, list[str]]:
-        captures = sorted({int(size) for size in capture_sizes if int(size) > 0})
-        capture_size = next((size for size in captures if size >= num_tokens), None)
-        reasons: list[str] = []
-        if num_tokens in captures:
-            reasons.append("capture")
-        if num_tokens > 1 and num_tokens - 1 in captures:
-            reasons.append("post_capture")
-        if not captures:
-            reasons.append("cudagraph_disabled")
-            if num_tokens != axis_limit:
-                reasons.append("geometric_axis")
-        elif num_tokens > captures[-1]:
-            reasons.append("eager_tail")
-            if num_tokens != axis_limit:
-                reasons.append("geometric_tail")
-        if num_tokens == axis_limit:
-            reasons.append("engine_limit")
-        padding_tokens = capture_size - num_tokens if capture_size is not None else None
-        return capture_size, padding_tokens, reasons
-
-    def _bench_prefill_scheduled_tokens_per_req(self, isl: int, kv_read_tokens: int) -> int:
-        uncached_tokens = max(1, isl - kv_read_tokens)
-        threshold = getattr(
-            getattr(self, "scheduler_config", None),
-            "long_prefill_token_threshold",
-            0,
-        )
-        if 0 < threshold < uncached_tokens:
-            scheduled_tokens = threshold
-        else:
-            scheduled_tokens = uncached_tokens
-
-        if getattr(self, "need_mamba_block_aligned_split", False):
-            # Use the installed engine's waiting-request split rule. A copied
-            # block-only rule misses finer KDA prefix checkpoints (e.g. a
-            # 192-token prompt with a 128-token prefix-match unit runs 128+64).
-            # Only lengths are read here: avoid allocating/tokenizing a prompt
-            # for every candidate, including million-token contexts.
-            request = cast(
-                Request,
-                SimpleNamespace(
-                    num_computed_tokens=0,
-                    num_prompt_tokens=isl,
-                    num_tokens=isl,
-                    shared_prefix_boundary=0,
-                ),
-            )
-            scheduled_tokens = self._mamba_block_aligned_split(
-                request,
-                scheduled_tokens,
-                num_new_local_computed_tokens=kv_read_tokens,
-            )
-
-        return scheduled_tokens
-
-    @staticmethod
-    def _bench_prefill_new_token_lengths(
-        total_prefill_tokens: int,
-        batch_size: int,
-        partition: dict | None = None,
-        rows: list[list[int]] | None = None,
-    ) -> list[int]:
-        if rows is not None:
-            return [int(new_tokens) for new_tokens, _ in rows]
-        if partition is not None and partition.get("axis") in ("new", "both"):
-            return _imbalanced_partition(
-                total_prefill_tokens,
-                batch_size,
-                minimum_units=1,
-                high_count=int(partition["high_count"]),
-                fraction=float(partition["fraction"]),
-            )
-        return _balanced_partition(
-            total_prefill_tokens,
-            batch_size,
-            minimum_units=1,
-        )
-
-    def _bench_prefill_kv_read_lengths(
-        self,
-        total_kv_read_tokens: int,
-        batch_size: int,
-        partition: dict | None = None,
-        rows: list[list[int]] | None = None,
-    ) -> list[int]:
-        unit = max(1, self._bench_hash_block_size)
-        if rows is not None:
-            kv_read_lengths = [int(kv_read) for _, kv_read in rows]
-            # Prefix cache hits are looked up per block, so a request whose KV
-            # read is not a whole number of blocks would be served a different
-            # length than the manifest asked for, and the label would be a
-            # measurement of some other batch.
-            ragged = [n for n in kv_read_lengths if n % unit]
-            if ragged:
-                raise ValueError(f"explicit kv read lengths {ragged} are not multiples of the hash block size {unit}")
-            return kv_read_lengths
-        if total_kv_read_tokens == 0:
-            return [0] * batch_size
-        if partition is not None and partition.get("axis") in ("kv", "both"):
-            return _imbalanced_partition(
-                total_kv_read_tokens,
-                batch_size,
-                unit=unit,
-                minimum_units=1,
-                high_count=int(partition["high_count"]),
-                fraction=float(partition["fraction"]),
-            )
-        return _balanced_partition(
-            total_kv_read_tokens,
-            batch_size,
-            unit=unit,
-            minimum_units=1,
-        )
-
-    def _bench_prefill_point_feasible(
-        self,
-        total_prefill_tokens: int,
-        batch_size: int,
-        total_kv_read_tokens: int,
-        partition: dict | None = None,
-        rows: list[list[int]] | None = None,
-    ) -> bool:
-        if (
-            total_prefill_tokens < 1
-            or total_prefill_tokens > self._bench_capacity_limit("max_num_scheduled_tokens")
-            or batch_size < 1
-            or batch_size > self._bench_capacity_limit("max_num_running_reqs")
-        ):
-            return False
+        self._kvwarm_texts = texts
         try:
-            new_token_lengths = self._bench_prefill_new_token_lengths(total_prefill_tokens, batch_size, partition, rows)
-            kv_read_lengths = self._bench_prefill_kv_read_lengths(total_kv_read_tokens, batch_size, partition, rows)
-        except ValueError:
-            return False
-
-        proof_tokens = self._bench_prefix_proof_tokens()
-        if self.num_spec_tokens > 0:
-            # Cached single-token admissions are padded even without EAGLE hashes.
-            proof_tokens = max(proof_tokens, 1)
-        if proof_tokens and any(
-            kv_read_tokens > 0 and new_tokens <= proof_tokens
-            for new_tokens, kv_read_tokens in zip(new_token_lengths, kv_read_lengths, strict=True)
-        ):
-            # Keep an independent measured tail after the shared tokens that
-            # prove the last cache hit, for both EAGLE hashing regimes.
-            return False
-
-        prompt_lengths = [
-            new_tokens + kv_read_tokens
-            for new_tokens, kv_read_tokens in zip(new_token_lengths, kv_read_lengths, strict=True)
-        ]
-        max_model_len = self._bench_capacity_limit("max_model_len")
-        if any(prompt_len + 1 > max_model_len for prompt_len in prompt_lengths):
-            return False
-        if any(
-            self._bench_prefill_scheduled_tokens_per_req(prompt_len, kv_read_tokens) != new_tokens
-            for prompt_len, kv_read_tokens, new_tokens in zip(
-                prompt_lengths, kv_read_lengths, new_token_lengths, strict=True
-            )
-        ):
-            return False
-
-        required_blocks = sum(
-            self._bench_prefill_blocks_per_req(prompt_len, kv_read_tokens)
-            for prompt_len, kv_read_tokens in zip(prompt_lengths, kv_read_lengths, strict=True)
+            tokenizer = self._kvwarm_tokenizer()
+        except Exception as error:
+            raise _BenchmarkFailure(
+                contract.REASON_TOKENIZER_UNAVAILABLE, f"{type(error).__name__}: {error}"
+            ) from error
+        need = max(
+            GLOBAL_WARMUP_PROMPT_TOKENS if config.request["measurement"]["warmup_iterations"] else 0,
+            plan.longest_prompt + self._bench_cache["prefix_proof_tokens"],
+            # No chain is deeper than the model length.
+            self._bench_max_model_len if self._bench_strategy != bench_grid.STRATEGY_NONE else 0,
         )
-        if total_kv_read_tokens > 0:
-            seed_prompt_lengths = [self._bench_seed_prompt_len(kv_read_tokens) for kv_read_tokens in kv_read_lengths]
-            if any(prompt_len + 1 > max_model_len for prompt_len in seed_prompt_lengths):
-                return False
-            seed_required_blocks = sum(
-                self._bench_blocks_per_req(
-                    prompt_len,
-                    has_cache_hit=False,
-                    apply_admission_cap=False,
+        have = 0
+        probed = 0
+        for text in texts:
+            if have >= need:
+                break
+            have += len(tokenizer.encode(text, add_special_tokens=False))
+            probed += 1
+        if have < need:
+            raise _BenchmarkFailure(
+                contract.REASON_CONTENT_TOO_SHALLOW,
+                f"the {len(texts)} conversations of {loaded['path']} hold {have} tokens, one prompt needs {need}",
+            )
+        logger.info(
+            "Benchmark content: %d conversations; the first %d hold %d of %d needed tokens (%.1fs)",
+            len(texts),
+            probed,
+            have,
+            need,
+            time.monotonic() - t0,
+        )
+        # The launcher knows where the file came from; the engine read a local one.
+        return {**loaded, **config.dataset}
+
+    def _bench_step_hold(self) -> bool:
+        """Plan in the first pass, then wait for the launcher. True once the run is released."""
+        if self._bench_plan is None:
+            self._bench_build_grid()
+        plan = self._bench_plan
+        if not read_go(self._bench_config.reports, self._bench_config.run_id, plan.digest):
+            return False
+        if self._bench_synchronizer is not None:
+            # The ranks see the release at different times; this round is also their common start.
+            with self._bench_peer_exchange():
+                self._bench_synchronizer.synchronize_grid(
+                    grid_digest=plan.digest,
+                    expected_points=len(plan.points),
+                    missing_phases=plan.missing_phases,
                 )
-                for prompt_len in seed_prompt_lengths
-            )
-            required_blocks = max(required_blocks, seed_required_blocks)
-        return required_blocks <= self._bench_grid_usable_blocks(batch_size)
+        self._bench_go_monotonic = time.monotonic()
+        self._bench_phase = _BenchPhase.WARMUP
+        logger.info("Benchmark released by the launcher")
+        return True
 
-    def _bench_prefill_blocks_per_req(self, isl: int, kv_read_tokens: int) -> int:
-        tokens_with_lookahead = isl + getattr(self, "num_lookahead_tokens", 0)
-        return self._bench_blocks_per_req(
-            tokens_with_lookahead,
-            has_cache_hit=kv_read_tokens > 0,
-            apply_admission_cap=True,
-        )
-
-    def _bench_blocks_per_req(
-        self,
-        num_tokens: int,
-        *,
-        has_cache_hit: bool = False,
-        apply_admission_cap: bool = False,
-        resident_chain: bool = False,
-    ) -> int:
-        """Predict the shared-pool block footprint of one request.
-
-        ``resident_chain``: a prefilled kvwarm chain that stays resident and keeps
-        growing across stages holds TWO Mamba 'align' state blocks per group (current +
-        previous aligned boundary; vLLM MambaSpec sizes align mode as page_size * (2 +
-        num_speculative_blocks)). A freshly injected decode request holds one (+1 when
-        it pins a prefix-cache hit). Under-counting the chain footprint let the stage
-        plan admit more chains than the pool holds (stage-build deadlock at the pool
-        edge)."""
-        coordinator = getattr(getattr(self, "kv_cache_manager", None), "coordinator", None)
-        managers = getattr(coordinator, "single_type_managers", ())
-        manager_blocks: list[int] = []
-        for manager in managers:
-            if isinstance(manager, CrossAttentionManager):
-                # Synthetic decoder-only requests have no encoder tokens, and
-                # the coordinator therefore asks this manager for zero blocks.
-                manager_blocks.append(0)
-                continue
-            block_size = getattr(manager, "block_size", None)
-            if not isinstance(block_size, int) or block_size < 1:
-                continue
-
-            blocks = math.ceil(num_tokens / block_size)
-            admission_cap = self._kvwarm_admission_cap(manager)
-            if admission_cap is None and self._kvwarm_circular_table_manager(manager):
-                # Newer vLLM's ring has no admission cap and holds one block.
-                admission_cap = self._kvwarm_ring_blocks(manager)
-            if apply_admission_cap and isinstance(admission_cap, int) and admission_cap > 0:
-                # Sliding-window and chunked-local managers recycle old blocks
-                # and expose their peak per-request reservation through this
-                # same cap used by vLLM's full-sequence admission check.
-                blocks = min(blocks, admission_cap)
-
-            mamba_cache_mode = _kv_manager_mamba_cache_mode(manager)
-            speculative_blocks = getattr(manager, "num_speculative_blocks", 0)
-            if not isinstance(speculative_blocks, int):
-                speculative_blocks = 0
-            if mamba_cache_mode == "align":
-                # Bound the full state transition, not just the steady state:
-                # old/new states can coexist, and FlashKDA reserves an extra
-                # prefill checkpoint even without speculative decoding.
-                checkpoint_blocks = _kv_manager_checkpoint_blocks(manager)
-                blocks = 2 + speculative_blocks + checkpoint_blocks
-                if resident_chain and num_tokens < block_size:
-                    # A parked kvwarm chain below one cache block has not crossed a
-                    # block boundary yet and holds only its live state block; past the
-                    # first boundary the allocator bound above applies.
-                    blocks = 1 + speculative_blocks
-            elif mamba_cache_mode is not None:
-                blocks += speculative_blocks
-
-            manager_blocks.append(blocks)
-
-        if manager_blocks:
-            # Hybrid layouts allocate independently from one shared physical
-            # block pool for every KV-cache group.
-            return sum(manager_blocks)
-        return math.ceil(num_tokens / self.block_size)
+    # -- KV pool and prefix cache ----------------------------------------
 
     def _bench_available_blocks(self) -> int:
-        kv_cache_manager = getattr(self, "kv_cache_manager", None)
-        block_pool = getattr(kv_cache_manager, "block_pool", None)
-        get_num_free_blocks = getattr(block_pool, "get_num_free_blocks", None)
-        if callable(get_num_free_blocks):
-            # The live count already excludes the null block and permanent
-            # manager reservations such as sink-attention blocks.
-            return max(0, int(get_num_free_blocks()))
-        return max(0, int(self.cache_config.num_gpu_blocks) - 1)
-
-    def _bench_usable_blocks(self, batch_size: int, *, reserve_watermark: bool = False) -> int:
-        available_blocks = self._bench_available_blocks()
-        if reserve_watermark or batch_size > 1:
-            watermark_blocks = getattr(getattr(self, "kv_cache_manager", None), "watermark_blocks", 0)
-            available_blocks -= max(0, int(watermark_blocks))
-        return max(0, available_blocks)
-
-    def _bench_prefill_kv_read_points(self, total_prefill_tokens: int, batch_size: int) -> list[int]:
-        if not getattr(self.cache_config, "enable_prefix_caching", True):
-            return [0]
-
-        max_kv_read_tokens = self._bench_max_prefill_kv_read_tokens(total_prefill_tokens, batch_size)
-        hash_block_size = max(1, self._bench_hash_block_size)
-        max_blocks = max_kv_read_tokens // hash_block_size
-        if max_blocks < batch_size:
-            return [0]
-
-        block_presets = [0, batch_size]
-        block_presets.extend(value for value in _powers_of_two_up_to(max_blocks) if value >= batch_size)
-        block_presets.append(max_blocks)
-        points = [blocks * hash_block_size for blocks in sorted(set(block_presets))]
-        return _uniformly_limit_axis(
-            points,
-            self._bench_config.prefill_max_kv_read_token_samples,
-        )
-
-    def _bench_max_prefill_kv_read_tokens(self, total_prefill_tokens: int, batch_size: int) -> int:
-        try:
-            new_token_lengths = self._bench_prefill_new_token_lengths(total_prefill_tokens, batch_size)
-        except ValueError:
-            return 0
-
-        hash_block_size = max(1, self._bench_hash_block_size)
-        max_blocks = sum(
-            max(
-                0,
-                self._bench_capacity_limit("max_model_len") - new_tokens - 1,
-            )
-            // hash_block_size
-            for new_tokens in new_token_lengths
-        )
-        if max_blocks < batch_size:
-            return 0
-
-        low = batch_size
-        high = max_blocks
-        best = 0
-        while low <= high:
-            mid = (low + high) // 2
-            total_kv_read_tokens = mid * hash_block_size
-            if self._bench_prefill_point_feasible(total_prefill_tokens, batch_size, total_kv_read_tokens):
-                best = mid
-                low = mid + 1
-            else:
-                high = mid - 1
-        return best * hash_block_size
+        # The live count already excludes the null block and permanent
+        # manager reservations such as sink-attention blocks.
+        return self.kv_cache_manager.block_pool.get_num_free_blocks()
 
     def _bench_eagle_cache_drop_tokens(self) -> int:
-        kv_cache_manager = getattr(self, "kv_cache_manager", None)
+        kv_cache_manager = self.kv_cache_manager
         if self._bench_uses_per_group_cache_lookup():
             return 0
         if not getattr(kv_cache_manager, "use_eagle", False):
             return 0
-        coordinator = getattr(kv_cache_manager, "coordinator", None)
-        if getattr(coordinator, "enable_partial_hash_hits", False):
+        if getattr(kv_cache_manager.coordinator, "enable_partial_hash_hits", False):
             # Hybrid align-mode cache lookup drops one fine-grained hash unit.
             return self._bench_hash_block_size
         return self.block_size
-
-    def _bench_realseed_on(self) -> bool:
-        """Real-KV seeding for prefill points (``DYN_BENCH_PREFILL_REAL_SEED``,
-        default auto).
-
-        Auto: on when the KV-cache layout has a recurrent-state (Mamba/GDN/KDA)
-        group and there is a single attention-DP rank, off otherwise.
-        Synthetic prefix blocks carry no recurrent state, so a hybrid layout in
-        Mamba "align" mode never reports a hit on them: every past-KV prefill
-        point would be skipped and the run rejected. Auto stays off under
-        attention-DP because real-seed retries are not coordinated across
-        ranks: a rank that misses re-stages while a rank that hits waits at
-        the measured barrier.
-
-        Off: a point that reads past KV gets synthetic prefix blocks that are
-        registered in the prefix cache but never computed (see
-        ``_bench_cache_fake_prefixes``); the measured request then attends
-        over whatever those blocks hold. Dense attention does the same work
-        regardless of the values, but sparse attention (DeepSeek Sparse
-        Attention: score, pick top-k, gather) and hybrid-KV models do
-        different work on uncomputed values (paired collections: GLM-5.2
-        +19..21% at >=256k tokens per request; DeepSeek-V4-Flash +20..70% at
-        chunk-aligned prefixes).
-
-        On: the prefix is computed by a real prefill pass first (staging),
-        then an untimed same-shape warm shot absorbs first-execution costs,
-        and only then does the timed request hit the real KV in the prefix
-        cache. Every timed injection validates the expected hit length and
-        skips the point on a miss, so an evicted prefix can never be measured
-        silently as a fake one.
-        """
-        value = os.environ.get("DYN_BENCH_PREFILL_REAL_SEED", "auto").lower()
-        if value in ("on", "1", "true"):
-            return True
-        if value == "auto":
-            if getattr(self, "_bench_dp_size", 1) > 1:
-                return False
-            config = getattr(getattr(self, "kv_cache_manager", None), "kv_cache_config", None)
-            return any(_kv_group_is_state(group) for group in getattr(config, "kv_cache_groups", None) or [])
-        return False
 
     def _bench_realseed_chain(self, batch_size: int) -> dict:
         """Per-batch seeding registry: one fixed cache salt per request slot
@@ -2350,36 +1568,32 @@ class VllmBenchScheduler(AsyncScheduler):
         slot. Deeper points of the same batch only compute the increment;
         the blocks themselves live in vLLM's prefix cache, so a hit is always
         re-validated at injection."""
-        chains = getattr(self, "_bench_rsc", None)
-        if chains is None:
-            chains = {}
-            self._bench_rsc = chains
-        chain = chains.get(batch_size)
+        if self._bench_rsc is None:
+            self._bench_rsc = {}
+        chain = self._bench_rsc.get(batch_size)
         if chain is None:
             chain = {
-                "salts": [f"__bench_rsc_bp{batch_size}_slot{i}" for i in range(batch_size)],
+                "salts": [f"{_REAL_SEED_SALT}{batch_size}_slot{i}" for i in range(batch_size)],
                 "depth": [0] * batch_size,
+                # How the tails behind these prefixes start (``_bench_realseed_tail``).
+                "tail_heads": set(),
             }
-            chains[batch_size] = chain
+            self._bench_rsc[batch_size] = chain
         return chain
 
     def _bench_seed_prompt_len(self, kv_read_tokens: int) -> int:
-        if kv_read_tokens == 0:
-            return 0
         return kv_read_tokens + self._bench_prefix_proof_tokens()
 
     def _bench_prefix_proof_tokens(self) -> int:
         # 0.33 replaces EAGLE's trailing block drop with lookahead hashes
         # where supported; KV connectors retain the legacy drop regime.
-        return self._bench_eagle_cache_drop_tokens() + getattr(self, "num_hash_lookahead_tokens", 0)
+        return self._bench_eagle_cache_drop_tokens() + self.num_hash_lookahead_tokens
 
     def _bench_uses_per_group_cache_lookup(self) -> bool:
-        kv_cache_manager = getattr(self, "kv_cache_manager", None)
-        coordinator = getattr(kv_cache_manager, "coordinator", None)
         return (
-            getattr(self, "connector", None) is not None
-            and getattr(self, "has_mamba_layers", False)
-            and hasattr(coordinator, "find_longest_cache_hit_per_group")
+            self.connector is not None
+            and self.has_mamba_layers
+            and hasattr(self.kv_cache_manager.coordinator, "find_longest_cache_hit_per_group")
         )
 
     def _bench_cached_kv_read_tokens(self, req: Request) -> int:
@@ -2396,239 +1610,20 @@ class VllmBenchScheduler(AsyncScheduler):
         )
         return cached_tokens
 
-    def _bench_generate_decode_grid(self) -> None:
-        max_model_len = self._bench_capacity_limit("max_model_len")
-        if max_model_len < 3:
-            logger.warning("max_model_len too small for decode grid, skipping")
-            return
-
-        feasible_max_batch = self._bench_decode_feasible_max_batch_size()
-        if self._bench_config.max_batch_size is not None:
-            feasible_max_batch = min(feasible_max_batch, self._bench_config.max_batch_size)
-        self._bench_feasible_max_decode_batch_size = feasible_max_batch
-        if feasible_max_batch < 1:
-            logger.warning("KV cache too small for decode grid, skipping")
-            return
-
-        batch_sizes = _limit_cudagraph_axis(
-            _cudagraph_axis_points(
-                self._bench_decode_capture_sizes,
-                feasible_max_batch,
-            ),
-            self._bench_decode_capture_sizes,
-            self._bench_config.decode_max_batch_size_samples,
-        )
-        for batch_size in batch_sizes:
-            (
-                capture_size,
-                padding_tokens,
-                sample_reasons,
-            ) = self._bench_cudagraph_metadata(
-                batch_size,
-                self._bench_decode_capture_sizes,
-                feasible_max_batch,
-            )
-            kv_read_points = _uniformly_limit_axis(
-                self._bench_decode_kv_read_points(batch_size),
-                self._bench_config.decode_max_kv_read_token_samples,
-            )
-            for total_kv_read_tokens in kv_read_points:
-                if not self._bench_decode_point_feasible(batch_size, total_kv_read_tokens):
-                    continue
-                self._bench_grid.append(
-                    BenchmarkPoint(
-                        point_type="decode",
-                        total_kv_read_tokens=total_kv_read_tokens,
-                        batch_size=batch_size,
-                        expected_cudagraph_mode=(
-                            self._bench_decode_cudagraph_mode if capture_size is not None else "NONE"
-                        ),
-                        expected_capture_size=capture_size,
-                        padding_tokens=padding_tokens,
-                        sample_reasons=sample_reasons,
-                    )
-                )
-
-    def _bench_decode_feasible_max_batch_size(self) -> int:
-        max_model_len = self._bench_capacity_limit("max_model_len")
-        max_num_running_reqs = self._bench_capacity_limit("max_num_running_reqs")
-        max_num_scheduled_tokens = self._bench_capacity_limit("max_num_scheduled_tokens")
-        if max_model_len < 3:
-            return 0
-        min_blocks_per_request = self._bench_blocks_per_req(2)
-        if min_blocks_per_request < 1:
-            feasible_max_batch = max_num_running_reqs
-        else:
-            feasible_max_batch = (
-                self._bench_grid_usable_blocks(max_num_running_reqs, reserve_watermark=True) // min_blocks_per_request
-            )
-        return max(
-            0,
-            min(
-                max_num_running_reqs,
-                max_num_scheduled_tokens,
-                feasible_max_batch,
-            ),
-        )
-
-    @staticmethod
-    def _bench_decode_context_lengths(total_kv_read_tokens: int, batch_size: int) -> list[int]:
-        return _balanced_partition(
-            total_kv_read_tokens,
-            batch_size,
-            minimum_units=1,
-        )
-
-    @classmethod
-    def _bench_decode_steady_kv_tokens(cls, batch_size: int, total_kv_read_tokens: int) -> int:
-        """Coordinate the steady step actually measures for this point.
-
-        Mirrors the admission clamp in ``_bench_step_decode``: every request
-        is admitted at ``max(1, ctx - 1)`` tokens, so ctx=1 entries run one
-        token deeper than their nominal coordinate. Idempotent: coordinates
-        at or above ``2 * batch_size`` map to themselves.
-        """
-        context_lengths = cls._bench_decode_context_lengths(total_kv_read_tokens, batch_size)
-        return sum(max(1, ctx - 1) for ctx in context_lengths) + batch_size
-
-    def _bench_decode_point_feasible(self, batch_size: int, total_kv_read_tokens: int) -> bool:
-        if batch_size < 1 or batch_size > self._bench_capacity_limit("max_num_running_reqs"):
-            return False
-        try:
-            context_lengths = self._bench_decode_context_lengths(total_kv_read_tokens, batch_size)
-        except ValueError:
-            return False
-        # A decode point admits at max(1, ctx-1) and measures its steady step
-        # one position later, so a request occupies max(ctx, 2) + 1 slots and
-        # the runner's post-step bookkeeping writes through slot
-        # max(ctx, 2) + 2, which must stay within the negotiated
-        # max_model_len (ctx + 2 for the ordinary ctx >= 2 case; one extra
-        # slot for clamped ctx = 1 entries, which run one token deeper than
-        # their nominal coordinate).
-        max_model_len = self._bench_capacity_limit("max_model_len")
-        if any(max(context_len, 2) + 2 > max_model_len for context_len in context_lengths):
-            return False
-        required_blocks = sum(self._bench_blocks_per_req(max(context_len, 2) + 1) for context_len in context_lengths)
-        return required_blocks <= self._bench_grid_usable_blocks(batch_size, reserve_watermark=True)
-
-    def _bench_max_decode_kv_read_tokens(self, batch_size: int) -> int:
-        low = batch_size
-        high = batch_size * (self._bench_capacity_limit("max_model_len") - 2)
-        best = 0
-        while low <= high:
-            mid = (low + high) // 2
-            if self._bench_decode_point_feasible(batch_size, mid):
-                best = mid
-                low = mid + 1
-            else:
-                high = mid - 1
-        return best
-
-    def _bench_decode_kv_read_points(self, batch_size: int) -> list[int]:
-        max_kv_read_tokens = self._bench_max_decode_kv_read_tokens(batch_size)
-        if max_kv_read_tokens < batch_size:
-            return []
-        presets = [batch_size]
-        presets.extend(value for value in _powers_of_two_up_to(max_kv_read_tokens) if value >= batch_size)
-        presets.append(max_kv_read_tokens)
-        # Normalize every preset to the coordinate its steady step actually
-        # measures before IDs and the grid digest are assigned. All presets
-        # below 2 * batch_size land on 2 * batch_size (their partitions only
-        # contain ctx 1 and 2 entries, which the admission clamp makes
-        # indistinguishable), so without deduplication the grid would carry
-        # duplicate rows at that coordinate and overweight it in the fit.
-        # Normalization never exceeds max_kv_read_tokens: a non-empty ladder
-        # always has max_kv_read_tokens >= 2 * batch_size because
-        # _bench_decode_point_feasible prices ctx=1 and ctx=2 identically
-        # (the max(ctx, 2) floor), so feasibility at batch_size implies
-        # feasibility at 2 * batch_size.
-        return sorted({self._bench_decode_steady_kv_tokens(batch_size, value) for value in presets})
-
     # -- Request injection / cleanup ------------------------------------
 
-    @staticmethod
-    def _bench_point_content_key(point: BenchmarkPoint) -> str:
+    def _bench_point_content_key(self, point: BenchmarkPoint) -> str:
         return benchmark_content_point_key(asdict(point))
 
-    def _bench_measurement_protocol(self) -> dict:
-        """Shared benchmark policy; input hashes never establish cache equality."""
-        content_mode = os.environ.get("DYN_BENCH_PREFILL_CONTENT", "")
-        if content_mode not in ("sharegpt", "sharegpt_chain"):
-            content_mode = "random"
-        return {
-            "schema_version": 1,
-            "content_identity": "coordinate_rank_slot_v1",
-            "content_seed": self._bench_content_seed,
-            "synthetic_content": content_mode if self._bench_vocab_size > 1 else "zeros",
-            "synthetic_pool_tag": os.environ.get("DYN_BENCH_POOL_TAG", ""),
-            "prompt_hash_encoding": "uint32_le",
-            "independent_repetitions": 1,
-            "timing_metric": "scheduler_wall_time",
-            "execution_evidence": {
-                "schema_version": 1,
-                "sample_field": "benchmark_sample",
-                "warmup_field": "warmup_evidence",
-                "forward_index_scope": "rank_process",
-                "timing_clock": "process_local_monotonic",
-                "cudagraph_source": "ModelRunnerOutput.cudagraph_stats",
-                "warmup_scope": "request_completion_and_existing_shape_validation",
-            },
-            "input_evidence_scope": "injected_prompt_token_ids",
-            # Async decode may consume GPU-side prev_sampled_token_ids while
-            # the CPU request still contains -1 placeholders. Reading those
-            # placeholders is not an observation of the model's actual input;
-            # synchronizing to copy the device tokens would alter timing.
-            "unobserved": [
-                "sampled_continuation_token_ids",
-                "kv_cache_tensors",
-                "recurrent_state_tensors",
-                "execution_history_equivalence",
-                "warmup_graph_kernel_and_cache_equivalence",
-                "decode_real_kv_chain_warmup_history",
-            ],
-            "preparation": {
-                "warmup_iterations": self._bench_config.warmup_iterations,
-                "prefill_real_seed": self._bench_realseed_on(),
-                "decode_real_kv_warmup": self._kvwarm_flag_on(),
-                "giant_kv_threshold": self._kvwarm_giant_threshold(),
-                "giant_kv_repeats": self._kvwarm_giant_repeats(),
-            },
-        }
-
-    def _bench_record_prompt_evidence(self, prompts: Sequence[Sequence[int]]) -> None:
-        """Hash actual admission prompts outside forward-pass timing.
-
-        Request IDs/cache salts isolate allocations and are deliberately not
-        part of input identity. No output placeholders or sampled continuations
-        are hashed, and no worker synchronization is added.
-        """
-        requests = []
-        for slot, tokens in enumerate(prompts):
-            encoded = array("I", tokens)
-            if sys.byteorder != "little":
-                encoded.byteswap()
-            requests.append(
-                {
-                    "slot": slot,
-                    "num_tokens": len(tokens),
-                    "sha256": hashlib.sha256(encoded.tobytes()).hexdigest(),
-                }
-            )
-        self._bench_prompt_evidence = {
-            "status": "recorded",
-            "requests": requests,
-            "sha256": hashlib.sha256(json.dumps(requests, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
-        }
-
-    def _bench_synthetic_token_ids(self, salt: str, length: int) -> list[int]:
+    def _bench_synthetic_token_ids(self, salt: str, length: int, *, keep: bool = False) -> list[int]:
         """Deterministic token ids for synthetic benchmark prompts.
 
-        All-zero prompts are not measurement-neutral: an MoE router collapses
+        Constant prompts are not measurement-neutral: an MoE router collapses
         constant input onto a few experts, which skews expert-parallel load
         balance and biases measured latency in both phases.
 
         Determinism contract: the content seed, data-parallel rank, and stable
-        content salt select the token stream. In random mode,
+        content salt select the token stream. With seeded token ids,
         ``random.Random(seed)`` seeds from a stable hash of that combination,
         and ``choices`` consumes the stream one draw per element, so the same
         inputs yield the same sequence across processes and a shorter draw is
@@ -2637,77 +1632,30 @@ class VllmBenchScheduler(AsyncScheduler):
         request (length = prefix_tokens) and the measuring request
         (length = full prompt) share a salt, so their first prefix_tokens
         ids -- and therefore their block hashes -- are identical.
+
+        ``keep`` leaves the dataset text of the salt in the cache: the caller
+        reads on in it, and its last draw does without ``keep``.
         """
-        vocab_size = getattr(self, "_bench_vocab_size", 0)
-        if vocab_size <= 1:
-            return [0] * length
         # Mix the attention-DP rank into the seed: stable content salts are
         # otherwise identical across ranks, so
         # without this every rank would inject byte-identical token streams
         # and expert routing would be correlated across the whole DP group --
         # a milder cousin of the constant-input collapse this method removes.
-        dp_rank = getattr(self, "_fpm_dp_rank", 0)
-        seed = f"content-v1:{self._bench_content_seed}:dp{dp_rank}:{salt}"
-        mode = os.environ.get("DYN_BENCH_PREFILL_CONTENT", "")
-        if mode == "sharegpt":
-            return self._bench_content_pool_ids(seed, length)
-        if mode == "sharegpt_chain":
+        seed = f"content-v1:{self._bench_content_seed}:dp{self._fpm_dp_rank}:{salt}"
+        if self._bench_content_source == contract.CONTENT_DATASET_TEXT:
             # Route through the KV-warmup chain tokenizer so benchmark
             # prompts are built exactly like ground-truth serving prompts
             # (same dataset, same concatenation). The offset keeps these
             # derived chain indices clear of the grid's own chain range.
             idx = 20_000_000 + (int.from_bytes(hashlib.sha256(seed.encode()).digest()[:4], "big") % 1_000_000)
-            return self._kvwarm_chain_token_ids(idx, length)
+            tokens = self._kvwarm_chain_token_ids(idx, length)
+            if not keep and not salt.startswith(_REAL_SEED_SALT):
+                # A sweep makes tens of thousands of these prompts and uses each once. Kept, they fill the memory of
+                # the pod, and the garbage collection that walks them stops the engine for longer than a point has.
+                self._kvwarm_token_cache.pop(idx, None)
+            return tokens
         rng = random.Random(seed)
-        return rng.choices(range(1, vocab_size), k=length)
-
-    def _bench_content_pool_ids(self, seed: str, length: int) -> list[int]:
-        """Deterministic window over a flat pool of real-text token ids.
-
-        Fully random token ids fix the constant-input collapse (see
-        ``_bench_synthetic_token_ids``) but still route MoE experts unlike
-        real text: uniform ids draw an unnaturally flat expert distribution
-        that does not model real-text routing on deep-KV decode.
-        ``DYN_BENCH_PREFILL_CONTENT=sharegpt`` feeds prompts from real
-        conversations instead.
-
-        Invariants mirrored from the random path:
-        - the window START depends only on ``seed`` (never on ``length``),
-          wrapping around the pool end, so for one seed any two lengths are
-          strict prefixes of each other -- the property the fake prefix-cache
-          pairing depends on;
-        - the pool order is seeded once per process, so the mapping is
-          deterministic across ranks and boots.
-
-        ``DYN_BENCH_POOL_TAG`` re-draws every window (same invariants) so
-        repeated boots can vote over content draws as well as boot state.
-        """
-        pool = getattr(self, "_bench_prefill_pool", None)
-        if pool is None:
-            texts = self._kvwarm_load_texts()
-            tokenizer = self._kvwarm_tokenizer()
-            need = 2_400_000
-            order = list(range(len(texts)))
-            random.Random("bench-prefill-pool").shuffle(order)
-            pool = []
-            for i in order:
-                pool.extend(tokenizer.encode(texts[i], add_special_tokens=False))
-                if len(pool) >= need:
-                    break
-            if len(pool) < 4096:
-                raise RuntimeError(
-                    f"DYN_BENCH_PREFILL_CONTENT=sharegpt: dataset pool too small ({len(pool)} tokens; need >= 4096)"
-                )
-            self._bench_prefill_pool = pool
-        n = len(pool)
-        tag = os.environ.get("DYN_BENCH_POOL_TAG", "")
-        start = random.Random(f"{tag}:{seed}").randrange(0, n)
-        if start + length <= n:
-            return pool[start : start + length]
-        out = pool[start:]
-        while len(out) < length:
-            out = out + pool
-        return out[:length]
+        return rng.choices(range(1, self._bench_vocab_size), k=length)
 
     def _bench_cache_fake_prefixes(
         self,
@@ -2740,16 +1688,6 @@ class VllmBenchScheduler(AsyncScheduler):
         allocation_failed = False
         try:
             for index, (prefix_tokens, cache_salt) in enumerate(zip(prefix_lengths, cache_salts, strict=True)):
-                # A request that reads no cached prefix has nothing to seed, and
-                # seeding it would mean handing vLLM an empty prompt, which it
-                # rejects outright. The balanced split never produces a zero
-                # while the point's total is positive, so this only arises for a
-                # mixed calibration batch, where the short rows carry the whole
-                # spread by holding no prefix at all. Its salt stays unused, so
-                # the measured request finds no hit and reads the zero it asked
-                # for.
-                if prefix_tokens <= 0:
-                    continue
                 req = Request(
                     request_id=f"__bench_fake_prefix_{self._bench_seq + index}",
                     # Content salt matches the measuring request; cache_salt
@@ -2788,9 +1726,6 @@ class VllmBenchScheduler(AsyncScheduler):
         except Exception:
             rollback()
             raise
-        # Advance by the full batch, not by the number seeded: the request
-        # ids above are derived from the enumerate index, so skipping one
-        # must not let the next point reuse an id.
         self._bench_seq += len(prefix_lengths)
         return True
 
@@ -2820,7 +1755,7 @@ class VllmBenchScheduler(AsyncScheduler):
         if built is None:
             return 0
         requests, prompts = built
-        self._bench_record_prompt_evidence(prompts)
+        self._bench_prompt_evidence = bench_record.prompt_evidence(prompts)
         self._bench_admit_requests(requests)
         return len(requests)
 
@@ -2890,12 +1825,11 @@ class VllmBenchScheduler(AsyncScheduler):
                 actual_kv_read_tokens = self._bench_cached_kv_read_tokens(req)
                 if actual_kv_read_tokens != expected_tokens:
                     logger.warning(
-                        "Skipping benchmark point after seed cache validation "
-                        "failed: expected_kv_read_tokens=%d "
-                        "actual_kv_read_tokens=%d",
+                        "Benchmark seed cache validation failed: expected_kv_read_tokens=%d actual_kv_read_tokens=%d",
                         expected_tokens,
                         actual_kv_read_tokens,
                     )
+                    self._bench_wrong_hit = (expected_tokens, actual_kv_read_tokens)
                     return None
 
             requests.append(req)
@@ -3000,12 +1934,12 @@ class VllmBenchScheduler(AsyncScheduler):
             num_scheduled_tokens[req_id] = 1
 
         new_block_ids_to_zero = (
-            (self.kv_cache_manager.take_new_block_ids() or None)
-            if getattr(self, "needs_kv_cache_zeroing", False)
-            else None
+            (self.kv_cache_manager.take_new_block_ids() or None) if self.needs_kv_cache_zeroing else None
         )
 
-        self._bench_record_prompt_evidence([request.prompt_token_ids for request in new_reqs_data])
+        self._bench_prompt_evidence = bench_record.prompt_evidence(
+            request.prompt_token_ids for request in new_reqs_data
+        )
         output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=CachedRequestData.make_empty(),
@@ -3060,11 +1994,10 @@ class VllmBenchScheduler(AsyncScheduler):
 
     def _bench_cleanup_requests(self) -> None:
         """Free all resources held by active benchmark requests."""
-        kvwarm_borrowed: set[str] = getattr(self, "_kvwarm_borrowed_ids", set())
         # Shadows are registered with the managers like any request: freeing
         # them drops their shared-prefix references (the chain keeps its own)
         # and returns only the shadow-owned tail.
-        kvwarm_borrowed.difference_update(self._bench_active_req_ids)
+        self._kvwarm_borrowed_ids.difference_update(self._bench_active_req_ids)
         self._bench_finish_requests([rid for rid in self._bench_active_req_ids if rid in self.requests])
         self._bench_active_req_ids.clear()
         self._bench_gpu_retire_flush()
@@ -3089,7 +2022,7 @@ class VllmBenchScheduler(AsyncScheduler):
         """
         if self._bench_prefix_cache_cleared:
             return True
-        if getattr(self, "_kvwarm_chain_ids", None):
+        if self._kvwarm_chain_ids:
             # KVWARM parked chains still pin blocks (timeout/exception paths skip
             # the busy chain release); return them to the pool first.
             self._kvwarm_shed_chains()
@@ -3128,11 +2061,9 @@ class VllmBenchScheduler(AsyncScheduler):
         }
         validation_error = self._bench_output_validation_error(point, output_summary)
         if self._bench_synchronizer is not None:
-            self._bench_run_id = self._bench_synchronizer.synchronize(
-                point,
-                output_summary,
-                validation_error,
-            )
+            # A rank whose own step is wrong still tells the others in the exchange, and fails for its own reason.
+            with contextlib.nullcontext() if validation_error is not None else self._bench_peer_exchange():
+                self._bench_synchronizer.synchronize(asdict(point), output_summary, validation_error)
         elif validation_error is not None:
             raise RuntimeError(validation_error)
         self._bench_sync_pending = False
@@ -3175,9 +2106,12 @@ class VllmBenchScheduler(AsyncScheduler):
         self._bench_phase = _BenchPhase.IDLE
         self._bench_sync_pending = False
         self._bench_extra_steps_left = 0
-        self._bench_expected_fpms = 1
+        self._bench_expected_passes = 1
         self._schedule_times.clear()
         self._last_update_time = 0.0
+        if self._bench_reports is not None:
+            self._bench_reports.close()
+            self._bench_reports = None
         self._kvwarm_release_heavy_state()
         # Benchmark over: re-enable automatic gen2 collections and reclaim
         # the frozen heap.
@@ -3185,7 +2119,54 @@ class VllmBenchScheduler(AsyncScheduler):
 
         _fpm_gc_policy.stop_gc_policy()
 
-    def _bench_abort(self, error: Exception) -> None:
+    def _bench_failure_report(self, error: Exception) -> dict[str, Any]:
+        """The payload of the ``failed`` report, without its ``end``."""
+        if isinstance(error, (_BenchmarkFailure, content.DatasetError)):
+            reason, detail = error.reason, error.detail
+        else:
+            reason, detail = rules.REASON_BENCHMARK_ABORTED, f"{type(error).__name__}: {error}"
+        benchmark_id = None
+        point = self._bench_open_point
+        if point is not None and EAGER_WARMUP_REASON in point.sample_reasons:
+            # A replica is no point of the plan, so its shape is said in words.
+            detail = (
+                f"eager warm-up replica ({point.point_type}, batch_size {point.batch_size}, total_prefill_tokens "
+                f"{point.total_prefill_tokens}, total_kv_read_tokens {point.total_kv_read_tokens}): {detail}"
+            )
+        elif point is not None:
+            benchmark_id = point.benchmark_id
+        return {
+            "benchmark_id": benchmark_id,
+            "reason": reason,
+            "detail": detail,
+            "origin": "peer" if self._bench_peer_failed else "own",
+        }
+
+    def _bench_end_payload(self) -> dict[str, Any]:
+        """What this rank says of the whole run: ``ranks[].end`` of the result."""
+        assert self._bench_go_monotonic is not None
+        return {
+            "timing": self._bench_gpu_end(),
+            "warmup_records": [record.as_dict() for record in self._bench_warmup_evidence],
+            "kvwarm": self._kvwarm_meta,
+            "elapsed_seconds": max(0.0, time.monotonic() - self._bench_go_monotonic),
+        }
+
+    def _bench_report_abort(self, error: Exception, *, shutdown: bool) -> None:
+        end = None
+        if self._bench_go_monotonic is not None:
+            try:
+                end = self._bench_end_payload()
+            except Exception:
+                # The cause of the failure must reach the launcher all the same.
+                logger.exception("The record of the failed benchmark cannot be built")
+        if shutdown:
+            self._bench_report("aborted", {"text": str(error), "end": end})
+        else:
+            self._bench_report("failed", {**self._bench_failure_report(error), "end": end})
+
+    def _bench_abort(self, error: Exception, *, shutdown: bool = False) -> None:
+        """End the benchmark at once and report why. ``shutdown``: the engine ends it, not a fault of the run."""
         self._bench_finish_warmup(str(error))
         if self._bench_eager_warmup is not None:
             self._bench_eager_warmup.status = "failed"
@@ -3201,17 +2182,17 @@ class VllmBenchScheduler(AsyncScheduler):
                     exc_info=True,
                 )
         self._bench_cleanup_requests()
-        self._bench_grid_error = str(error)
         cleanup_error: Exception | None = None
         try:
             self._bench_clear_prefix_cache(allow_pending=True)
         except Exception as prefix_error:
+            logger.exception("Prefix-cache cleanup failed")
             cleanup_error = prefix_error
-            self._bench_grid_error = f"{self._bench_grid_error}; prefix-cache cleanup failed: {prefix_error}"
         try:
-            self._bench_write_results()
+            self._bench_report_abort(error, shutdown=shutdown)
         except Exception:
-            logger.exception("Failed to write benchmark failure results")
+            # The caller raises the error itself, so the engine ends and its log holds both.
+            logger.exception("Failed to report the end of the benchmark")
         self._bench_deactivate()
         if cleanup_error is not None:
             raise RuntimeError("self-benchmark aborted and synthetic prefix-cache cleanup failed") from cleanup_error
@@ -3219,13 +2200,11 @@ class VllmBenchScheduler(AsyncScheduler):
     # -- State machine --------------------------------------------------
 
     def _bench_begin_warmup(self, kind: str, requested_shape: dict, *, eager: bool = False) -> _BenchmarkWarmupEvidence:
-        if self._bench_warmup_evidence is None:
-            self._bench_warmup_evidence = []
         record = _BenchmarkWarmupEvidence(
             kind=kind,
             requested_shape=requested_shape,
             forward_index_start=self._bench_forward_index,
-            completed_points_before=len(self._bench_results),
+            completed_points_before=self._bench_completed_points,
         )
         self._bench_warmup_evidence.append(record)
         if eager:
@@ -3278,37 +2257,35 @@ class VllmBenchScheduler(AsyncScheduler):
             record.validation["failed_dp_rank"] = failed_dp_rank
         self._bench_eager_warmup = None
 
-    def _bench_start_timing(self) -> None:
-        if getattr(self, "_bench_start_monotonic", None) is not None:
-            return
-        self._bench_started_at = _utc_now_rfc3339()
-        self._bench_start_monotonic = time.monotonic()
-        self._bench_deadline_monotonic = self._bench_start_monotonic + self._bench_config.timeout
-
     def _bench_soft_timeout_elapsed(self) -> bool:
-        deadline = getattr(self, "_bench_deadline_monotonic", None)
-        return deadline is not None and time.monotonic() >= deadline
+        return time.monotonic() >= self._bench_config.deadline
 
-    def _bench_request_timeout_stop(self, point: BenchmarkPoint) -> None:
-        if getattr(self, "_bench_stop_requested", False):
+    def _bench_request_timeout_stop(self) -> None:
+        """Stop the sweep because the time budget is over: the one place that decides and reports it.
+
+        It is asked after a point, after a discarded replica and before the next execution, so there may be no
+        measured point yet.
+        """
+        if self._bench_stop_requested:
             return
         self._bench_stop_requested = True
-        self._bench_stop_reason = "timeout"
-        start = getattr(self, "_bench_start_monotonic", None)
-        elapsed = 0.0 if start is None else max(0.0, time.monotonic() - start)
         logger.warning(
-            "Self-benchmark reached the %ds soft timeout after %.2fs; "
-            "benchmark_id=%d is complete, stopping with %d/%d measured points "
-            "and continuing engine startup",
-            self._bench_config.timeout,
-            elapsed,
-            point.benchmark_id,
-            len(self._bench_results),
+            "Self-benchmark reached the end of its time budget; stopping with %d/%d measured points",
+            self._bench_completed_points,
             self._bench_expected_points,
         )
+        if self._fpm_dp_rank == 0:
+            self._bench_report(
+                "budget",
+                {
+                    # The points run in the order of their ids.
+                    "next_benchmark_id": self._bench_completed_points + 1,
+                    "completed_points": self._bench_completed_points,
+                },
+            )
 
     def _bench_transition_to_timeout_done(self) -> bool:
-        if not getattr(self, "_bench_stop_requested", False):
+        if not self._bench_stop_requested:
             return False
         self._bench_drain_pending = False
         self._bench_phase = _BenchPhase.DONE
@@ -3316,53 +2293,40 @@ class VllmBenchScheduler(AsyncScheduler):
 
     def _bench_stop_at_timeout_boundary(self, point_type: str) -> bool:
         """Coordinate the soft-timeout decision before starting another point."""
-        if getattr(self, "_bench_stop_requested", False):
+        if self._bench_stop_requested:
             return self._bench_transition_to_timeout_done()
-        results = getattr(self, "_bench_results", [])
-        skipped_points = getattr(self, "_bench_skipped_points", [])
-        if not results and not skipped_points:
-            return False
-        if len(results) == self._bench_expected_points:
+        if self._bench_completed_points == self._bench_expected_points:
             return False
         if not self._bench_grid or self._bench_grid[0].point_type != point_type:
             return False
 
-        next_benchmark_id = self._bench_grid[0].benchmark_id
         stop_requested = self._bench_soft_timeout_elapsed()
         if self._bench_synchronizer is not None:
-            stop_requested = self._bench_synchronizer.synchronize_boundary(
-                next_benchmark_id,
-                stop_requested,
-                stop_deadline_monotonic=self._bench_deadline_monotonic,
-            )
+            with self._bench_peer_exchange():
+                stop_requested = self._bench_synchronizer.synchronize_boundary(
+                    self._bench_grid[0].benchmark_id,
+                    stop_requested,
+                    stop_deadline_monotonic=self._bench_config.deadline,
+                )
         if not stop_requested:
             return False
 
-        if results:
-            last_point = results[-1].point
-        else:
-            last_point = skipped_points[-1].point
-        self._bench_request_timeout_stop(last_point)
+        self._bench_request_timeout_stop()
         return self._bench_transition_to_timeout_done()
-
-    def _bench_finish_timing(self) -> None:
-        if getattr(self, "_bench_elapsed_seconds", None) is not None:
-            return
-        self._bench_start_timing()
-        start = self._bench_start_monotonic
-        assert start is not None
-        self._bench_elapsed_seconds = max(0.0, time.monotonic() - start)
-        self._bench_completed_at = _utc_now_rfc3339()
 
     def _bench_step(self) -> SchedulerOutput | None:
         """Advance the benchmark state machine.
 
         Returns a custom ``SchedulerOutput`` for fake-decode points, or
         ``None`` when normal scheduling should handle the current step
-        (prefill / warmup / cleanup cycles).
+        (hold / prefill / warmup / cleanup cycles).
         """
-        self._bench_start_timing()
-        self._bench_build_grid()
+        if self._bench_launcher_pid not in (None, os.getppid()):
+            # vLLM does not notice that the launcher was killed. The engine would hold, or measure for nobody, and
+            # keep the memory of the GPU.
+            raise RuntimeError("the launcher of the run has ended")
+        if self._bench_phase == _BenchPhase.HOLD and not self._bench_step_hold():
+            return None
         self._bench_gpu_check()
 
         if self._bench_gpu_wait is not None:
@@ -3381,21 +2345,21 @@ class VllmBenchScheduler(AsyncScheduler):
             if not self._bench_clear_prefix_cache():
                 return None  # released blocks still fenced: idle, retry next step
             if self._bench_synchronizer is not None:
-                self._bench_gpu_peer_invalid(
-                    self._bench_synchronizer.synchronize_cleanup(self._bench_gpu_own_invalid_reason())
-                )
-            self._bench_finish_timing()
+                with self._bench_peer_exchange():
+                    group_invalid = self._bench_synchronizer.synchronize_cleanup(self._bench_gpu_invalid_reason())
+                self._bench_gpu_peer_invalid(group_invalid)
+            self._bench_report("end", self._bench_end_payload())
             self._bench_deactivate()
-            self._bench_write_results()
             logger.info("Benchmark complete")
         return None
 
     def _bench_step_warmup(self) -> SchedulerOutput | None:
         if not self._bench_active_req_ids:
-            iters = self._bench_config.warmup_iterations
+            iters = self._bench_config.request["measurement"]["warmup_iterations"]
             if iters > 0:
-                self._bench_begin_warmup("global", {"prompt_lengths": [256], "max_tokens": iters})
-                injected = self._bench_inject_prefill(prompt_lens=[256], max_tokens=iters)
+                prompt_lens = [GLOBAL_WARMUP_PROMPT_TOKENS]
+                self._bench_begin_warmup("global", {"prompt_lengths": prompt_lens, "max_tokens": iters})
+                injected = self._bench_inject_prefill(prompt_lens=prompt_lens, max_tokens=iters)
                 if injected != 1:
                     self._bench_finish_warmup("warmup_injection_failed")
                 logger.info("Benchmark warmup: 1 prefill + %d decode steps", iters)
@@ -3411,9 +2375,8 @@ class VllmBenchScheduler(AsyncScheduler):
     def _bench_transition_after_warmup(self) -> None:
         self._bench_finish_warmup()
         self._bench_cleanup_requests()
-        self._bench_current_fpms.clear()
-        mode = self._bench_config.mode
-        if mode in ("prefill", "agg"):
+        self._bench_current_passes.clear()
+        if contract.PHASE_PREFILL in self._bench_phases:
             self._bench_phase = _BenchPhase.PREFILL_SWEEP
             logger.info("Benchmark: entering PREFILL_SWEEP")
         else:
@@ -3421,11 +2384,11 @@ class VllmBenchScheduler(AsyncScheduler):
             logger.info("Benchmark: entering DECODE_SWEEP")
 
     def _bench_drain_if_pending(self) -> bool:
-        """If a drain cycle is pending, discard stale FPMs and return True."""
+        """If a drain cycle is pending, discard stale passes and return True."""
         if not self._bench_drain_pending:
             return False
         self._bench_drain_pending = False
-        self._bench_current_fpms.clear()
+        self._bench_current_passes.clear()
         self._schedule_times.clear()
         return True
 
@@ -3438,32 +2401,21 @@ class VllmBenchScheduler(AsyncScheduler):
         """Real-seed shot 1 (staging): make sure every slot's chain holds real
         KV at least as deep as this point reads, by running each such prefix
         as an ordinary, unbooked prefill. Only slots whose recorded depth is
-        short of the need are injected (a slot with no past KV is never
-        seeded: vLLM rejects an empty prompt); when no slot needs seeding no
+        short of the need are injected; when no slot needs seeding no
         staging request is injected at all. The point is parked in
         ``_bench_realseed_ready``; the next scheduler pass continues with the
         warm and measured shots.
 
-        The provenance stamp is applied here, before the first possible skip,
-        so every row of this point -- measured or skipped for any reason --
-        reports ``real_prefix``.
+        The provenance stamp is applied here.
         """
         if PREFILL_REAL_SEED_REASON not in point.sample_reasons:
-            point = replace(
-                point,
-                sample_reasons=[*point.sample_reasons, PREFILL_REAL_SEED_REASON],
-            )
+            point.sample_reasons.append(PREFILL_REAL_SEED_REASON)
         chain = self._bench_realseed_chain(point.batch_size)
-        needs = [self._bench_seed_prompt_len(kv) if kv > 0 else 0 for kv in kv_read_lengths]
-        slots = [
-            slot
-            for slot, (need, depth) in enumerate(zip(needs, chain["depth"], strict=True))
-            if need > 0 and need > depth
-        ]
-        self._bench_realseed_staged = bool(slots)
+        needs = [self._bench_seed_prompt_len(kv) for kv in kv_read_lengths]
+        slots = [slot for slot, (need, depth) in enumerate(zip(needs, chain["depth"], strict=True)) if need > depth]
         if slots:
             self._bench_current_point = None
-            self._bench_current_fpms = []
+            self._bench_current_passes = []
             self._bench_begin_warmup(
                 "real_prefix_seed",
                 {
@@ -3478,10 +2430,10 @@ class VllmBenchScheduler(AsyncScheduler):
             )
             if injected != len(slots):
                 self._bench_finish_warmup("real_seed_injection_failed")
-                self._bench_skip_point(point, "real_seed_injection_failed")
-                logger.warning(
-                    "Skipping benchmark prefill point after real-seed staging injection failed: %s",
+                self._bench_point_failed(
                     point,
+                    contract.REASON_CACHED_STATE_UNAVAILABLE,
+                    f"{injected} of {len(slots)} requests that compute its prefixes were injected",
                 )
                 return
             logger.info(
@@ -3499,6 +2451,29 @@ class VllmBenchScheduler(AsyncScheduler):
         )
         self._bench_realseed_stage = "warm"
 
+    def _bench_realseed_tail(
+        self, chain: dict, salt: str, slot: int, seed_len: int, length: int, following: Sequence[int]
+    ) -> list[int]:
+        """The ``length`` tokens of a prompt behind the computed prefix of its slot, unlike all that follows it so far.
+
+        Every prompt of a slot has the cache salt of its chain, so only its tokens keep a prompt from hitting more
+        than the prefix: blocks of an earlier tail, or of the chain itself, whose text goes on with ``following``
+        and may be computed deeper than this prefix. Texts of a dataset are alike now and then. The later one then
+        starts a token further on, until its first cache unit is a new one. A tail that no hit can reach may be
+        like another: vLLM computes the last token of a prompt again, or as many as it hashes ahead.
+        """
+        unit = self._bench_cache["hash_block_tokens"]
+        can_hit = length >= unit if self.num_hash_lookahead_tokens else length > unit
+        taken = chain["tail_heads"]
+        taken.add((slot, seed_len, array("I", following).tobytes()))
+        for skipped in range(_REAL_SEED_TAIL_STARTS):
+            start = self._bench_synthetic_token_ids(salt, skipped + min(unit, length), keep=True)[skipped:]
+            head = (slot, seed_len, array("I", start).tobytes())
+            if not can_hit or head not in taken:
+                break
+        taken.add(head)
+        return self._bench_synthetic_token_ids(salt, skipped + length)[skipped:]
+
     def _bench_realseed_pending_step(self) -> bool:
         """Real-seed shots 2 and 3 for the parked point, one per scheduler
         pass once the previous shot's requests have drained.
@@ -3511,16 +2486,18 @@ class VllmBenchScheduler(AsyncScheduler):
 
         Shot 3 (measured): seeded prefix plus a fresh tail; the expected
         prefix-cache hit is validated before the requests are admitted. On a
-        miss the point is re-staged once (the depth registry lives in
-        scheduler memory while the blocks live in vLLM's LRU prefix cache,
-        so an evicted chain is healed by recomputing it) and skipped only on
-        a second miss. Returns True when a shot was issued (or the point was
-        skipped) and the caller must not start a new point.
+        hit that is too short the point is re-staged once (the depth registry
+        lives in scheduler memory while the blocks live in vLLM's LRU prefix
+        cache, so an evicted chain is healed by recomputing it) and fails only
+        on a second one. Attention-DP ranks that lost the same blocks re-stage
+        in step. A hit that is too long comes from the texts, which another
+        stage would not change, so the point fails at once. Returns True when
+        a shot was issued (or a replica was discarded) and the caller must not
+        start a new point.
         """
-        pending = getattr(self, "_bench_realseed_ready", None)
-        if pending is None:
+        if self._bench_realseed_ready is None:
             return False
-        point, kv_read_lengths, new_token_lengths = pending
+        point, kv_read_lengths, new_token_lengths = self._bench_realseed_ready
         # The caller waits for the previous preparation requests to drain.
         # Completion alone does not prove a cache hit or exact shape warming.
         self._bench_finish_warmup()
@@ -3528,7 +2505,7 @@ class VllmBenchScheduler(AsyncScheduler):
         # Reproduce the proof tokens after the cached prefix too: either the
         # legacy EAGLE block or the tokens covered by lookahead hashes. Only
         # the remaining tail differs between the warm and measured shots.
-        seed_lens = [self._bench_seed_prompt_len(kv) if kv > 0 else 0 for kv in kv_read_lengths]
+        seed_lens = [self._bench_seed_prompt_len(kv) for kv in kv_read_lengths]
         for slot, seed_len in enumerate(seed_lens):
             if chain["depth"][slot] < seed_len:
                 chain["depth"][slot] = seed_len
@@ -3538,6 +2515,7 @@ class VllmBenchScheduler(AsyncScheduler):
         ]
 
         point_key = self._bench_point_content_key(point)
+        unit = self._bench_cache["hash_block_tokens"]
 
         def prompts(tail_tag: str) -> list[list[int]]:
             # Eager warmup must not leave the measured tail in the prefix
@@ -3546,26 +2524,18 @@ class VllmBenchScheduler(AsyncScheduler):
                 tail_tag = f"{tail_tag}_eager_warmup"
             out: list[list[int]] = []
             for slot, (prompt_len, seed_len) in enumerate(zip(prompt_lens, seed_lens, strict=True)):
-                prefix = list(self._bench_synthetic_token_ids(chain["salts"][slot], seed_len)) if seed_len > 0 else []
-                tail = list(
-                    self._bench_synthetic_token_ids(
-                        f"point:{point_key}:{tail_tag}:slot{slot}",
-                        prompt_len - len(prefix),
-                    )
+                # The prefix, and the cache unit with which the text of its chain goes on.
+                seed = self._bench_synthetic_token_ids(chain["salts"][slot], min(prompt_len, seed_len + unit))
+                salt = f"point:{point_key}:{tail_tag}:slot{slot}"
+                tail = self._bench_realseed_tail(
+                    chain, salt, slot, seed_len, prompt_len - seed_len, following=seed[seed_len:]
                 )
-                out.append(prefix + tail)
+                out.append(seed[:seed_len] + tail)
             return out
 
-        # Stable prompt content must not turn a zero-KV slot into a prefix
-        # hit when aligned points repeat or content is all zeros. Isolate each
-        # warm/measured request; only positive-KV slots reuse the seeded chain.
-        cache_salts = [
-            chain["salts"][slot] if kv > 0 else f"__bench_{self._bench_seq + slot}"
-            for slot, kv in enumerate(kv_read_lengths)
-        ]
-        if getattr(self, "_bench_realseed_stage", "warm") == "warm":
+        if self._bench_realseed_stage == "warm":
             self._bench_current_point = None
-            self._bench_current_fpms = []
+            self._bench_current_passes = []
             self._bench_begin_warmup(
                 "real_prefix_shape",
                 {"point": asdict(point), "prompt_lengths": prompt_lens},
@@ -3573,26 +2543,26 @@ class VllmBenchScheduler(AsyncScheduler):
             injected = self._bench_inject_prefill(
                 prompt_lens=prompt_lens,
                 max_tokens=1,
-                cache_salts=cache_salts,
+                cache_salts=chain["salts"],
                 prompt_token_ids_list=prompts("rswarm"),
             )
             if injected != point.batch_size:
                 self._bench_finish_warmup("real_seed_warm_injection_failed")
                 self._bench_realseed_ready = None
                 self._bench_realseed_retried = False
-                self._bench_skip_point(point, "real_seed_warm_injection_failed")
-                logger.warning(
-                    "Skipping benchmark prefill point after real-seed warm injection failed: %s",
+                self._bench_point_failed(
                     point,
+                    contract.REASON_CACHED_STATE_UNAVAILABLE,
+                    f"{injected} of {point.batch_size} requests that warm its shape were injected",
                 )
                 return True
             self._bench_realseed_stage = "measure"
             return True
         self._bench_realseed_ready = None
         self._bench_realseed_stage = "warm"
-        self._bench_current_fpms = []
+        self._bench_current_passes = []
         self._bench_current_point = point
-        self._bench_expected_fpms = 1
+        self._bench_expected_passes = 1
         self._bench_extra_steps_left = 0
         # No new_step_starts() here: the seeded blocks were produced by the
         # staging/warm requests, whose forward passes completed before this
@@ -3601,13 +2571,14 @@ class VllmBenchScheduler(AsyncScheduler):
         injected = self._bench_inject_prefill(
             prompt_lens=prompt_lens,
             max_tokens=1,
-            cache_salts=cache_salts,
+            cache_salts=chain["salts"],
             expected_kv_read_tokens=list(kv_read_lengths),
             prompt_token_ids_list=prompts("rsm"),
         )
         if injected != point.batch_size:
             self._bench_current_point = None
-            if not getattr(self, "_bench_realseed_retried", False):
+            planned, hit = self._bench_wrong_hit
+            if hit < planned and not self._bench_realseed_retried:
                 # The chain the registry believed in is gone (evicted, or a
                 # stale depth after a shed): forget it and re-stage once.
                 logger.warning(
@@ -3619,10 +2590,11 @@ class VllmBenchScheduler(AsyncScheduler):
                 self._bench_realseed_stage_point(point, kv_read_lengths, new_token_lengths)
                 return True
             self._bench_realseed_retried = False
-            self._bench_skip_point(point, "real_seed_cache_validation_failed")
-            logger.warning(
-                "Skipping benchmark prefill point after real-seed cache validation failed twice: %s",
+            problem = "missed the prefix cache twice" if hit < planned else "hit more in the prefix cache than planned"
+            self._bench_point_failed(
                 point,
+                contract.REASON_CACHED_STATE_INVALID,
+                f"its computed prefixes {problem}: a request read {hit} cached tokens, planned {planned}",
             )
             return True
         self._bench_realseed_retried = False
@@ -3642,8 +2614,17 @@ class VllmBenchScheduler(AsyncScheduler):
         elif self._bench_active_req_ids:
             still_alive = any(rid in self.requests for rid in self._bench_active_req_ids)
             if (
+                self._bench_realseed_ready is not None
+                and self._bench_synchronizer is None
+                and self._bench_soft_timeout_elapsed()
+            ):
+                # These requests only prepare the parked point, which the boundary below drops. Attention-DP ranks read
+                # the clock on their own, so they finish the shot and decide together after it.
+                self._bench_finish_warmup("time_budget")
+                still_alive = False
+            if (
                 self._bench_current_point is not None
-                and not self._bench_current_fpms
+                and not self._bench_current_passes
                 and self._bench_point_result_timed_out()
             ):
                 if self._bench_gpu_begin_wait():
@@ -3662,9 +2643,18 @@ class VllmBenchScheduler(AsyncScheduler):
             self._bench_drain_pending = True
             return None
 
-        # A parked real-seed point finishes its remaining shots before any
-        # stop decision: it is already half measured and must land as a
-        # result or a skipped row, never vanish.
+        if self._bench_realseed_ready is not None:
+            # No pass of a parked point is measured yet, so between its shots it is the next point of the queue.
+            point = self._bench_realseed_ready[0]
+            self._bench_grid.appendleft(point)
+            if self._bench_stop_at_timeout_boundary("prefill"):
+                self._bench_realseed_ready = None
+                self._bench_finish_warmup()
+                if EAGER_WARMUP_REASON in point.sample_reasons:
+                    self._bench_finish_eager_warmup(point, reason="time_budget", validated=False)
+                self._bench_close_point()
+                return None
+            self._bench_grid.popleft()
         if self._bench_realseed_pending_step():
             return None
         if self._bench_stop_at_timeout_boundary("prefill"):
@@ -3672,7 +2662,7 @@ class VllmBenchScheduler(AsyncScheduler):
 
         next_point = self._bench_pop_next("prefill")
         if next_point is None:
-            if self._bench_config.mode == "agg":
+            if contract.PHASE_DECODE in self._bench_phases:
                 self._bench_phase = _BenchPhase.DECODE_SWEEP
                 logger.info("Benchmark: entering DECODE_SWEEP")
             else:
@@ -3680,23 +2670,21 @@ class VllmBenchScheduler(AsyncScheduler):
             return None
         point = next_point
 
-        self._bench_current_fpms = []
+        self._bench_current_passes = []
         self._bench_prompt_evidence = None
-        new_token_lengths = self._bench_prefill_new_token_lengths(
-            point.total_prefill_tokens, point.batch_size, point.partition, point.rows
-        )
-        kv_read_lengths = self._bench_prefill_kv_read_lengths(
-            point.total_kv_read_tokens, point.batch_size, point.partition, point.rows
-        )
-        if point.total_kv_read_tokens > 0 and self._bench_realseed_on():
+        new_token_lengths = bench_grid.expanded(bench_grid.balanced_split(point.total_prefill_tokens, point.batch_size))
+        kv_read_lengths = [0] * point.batch_size
+        if point.total_kv_read_tokens > 0:
+            unit = self._bench_cache["hash_block_tokens"]
+            kv_read_lengths = bench_grid.expanded(
+                bench_grid.balanced_split(point.total_kv_read_tokens, point.batch_size, unit)
+            )
+        if point.total_kv_read_tokens > 0 and self._bench_real_prefix:
             self._bench_realseed_retried = False
             self._bench_realseed_stage_point(point, kv_read_lengths, new_token_lengths)
             return None
         if point.total_kv_read_tokens > 0:
-            point = replace(
-                point,
-                sample_reasons=[*point.sample_reasons, PREFILL_FAKE_PREFIX_REASON],
-            )
+            point.sample_reasons.append(PREFILL_FAKE_PREFIX_REASON)
             cache_salts = [f"__bench_kv_seed_{self._bench_seq}_{index}" for index in range(point.batch_size)]
             point_key = self._bench_point_content_key(point)
             content_salts = [f"point:{point_key}:fake_prefix:slot{index}" for index in range(point.batch_size)]
@@ -3705,10 +2693,10 @@ class VllmBenchScheduler(AsyncScheduler):
                 cache_salts=cache_salts,
                 content_salts=content_salts,
             ):
-                self._bench_skip_point(point, "fake_prefix_cache_allocation_failed")
-                logger.warning(
-                    "Skipping benchmark prefill point after fake prefix-cache allocation failed: %s",
+                self._bench_point_failed(
                     point,
+                    contract.REASON_CACHED_STATE_UNAVAILABLE,
+                    f"the KV pool cannot hold its synthetic prefixes, cached tokens per request {kv_read_lengths}",
                 )
                 return None
 
@@ -3718,7 +2706,7 @@ class VllmBenchScheduler(AsyncScheduler):
             self.kv_cache_manager.new_step_starts()
 
             self._bench_current_point = point
-            self._bench_expected_fpms = 1
+            self._bench_expected_passes = 1
             self._bench_extra_steps_left = 0
             injected = self._bench_inject_prefill(
                 prompt_lens=[
@@ -3731,11 +2719,10 @@ class VllmBenchScheduler(AsyncScheduler):
                 content_salts=content_salts,
             )
             if injected != point.batch_size:
-                self._bench_current_point = None
-                self._bench_skip_point(point, "fake_prefix_cache_validation_failed")
-                logger.warning(
-                    "Skipping benchmark prefill point after fake prefix-cache validation failed: %s",
+                self._bench_point_failed(
                     point,
+                    contract.REASON_CACHED_STATE_INVALID,
+                    f"its synthetic prefixes missed the prefix cache, expected hits {kv_read_lengths}",
                 )
                 return None
             self._bench_sync_pending = True
@@ -3748,15 +2735,18 @@ class VllmBenchScheduler(AsyncScheduler):
             return None
 
         self._bench_current_point = point
-        self._bench_expected_fpms = 1
+        self._bench_expected_passes = 1
         self._bench_extra_steps_left = 0
         injected = self._bench_inject_prefill(
             prompt_lens=new_token_lengths,
             max_tokens=1,
         )
         if injected != point.batch_size:
-            self._bench_current_point = None
-            self._bench_skip_point(point, "prefill_injection_failed")
+            self._bench_point_failed(
+                point,
+                rules.REASON_INJECTION_FAILED,
+                f"{injected} of {point.batch_size} prefill requests were injected",
+            )
             return None
         self._bench_sync_pending = True
         logger.info(
@@ -3767,36 +2757,29 @@ class VllmBenchScheduler(AsyncScheduler):
         return None
 
     # ------------------------------------------------------------------
-    # KVWARM -- real-content KV warmup (design: FIX_DESIGN_DECODE_SWEEP.md #4.5)
+    # KVWARM -- real-content KV warmup
     # Mechanism: one fleet of mutually distinct real-text chains per decode
     # batch rung (ShareGPT even-half pool, built through chunked prefill and
     # then parked resident); each measurement point (B, kv) injects shadow
-    # requests that borrow the chains' block tables 1:1 (read-only, zero
-    # allocation, no manager registration) and runs the original two-step
-    # measurement. Chains live in their own registry (_kvwarm_chain_ids),
-    # with zero interference with existing benchmark bookkeeping.
+    # requests that share the full prefix blocks of the chains
+    # (reference-counted, never written) and own private tail blocks for the
+    # positions they write (_kvwarm_register_shadow), and runs the two-step
+    # measurement. Chains live in a registry of their own (_kvwarm_chain_ids).
     # ------------------------------------------------------------------
 
-    _KVWARM_DEFAULT_DATASET_URL = (
-        "https://huggingface.co/datasets/anon8231489123/"
-        "ShareGPT_Vicuna_unfiltered/resolve/main/"
-        "ShareGPT_V3_unfiltered_cleaned_split.json"
-    )
-    # Pinned digest of the default dataset. A custom DYN_BENCH_KV_WARMUP_DATASET
-    # supplies its own expectation via DYN_BENCH_KV_WARMUP_SHA256.
-    _KVWARM_DEFAULT_DATASET_SHA256 = "35f0e213ce091ed9b9af2a1f0755e9d39f9ccec34ab281cd4ca60d70f6479ba4"
-    # Socket-level timeout: a stalled endpoint must fail the download (and
-    # with it the warm-up) instead of blocking the scheduler indefinitely.
-    _KVWARM_DOWNLOAD_TIMEOUT_S = 60
     _kvwarm_native: bool = False
     # Only the current fleet resumed from a ready native stage has this guarantee.
     _kvwarm_native_active: bool = False
     _kvwarm_stage_point: BenchmarkPoint | None = None
     _kvwarm_native_resume_ids: set[str] | None = None
-    _kvwarm_stage_t0: float | None
+    _kvwarm_stage_t0: float
     _kvwarm_stage_batch: int | None
     # Stage depth by ``_kvwarm_plan_key``: a batch rung, or one native execution.
     _kvwarm_plan: dict
+    # The texts of the dataset, the tokenizer and the tokens each chain has drawn, while the run builds prompts.
+    _kvwarm_texts: list[str] | None = None
+    _kvwarm_tok: Any = None
+    _kvwarm_token_cache: dict[int, tuple[list[int], int, array]]
     # Local outcome ``(batch, ok, detail)`` of the active stage once this
     # rank's build has closed, held until the group's round says every rank
     # is done (``_kvwarm_stage_round``).
@@ -3806,49 +2789,13 @@ class VllmBenchScheduler(AsyncScheduler):
     _kvwarm_round_seq: int = 0
     # Real-KV prefill seeding state: per-batch-size seed chains, the parked
     # point with its per-request KV and new-token lengths, which shot
-    # ("warm" | "measure") comes next, and whether this point staged.
+    # ("warm" | "measure") comes next, and whether the point was staged again.
     _bench_rsc: dict[int, dict] | None = None
     _bench_realseed_ready: tuple[BenchmarkPoint, list[int], list[int]] | None = None
     _bench_realseed_stage: str = "warm"
-    _bench_realseed_staged: bool = False
     _bench_realseed_retried: bool = False
-
-    def _kvwarm_flag_on(self) -> bool:
-        """KV warm-up master switch (``DYN_BENCH_KV_WARMUP``, default on)."""
-        return os.environ.get("DYN_BENCH_KV_WARMUP", "on").lower() not in (
-            "off",
-            "0",
-            "false",
-        )
-
-    def _kvwarm_giant_threshold(self) -> int:
-        """Total-KV threshold above which a fake-injected point is measured with
-        repeated steady steps; real-KV points always repeat."""
-        return int(os.environ.get("DYN_BENCH_GIANT_KV_THRESHOLD", "1000000"))
-
-    def _kvwarm_giant_repeats(self) -> int:
-        """Steady-step repeat count for median protection: every real-KV
-        decode point and every fake-injected point above the giant threshold."""
-        return max(1, int(os.environ.get("DYN_BENCH_GIANT_KV_REPEATS", "3")))
-
-    def _kvwarm_meta_init(self) -> dict:
-        """Create (once) and return the KVWARM metadata block for results."""
-        meta = getattr(self, "_kvwarm_meta", None)
-        if meta is None:
-            meta = {
-                "enabled": self._kvwarm_flag_on(),
-                "warm_eligible": None,
-                "skip_reason": None,
-                "dataset": None,
-                "stages": [],
-                "points_real_kv": 0,
-                "points_fake_fallback": 0,
-                "points_gate_skipped": 0,
-                "giant_kv_threshold": self._kvwarm_giant_threshold(),
-                "giant_kv_repeats": self._kvwarm_giant_repeats(),
-            }
-            self._kvwarm_meta = meta
-        return meta
+    # Planned and found cached tokens of the request that last failed the check of its prefix-cache hit.
+    _bench_wrong_hit: tuple[int, int] = (0, 0)
 
     def _kvwarm_state_layer_groups(self) -> list[str]:
         """Recurrent groups, whose exact state no shared chain can provide.
@@ -3857,11 +2804,8 @@ class VllmBenchScheduler(AsyncScheduler):
         state. The shared-chain path still needs random-state mode (private
         synthetic slots) or live-state mode (the chain's deeper live state).
         """
-        manager = getattr(self, "kv_cache_manager", None)
-        config = getattr(manager, "kv_cache_config", None)
-        groups = getattr(config, "kv_cache_groups", None) or []
         names = []
-        for group in groups:
+        for group in self.kv_cache_manager.kv_cache_config.kv_cache_groups:
             if _kv_group_is_state(group):
                 names.append(next(type(spec).__name__ for spec in _kv_group_specs(group) if _kv_spec_is_state(spec)))
         return names
@@ -3882,292 +2826,71 @@ class VllmBenchScheduler(AsyncScheduler):
             and all(p in ("full", "window", "state") for p in policies)
         )
 
-    def _kvwarm_seed_regime(self, point) -> str:
-        """Row-level KV seed provenance for artifact consumers.
-
-        ``real_kv`` / ``fake_fallback`` come from the injection stamp;
-        ``legacy`` means the warm-up was switched off; ``skip:<reason>`` means
-        the gate rejected the configuration; ``unstamped`` is a decode point
-        that never reached injection (e.g. skipped before it). Prefill points
-        that read past KV are ``real_prefix`` (real-seed, see
-        ``_bench_realseed_on``) or ``fake_prefix`` (synthetic, never-computed
-        prefix blocks); prefill points without past KV, or skipped before the
-        path was chosen, are ``not_applicable``.
-        """
-        reasons = list(getattr(point, "sample_reasons", None) or [])
-        if getattr(point, "point_type", None) != "decode":
-            if PREFILL_REAL_SEED_REASON in reasons:
-                return "real_prefix"
-            if PREFILL_FAKE_PREFIX_REASON in reasons:
-                return "fake_prefix"
-            return "not_applicable"
-        if "kvwarm_real_kv" in reasons:
-            return "real_attention_kv_random_kda" if self._bench_random_kda else "real_kv"
-        if "kvwarm_fake_fallback" in reasons:
-            return "fake_attention_kv_random_kda" if self._bench_random_kda else "fake_fallback"
-        if not self._kvwarm_flag_on():
-            return "legacy"
-        meta = getattr(self, "_kvwarm_meta", None) or {}
-        if meta.get("warm_eligible") is False:
-            return f"skip:{meta.get('skip_reason')}"
-        return "unstamped"
-
-    def _kvwarm_release_heavy_state(self) -> None:
-        """Drop benchmark-only host state before the scheduler resumes serving.
-
-        The seeding texts, tokenizer, per-chain token caches and the real-text
-        prompt pool can hold hundreds of MB; none of it is needed once the
-        sweep is over (success or abort).
-        """
-        if getattr(self, "_kvwarm_chain_ids", None):
-            self._kvwarm_shed_chains()
-        for attr in (
-            "_kvwarm_texts",
-            "_kvwarm_tok",
-            "_kvwarm_token_cache",
-            "_kvwarm_chain_prompts",
-            "_bench_prefill_pool",
-        ):
-            if hasattr(self, attr):
-                setattr(self, attr, None)
-
-    def _kvwarm_warm_eligible(self) -> bool:
-        """Select native exact-context or shared-prefix attention-KV warm-up.
+    def _kvwarm_settle_strategy(self, has_expert_layers: bool) -> tuple[str, str | None]:
+        """How the decode contexts of the run are warmed, or why they are not: ``(strategy, skip reason)``.
 
         Random-state mode also admits hybrid MoE without EP: its attention
         prefixes are real, while recurrent states remain private and synthetic.
         Native warm-up instead prefills and continues each point's own requests
         for models with experts or recurrent-state layers whose layout
         qualifies (``_kvwarm_native_layout``); this needs neither expert
-        parallelism nor prefix caching.
-
-        The verdict travels in the capacity envelope (see
-        ``_bench_make_local_capacity``), so every host-local input the stage
-        builds depend on -- dataset, tokenizer, content depth -- is proven
-        here, before negotiation, rather than discovered mid-sweep on one
-        rank."""
-        cached = getattr(self, "_kvwarm_eligible_cache", None)
-        if cached is not None:
-            return cached
-        meta = self._kvwarm_meta_init()
-        eligible = False
-        reason = None
-        if not self._kvwarm_flag_on():
-            reason = "flag_off"
-        else:
-            # Lightweight test schedulers may not carry vllm_config at all;
-            # treat that as "cannot prove eligibility" rather than crashing.
-            vllm_config = getattr(self, "vllm_config", None)
-            model = getattr(vllm_config, "model_config", None)
-            hf = getattr(model, "hf_config", None)
-            hf_text = getattr(model, "hf_text_config", hf)
-            has_experts = any(
-                bool(getattr(cfg, key, 0))
-                for cfg in (hf, hf_text)
-                if cfg is not None
-                for key in (
-                    "num_local_experts",
-                    "num_experts",
-                    "n_routed_experts",
-                    "moe_num_experts",
-                )
-            )
-            prefix_on = bool(
-                getattr(
-                    getattr(self, "cache_config", None),
-                    "enable_prefix_caching",
-                    False,
-                )
-            )
-            # Native for MoE with or without EP, or recurrent-state layers; dense
-            # attention-only stays synthetic. TP-only MoE with a qualifying layout
-            # stays native, not balanced by construction: Inkling's convolution cache
-            # is a SlidingWindowSpec that the layout cannot tell apart from other
-            # finite windows, and must stay exact.
-            self._kvwarm_native = self._kvwarm_native_layout() and (
-                has_experts or bool(self._kvwarm_state_layer_groups())
-            )
-            if self._kvwarm_native:
-                if self._bench_hybrid_live_state:
-                    logger.info(
-                        "KVWARM: native exact-context warm-up computes the "
-                        "recurrent state; --benchmark-hybrid-live-state is unused"
-                    )
-                reason = self._kvwarm_probe_content()
-                eligible = reason is None
-                meta["initialization_strategy"] = "native_exact_context"
-            elif not has_experts:
-                reason = "dense_model_content_insensitive"
-            elif not prefix_on:
-                # The batch rungs rely on prefix-cache generational extension
-                # to deepen incrementally; with prefix cache off a full chain
-                # rebuild is prohibitively expensive -- prefer skipping.
-                reason = "prefix_caching_disabled"
-            elif self._kvwarm_state_layer_groups() and not self._bench_random_kda and not self._bench_hybrid_live_state:
-                reason = "hybrid_state_layers_unsupported"
-            elif self._bench_random_kda and not self._kvwarm_random_state_resolved():
-                reason = "random_state_manager_unresolved"
-            else:
-                # TP balances each expert across ranks, but activation and
-                # routing still depend on content. Pure-TP MoE needs the same
-                # real-KV preparation as EP before timing decode forwards.
-                reason = self._kvwarm_probe_content()
-                eligible = reason is None
-        meta["warm_eligible"] = eligible
-        meta["skip_reason"] = reason
-        self._kvwarm_eligible_cache = eligible
-        if not eligible:
-            logger.info("KVWARM: warm-up skipped (%s)", reason)
-        return eligible
-
-    def _kvwarm_probe_content(self) -> str | None:
-        """Prove the host-local inputs of the warm-up; return the skip reason
-        or None when every stage can be built.
-
-        Resolves (downloading and verifying on first use) and parses the
-        seeding dataset, builds the tokenizer, then counts tokens until the
-        pool is shown to hold one chain at the depth cap. A chain draws each
-        conversation at most once (``_kvwarm_chain_token_ids``), so the pool
-        must hold at least the deepest chain any stage may ask for; the
-        count stops as soon as that bound is reached, so the probe costs at
-        most one chain's worth of tokenization. The texts and tokenizer stay
-        cached for the stage builds (``_kvwarm_release_heavy_state`` drops
-        them afterwards).
+        parallelism nor prefix caching. The words are those of ``vllmbench_grid`` and ``vllmbench_rules``.
         """
-        t0 = time.monotonic()
-        try:
-            texts = self._kvwarm_load_texts()
-        except Exception as exc:
-            return f"dataset_unavailable: {exc}"
-        if not texts:
-            return "dataset_empty"
-        try:
-            tokenizer = self._kvwarm_tokenizer()
-        except Exception as exc:
-            return f"tokenizer_unavailable: {exc}"
-        need = self._kvwarm_depth_cap()
-        have = 0
-        probed = 0
-        for text in texts:
-            if have >= need:
-                break
-            have += len(tokenizer.encode(text, add_special_tokens=False))
-            probed += 1
-        if have < need:
-            return f"content_too_shallow: {have} tokens < {need}"
-        logger.info(
-            "KVWARM: content probe ok: %d conversations; the first %d hold %d "
-            "tokens against a %d-token chain cap (%.1fs)",
-            len(texts),
-            probed,
-            have,
-            need,
-            time.monotonic() - t0,
-        )
-        return None
+        none, request = bench_grid.STRATEGY_NONE, self._bench_config.request
+        if contract.PHASE_DECODE not in request["workload"]["phases"]:
+            return none, None
+        if request["state"]["decode_context"] == contract.STATE_SYNTHETIC:
+            return none, rules.SKIP_FLAG_OFF
+        state_groups = self._kvwarm_state_layer_groups()
+        # Native for MoE with or without EP, or recurrent-state layers; dense
+        # attention-only stays synthetic. TP-only MoE with a qualifying layout
+        # stays native, not balanced by construction: Inkling's convolution cache
+        # is a SlidingWindowSpec that the layout cannot tell apart from other
+        # finite windows, and must stay exact.
+        if self._kvwarm_native_layout() and (has_expert_layers or state_groups):
+            return bench_grid.STRATEGY_NATIVE, None
+        if not has_expert_layers:
+            return none, rules.SKIP_DENSE_MODEL_CONTENT_INSENSITIVE
+        if not self.cache_config.enable_prefix_caching:
+            # The batch rungs rely on prefix-cache generational extension
+            # to deepen incrementally; with prefix cache off a full chain
+            # rebuild is prohibitively expensive -- prefer skipping.
+            return none, rules.SKIP_PREFIX_CACHING_DISABLED
+        if state_groups and not self._bench_random_kda and not self._bench_hybrid_live_state:
+            return none, rules.SKIP_HYBRID_STATE_LAYERS_UNSUPPORTED
+        if self._bench_random_kda and not self._kvwarm_random_state_resolved():
+            return none, rules.SKIP_RANDOM_STATE_MANAGER_UNRESOLVED
+        # TP balances each expert across ranks, but activation and
+        # routing still depend on content. Pure-TP MoE needs the same
+        # real-KV preparation as EP before timing decode forwards.
+        return bench_grid.STRATEGY_SHARED, None
 
-    def _kvwarm_depth_cap(self) -> int:
-        """Deepest chain any stage may build. A chain whose prompt reaches
-        ``max_model_len - 1`` is reclaimed by the length stop right at its
-        prefill completion step (that step already carries the first sampled
-        token), so the cap keeps drift headroom below the model length. The
-        negotiated length applies once it exists; before negotiation the
-        local length stands in, an upper bound of the group's."""
-        return self._bench_capacity_limit("max_model_len") - (3 if self._kvwarm_native else 4)
+    def _kvwarm_release_heavy_state(self) -> None:
+        """Drop benchmark-only host state before the scheduler resumes serving.
 
-    # ------- Dataset: three-tier resolution + even-half pool + lazy tokenize -------
+        The seeding texts, tokenizer and per-chain token caches can hold
+        hundreds of MB; none of it is needed once the sweep is over (success
+        or abort).
+        """
+        if self._kvwarm_chain_ids:
+            self._kvwarm_shed_chains()
+        self._kvwarm_texts = None
+        self._kvwarm_tok = None
+        self._kvwarm_token_cache = {}
 
-    def _kvwarm_resolve_dataset(self) -> str:
-        """Return a local dataset path, downloading and verifying on first use."""
-        spec = os.environ.get("DYN_BENCH_KV_WARMUP_DATASET", self._KVWARM_DEFAULT_DATASET_URL)
-        if not spec.startswith(("http://", "https://")):
-            if not os.path.exists(spec):
-                raise RuntimeError(f"KVWARM dataset path does not exist: {spec}")
-            return spec
-        cache_root = os.environ.get("DYN_BENCH_KV_WARMUP_CACHE_DIR") or (
-            os.path.join(os.environ["HF_HOME"], os.pardir, "fpm_datasets")
-            if os.environ.get("HF_HOME")
-            else "/tmp/fpm_datasets"
-        )
-        cache_root = os.path.abspath(cache_root)
-        os.makedirs(cache_root, exist_ok=True)
-        name = os.path.basename(spec.split("?")[0]) or "kvwarm_dataset.json"
-        cached = os.path.join(cache_root, name)
-        expected_sha = os.environ.get("DYN_BENCH_KV_WARMUP_SHA256") or (
-            self._KVWARM_DEFAULT_DATASET_SHA256 if spec == self._KVWARM_DEFAULT_DATASET_URL else None
-        )
-        if os.path.exists(cached):
-            digest = self._kvwarm_sha256(cached)
-            if expected_sha and digest != expected_sha:
-                raise RuntimeError(f"KVWARM dataset cache sha mismatch: {digest} != {expected_sha}")
-            return cached
-        import urllib.request
-
-        logger.info("KVWARM: downloading dataset %s -> %s", spec, cached)
-        # Per-process temp name: same-host ranks may download concurrently;
-        # the final os.replace is atomic and both produce identical bytes.
-        tmp = f"{cached}.{os.getpid()}.part"
-        with urllib.request.urlopen(spec, timeout=self._KVWARM_DOWNLOAD_TIMEOUT_S) as resp, open(tmp, "wb") as out:
-            shutil.copyfileobj(resp, out)
-        digest = self._kvwarm_sha256(tmp)
-        if expected_sha and digest != expected_sha:
-            os.unlink(tmp)
-            raise RuntimeError(f"KVWARM dataset download sha mismatch: {digest} != {expected_sha}")
-        os.replace(tmp, cached)
-        logger.info("KVWARM: dataset cached (sha256=%s)", digest)
-        return cached
-
-    @staticmethod
-    def _kvwarm_sha256(path: str) -> str:
-        """Stream-hash ``path`` (sha256 hex digest)."""
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
-        return h.hexdigest()
-
-    def _kvwarm_load_texts(self) -> list:
-        """ShareGPT conversations -> texts; the even hash half feeds collection
-        (the odd half is reserved for held-out evaluation). An empty result
-        is a verdict for the gate (``dataset_empty``), not an error."""
-        texts = getattr(self, "_kvwarm_texts", None)
-        if texts is not None:
-            return texts
-        path = self._kvwarm_resolve_dataset()
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        texts = []
-        for item in data:
-            convs = item.get("conversations") or []
-            body = "\n".join(str(turn.get("value", "")) for turn in convs if turn.get("value"))
-            if len(body) < 64:
-                continue
-            digest = hashlib.sha256(body.encode("utf-8", "ignore")).digest()
-            if digest[0] % 2 == 0:  # even pool = collection; odd pool = eval
-                texts.append(body)
-        meta = self._kvwarm_meta_init()
-        meta["dataset"] = {
-            "path": path,
-            "sha256": self._kvwarm_sha256(path),
-            "collection_pool": "conversation_sha256_even",
-            "conversations": len(texts),
-        }
-        self._kvwarm_texts = texts
-        return texts
+    # ------- Dataset text: lazy tokenize -------
 
     def _kvwarm_tokenizer(self):
         """Lazily construct and cache the seeding-text tokenizer."""
-        tok = getattr(self, "_kvwarm_tok", None)
-        if tok is None:
+        if self._kvwarm_tok is None:
             from transformers import AutoTokenizer
 
             model = self.vllm_config.model_config
-            tok = AutoTokenizer.from_pretrained(
+            self._kvwarm_tok = AutoTokenizer.from_pretrained(
                 model.tokenizer,
                 trust_remote_code=bool(getattr(model, "trust_remote_code", False)),
             )
-            self._kvwarm_tok = tok
-        return tok
+        return self._kvwarm_tok
 
     def _kvwarm_chain_token_ids(self, chain_index: int, depth: int) -> list:
         """Deterministic chain assembly: seed = (content seed, dp_rank, chain);
@@ -4175,278 +2898,28 @@ class VllmBenchScheduler(AsyncScheduler):
         monotonically -- across generations a chain only extends, never
         recomputes (prefix-cache hits also require the chain prefix to be
         byte-stable)."""
-        cache = getattr(self, "_kvwarm_token_cache", None)
-        if cache is None:
-            cache = {}
-            self._kvwarm_token_cache = cache
-        tokens, cursor, order = cache.get(chain_index, ([], 0, None))
+        texts = self._kvwarm_texts
+        if texts is None:
+            raise RuntimeError("KVWARM: no dataset text was loaded for this run")
+        tokens, cursor, order = self._kvwarm_token_cache.get(chain_index, ([], 0, None))
         if order is None:
-            texts = self._kvwarm_load_texts()
-            seed = f"content-v1:{self._bench_content_seed}:{self._fpm_dp_rank}:{chain_index}"
-            rng = random.Random(seed)
-            order = list(range(len(texts)))
+            rng = random.Random(f"content-v1:{self._bench_content_seed}:{self._fpm_dp_rank}:{chain_index}")
+            # An array: a list of every conversation costs eight times the memory in each chain that stays, and the
+            # garbage collection walks it.
+            order = array("I", range(len(texts)))
             rng.shuffle(order)
         if len(tokens) < depth:
-            texts = self._kvwarm_load_texts()
             tok = self._kvwarm_tokenizer()
             while len(tokens) < depth and cursor < len(order):
                 tokens.extend(tok.encode(texts[order[cursor]], add_special_tokens=False))
                 cursor += 1
             if len(tokens) < depth:
-                raise RuntimeError(f"KVWARM: dataset too small for chain depth {depth} (got {len(tokens)} tokens)")
-        cache[chain_index] = (tokens, cursor, order)
+                raise _BenchmarkFailure(
+                    contract.REASON_CONTENT_TOO_SHALLOW,
+                    f"one chain of the dataset holds {len(tokens)} tokens, a prompt needs {depth}",
+                )
+        self._kvwarm_token_cache[chain_index] = (tokens, cursor, order)
         return tokens[:depth]
-
-    # ------- Ladder plan: derived entirely from the grid + the pool -------
-
-    @staticmethod
-    def _kvwarm_order_decode_points(decode_pts: list) -> list:
-        """Depth-descending reorder that leaves warmup replicas at the head.
-
-        Warmup replicas (e.g. eager-shape warmups tagged ``eager_warmup`` by
-        the grid builder) must execute before the first real point of their
-        shape, so they are exempt from the reorder and keep their original
-        relative order at the head of the decode segment.
-        """
-        pinned = [p for p in decode_pts if EAGER_WARMUP_REASON in (p.sample_reasons or [])]
-        sortable = [p for p in decode_pts if EAGER_WARMUP_REASON not in (p.sample_reasons or [])]
-        sortable.sort(key=lambda p: (-p.batch_size, -p.total_kv_read_tokens))
-        return pinned + sortable
-
-    def _kvwarm_prepare(self, mode: str) -> None:
-        """Plan warm-up stages and reorder the decode grid for chain reuse."""
-        if mode not in ("decode", "agg"):
-            return
-        if not self._kvwarm_flag_on():
-            return
-        meta = self._kvwarm_meta_init()
-        if not self._kvwarm_warm_eligible():
-            return
-        negotiated = getattr(self, "_bench_negotiated_capacity", None)
-        if negotiated is not None and not getattr(negotiated, "kvwarm_eligible", True):
-            # A peer rank could not warm up (dataset, layout); the group
-            # follows the least capable rank so every rank runs one plan.
-            meta["warm_eligible"] = False
-            meta["skip_reason"] = "peer_ineligible"
-            self._kvwarm_eligible_cache = False
-            logger.info("KVWARM: warm-up skipped (peer_ineligible)")
-            return
-        # Point reordering: the decode segment runs in (batch desc, kv desc)
-        # order. Execution order is contractually decoupled from benchmark_id
-        # order (see the grid-numbering comment), so reordering is legal.
-        points = list(self._bench_grid)
-        decode_pts = [p for p in points if p.point_type == "decode"]
-        other_pts = [p for p in points if p.point_type != "decode"]
-        decode_pts = self._kvwarm_order_decode_points(decode_pts)
-        self._bench_grid = deque(other_pts + decode_pts)
-        # Warmup depth per batch rung = max(ctx) of its deepest warmable point
-        # + 1 + steady-write headroom, capped by pool feasibility. Every
-        # real-KV point runs the repeat count of steady steps (see
-        # ``_bench_step_decode``), so the headroom is the repeat count for
-        # every point, giant or not: it must reserve the same span as
-        # ``_kvwarm_point_need`` and the block check in
-        # ``_kvwarm_register_shadow``, otherwise a covered point's shadow can
-        # need one block more than its chain holds.
-        if self._kvwarm_native:
-            plan: dict = {}
-            for point in decode_pts:
-                contexts = self._bench_decode_context_lengths(point.total_kv_read_tokens, point.batch_size)
-                injected = [max(1, context - 1) for context in contexts]
-                required = self._kvwarm_native_required_blocks(injected)
-                usable = self._bench_grid_usable_blocks(point.batch_size, reserve_watermark=True)
-                depth = max(injected)
-                plan[self._kvwarm_plan_key(point)] = (
-                    depth if required <= usable and depth <= self._kvwarm_depth_cap() else 0
-                )
-                if required > usable:
-                    meta.setdefault("capacity_fallbacks", []).append(
-                        {
-                            "benchmark_id": point.benchmark_id,
-                            "batch": point.batch_size,
-                            "total_kv_read_tokens": point.total_kv_read_tokens,
-                            "depth": depth,
-                            "required_blocks": required,
-                            "usable_blocks": usable,
-                        }
-                    )
-                    logger.warning(
-                        "KVWARM: native point batch=%d kv=%d needs %d blocks, pool has %d; using fake-KV fallback",
-                        point.batch_size,
-                        point.total_kv_read_tokens,
-                        required,
-                        usable,
-                    )
-        else:
-            repeats = self._kvwarm_giant_repeats()
-            margin = 1 + repeats
-            plan = {}
-            rung_ctxs: dict = {}
-            for p in decode_pts:
-                ctxs = self._bench_decode_context_lengths(p.total_kv_read_tokens, p.batch_size)
-                want = min(max(ctxs) + margin, self._kvwarm_depth_cap())
-                plan[p.batch_size] = max(plan.get(p.batch_size, 0), want)
-                rung_ctxs.setdefault(p.batch_size, set()).update(int(c) for c in ctxs)
-            # Shadows own private tail blocks (the admission write plus the steady
-            # headroom) on top of the shared chain prefix, drawn from the same pool
-            # while the chains are parked. Reserve them per request and per KV
-            # group; otherwise a rung whose chains fill the pool dies at injection
-            # ("Cannot get N free blocks from the pool").
-            # The pool figure is the group's negotiated one (the smallest rank's;
-            # local before negotiation), like the depth cap: the plan decides
-            # which rung every rank builds and which points it warms, and the
-            # stage round (``_kvwarm_stage_round``) relies on every rank
-            # agreeing on both.
-            worst_case_tail = self._kvwarm_shadow_tail_blocks(repeats)
-            for batch, depth in list(plan.items()):
-                # Reserve the tails the rung's OWN points take (exact per-group arithmetic
-                # at each measured context), bounded by the worst case; the worst case alone
-                # (two blocks per group) over-reserves on hybrids.
-                shadow_tail_blocks = min(
-                    worst_case_tail,
-                    max(
-                        (
-                            # the shadow is admitted at ctx - 1 with ``repeats`` steady
-                            # steps (``_bench_step_decode`` / ``_kvwarm_inject_borrowed``);
-                            # the recurrent read slot can cross a block boundary between
-                            # ctx and ctx - 1, so reserve at the admission geometry
-                            self._kvwarm_shadow_tail_blocks_for(max(1, ctx - 1), max(1, repeats))
-                            for ctx in rung_ctxs.get(batch, ())
-                        ),
-                        default=worst_case_tail,
-                    ),
-                )
-                usable = self._bench_grid_usable_blocks(batch, reserve_watermark=True)
-                # Plan against a margin of the pool: the per-request footprint estimate is a
-                # lower bound (block-boundary rounding, transient Mamba boundary blocks),
-                # and a stage whose chains do not ALL fit loses its real coverage, so a
-                # small margin buys full stages. Under attention-DP every rank must build
-                # the same stages: leave more headroom (a per-rank stall would desynchronize
-                # the ranks) -- 15% for DP>1, 5% otherwise.
-                pool_margin = 0.85 if getattr(self, "_bench_dp_size", 1) > 1 else 0.95
-                pool = int(usable * pool_margin)
-                while depth > 8 and (
-                    (
-                        self._bench_blocks_per_req(depth, apply_admission_cap=True, resident_chain=True)
-                        + shadow_tail_blocks
-                    )
-                    * batch
-                    > pool
-                ):
-                    depth -= 1
-                required = (
-                    self._bench_blocks_per_req(depth, apply_admission_cap=True, resident_chain=True)
-                    + shadow_tail_blocks
-                ) * batch
-                # The margin only steers the depth trim above; whether a stage is built at
-                # all is decided against the full pool, as upstream does (a rung already at
-                # the depth floor is not demoted by the margin).
-                if required > usable:
-                    # Reaching the depth floor does not prove the fleet fits.
-                    # This also covers an initially short chain below the floor.
-                    # Preserve the points with explicit fake-KV provenance, but
-                    # do not build a stage that violates the warmup pool budget.
-                    meta.setdefault("capacity_fallbacks", []).append(
-                        {
-                            "batch": batch,
-                            "depth": depth,
-                            "required_blocks": required,
-                            "usable_blocks": usable,
-                        }
-                    )
-                    logger.warning(
-                        "KVWARM: batch=%d depth=%d needs %d blocks including "
-                        "shadow reserves, pool has %d; using fake-KV fallback",
-                        batch,
-                        depth,
-                        required,
-                        usable,
-                    )
-                    depth = 0
-                plan[batch] = depth
-            # Slot budget: a stage parks ``batch`` chains on the worker and measures each of
-            # its points by injecting ``batch`` shadow requests on top, so ``2 * batch``
-            # request slots must exist (worker asserts "No free indices" otherwise). Rungs
-            # above that fall back to fake injection (measured after the chains are
-            # released). On models whose max_num_seqs is memory-capped (Mamba/KDA state
-            # blocks) this bites at batch > max_num_seqs / 2.
-            try:
-                slots = int(self._bench_capacity_limit("max_num_running_reqs"))
-            except (AttributeError, TypeError, ValueError):
-                # capacity unknown (e.g. partially constructed scheduler): leave the plan alone
-                slots = 0
-            if slots > 0:
-                for batch in [b for b in plan if 2 * b > slots]:
-                    plan.pop(batch)
-        self._kvwarm_plan = plan
-        # Second reordering: all warmed points first, fake fallbacks last --
-        # fake injection fills the whole pool and evicts the chains' cached
-        # blocks; interleaved between generations it demotes incremental
-        # deepening back to full rebuilds.
-        warmed_pts = [p for p in decode_pts if self._kvwarm_plan_covers(p)]
-        fake_pts = [p for p in decode_pts if not self._kvwarm_plan_covers(p)]
-        if getattr(self, "_bench_dp_size", 1) > 1 and fake_pts:
-            # Attention-DP: fake injection is not rank-consistent on the small per-rank
-            # pools (TP1): points truncate or OOM on some ranks, get skipped, and the
-            # group_prepare barrier times out (observed dep4: dozens of
-            # measured_decode_context_mismatch skips then "timed out waiting for
-            # attention-DP benchmark group_prepare"). Keep the grid real-KV only under
-            # DP; renumber so published ids stay contiguous and 1-based. Explicit
-            # manifest points carry the contract "measured or rejected with an error":
-            # never drop them silently.
-            explicit = [pt for pt in fake_pts if "explicit" in pt.sample_reasons]
-            if explicit:
-                coords = ", ".join(
-                    f"(batch={pt.batch_size}, total_kv_read_tokens={pt.total_kv_read_tokens})" for pt in explicit
-                )
-                raise RuntimeError(
-                    "KVWARM: attention-DP runs measure real-KV points only, and the "
-                    f"warm-up plan cannot cover explicit decode point(s) {coords} "
-                    "(rung depth trimmed by the per-rank pool / slot budget, or a "
-                    "native point's footprint exceeds the per-rank pool); lower "
-                    "the requested batch or context, or run without attention-DP"
-                )
-            logger.warning(
-                "KVWARM: attention-DP (dp_size=%d): dropping %d fake-fallback decode points; grid is real-KV only",
-                self._bench_dp_size,
-                len(fake_pts),
-            )
-            fake_pts = []
-            # Eager warm-up replicas are executed but their results are discarded
-            # (``_bench_save_current_point``): count only real points, as
-            # ``_bench_build_grid`` does; it assigns the final IDs afterwards.
-            self._bench_expected_points = sum(
-                EAGER_WARMUP_REASON not in pt.sample_reasons for pt in other_pts + warmed_pts
-            )
-            if not warmed_pts:
-                # The filter emptied the decode phase (e.g. a per-rank slot budget
-                # below two requests): the phase was generated, so
-                # ``_bench_build_grid`` did not record it as missing. Record it here
-                # so the artifact cannot report a complete, usable run with no decode
-                # measurements.
-                missing = getattr(self, "_bench_missing_phases", None)
-                if missing is None:
-                    missing = self._bench_missing_phases = []
-                if "decode" not in missing:
-                    missing.append("decode")
-                logger.warning(
-                    "KVWARM: attention-DP warm-up plan covers no decode point; decode phase recorded as missing"
-                )
-        self._bench_grid = deque(other_pts + warmed_pts + fake_pts)
-        self._kvwarm_chain_ids: list = []
-        self._kvwarm_chain_prompts: dict = {}
-        self._kvwarm_borrowed_ids: set = set()
-        self._kvwarm_stage_batch = None
-        self._kvwarm_stage_point = None
-        self._kvwarm_native_resume_ids = set()
-        self._kvwarm_building = False
-        self._kvwarm_stage_local = None
-        self._kvwarm_round_seq = 0
-        self._kvwarm_seq = 0
-        logger.info(
-            "KVWARM: prepared %d stage plans over %d decode points",
-            len(plan),
-            len(decode_pts),
-        )
 
     # ------- Warmup state machine (intercepts before phase dispatch) -------
 
@@ -4472,8 +2945,7 @@ class VllmBenchScheduler(AsyncScheduler):
             # Newer vLLM: the group's manager class is the allocation policy. Its
             # CircularBufferManager has no admission cap, and a bounded-replay
             # window is also left out of prefix caching but stays positional.
-            config = getattr(getattr(self, "kv_cache_manager", None), "kv_cache_config", None)
-            group = _kv_manager_group(manager, config)
+            group = _kv_manager_group(manager, self.kv_cache_manager.kv_cache_config)
             manager_cls = getattr(group, "manager_cls", None)
             return (
                 CircularBufferManager is not None
@@ -4515,109 +2987,17 @@ class VllmBenchScheduler(AsyncScheduler):
         """Every recurrent-state group maps to a manager the random-state path
         recognizes. Otherwise registration would share chain blocks positionally
         for an unmatched state manager, which random mode exists to prevent."""
-        managers = getattr(
-            getattr(getattr(self, "kv_cache_manager", None), "coordinator", None),
-            "single_type_managers",
-            (),
-        )
+        managers = self.kv_cache_manager.coordinator.single_type_managers
         matched = sum(1 for m in managers if self._kvwarm_random_state_manager(m))
         return matched >= len(self._kvwarm_state_layer_groups())
 
     def _kvwarm_manager_specs(self, manager) -> list:
-        config = getattr(getattr(self, "kv_cache_manager", None), "kv_cache_config", None)
-        return _kv_manager_specs(manager, config)
-
-    def _kvwarm_shadow_tail_blocks_for(self, ctx_len: int, headroom: int) -> int:
-        """Private tail blocks one shadow at ``ctx_len`` takes across the KV-cache groups
-        (the exact arithmetic of ``_kvwarm_register_shadow`` /
-        ``_kvwarm_shadow_pool_shortfall``): the write positions ctx .. ctx+headroom
-        minus the shared full prefix blocks; random-state groups their state-table span;
-        admission-capped groups their whole (capped) table. The worst case
-        (``_kvwarm_shadow_tail_blocks``) charges two blocks per group for any context;
-        on a hybrid with many small groups that alone pushes the large rungs over the
-        pool.
-        """
-        coordinator = getattr(getattr(self, "kv_cache_manager", None), "coordinator", None)
-        managers = getattr(coordinator, "single_type_managers", ())
-        if not managers:
-            block_size = int(getattr(self.cache_config, "block_size", 16) or 16)
-            return -(-(ctx_len + 1 + headroom) // block_size) - ctx_len // block_size
-        need = 0
-        for manager in managers:
-            bs = int(getattr(manager, "block_size", getattr(self.cache_config, "block_size", 16)))
-            if self._kvwarm_circular_table_manager(manager):
-                # Fixed ring, whatever the mode.
-                need += self._kvwarm_ring_blocks(manager)
-                continue
-            if self._kvwarm_random_state_manager(manager) or self._kvwarm_live_state_manager(manager):
-                first, end = recurrent_shadow_range(ctx_len, headroom, bs)
-                need += end - first
-                continue
-            need += -(-(ctx_len + 1 + headroom) // bs) - ctx_len // bs
-        return need
-
-    def _kvwarm_shadow_tail_blocks(self, repeats: int) -> int:
-        """Bound private attention tails and recurrent-state write positions."""
-        coordinator = getattr(getattr(self, "kv_cache_manager", None), "coordinator", None)
-        managers = getattr(coordinator, "single_type_managers", ())
-        headroom = max(2, int(repeats))
-        if not managers:
-            block_size = int(getattr(self.cache_config, "block_size", 16) or 16)
-            return 1 + -(-headroom // block_size)
-        return sum(
-            1
-            + -(
-                -(
-                    headroom
-                    + int(
-                        self._kvwarm_random_state_manager(manager)
-                        or (
-                            self._kvwarm_live_state_manager(manager)
-                            and not self._kvwarm_circular_table_manager(manager)
-                        )
-                    )
-                )
-                // manager.block_size
-            )
-            for manager in managers
-        )
+        return _kv_manager_specs(manager, self.kv_cache_manager.kv_cache_config)
 
     def _kvwarm_plan_key(self, point) -> int | tuple[int, int, int]:
         if self._kvwarm_native:
-            return (
-                point.benchmark_id,
-                point.batch_size,
-                self._bench_decode_steady_kv_tokens(point.batch_size, point.total_kv_read_tokens),
-            )
+            return (point.benchmark_id, point.batch_size, point.total_kv_read_tokens)
         return point.batch_size
-
-    def _kvwarm_native_required_blocks(self, context_lengths: list[int]) -> int:
-        """Native fleet peak, including admission and repeated steady writes.
-
-        Each align-mode state group adds one block per stage: a prefill that
-        ends on a hash boundary inside a Mamba block registers its own partial
-        tail in that group's manager, and the first decode's admission check
-        then asks the group for one block more than it allocates. The
-        coordinator sums the asks over groups.
-        """
-        repeats = min(
-            self._kvwarm_giant_repeats(),
-            max(
-                1,
-                self._bench_capacity_limit("max_model_len") - 2 - max(context_lengths),
-            ),
-        )
-        align_headroom = sum(
-            _kv_manager_mamba_cache_mode(manager) == "align"
-            for manager in self.kv_cache_manager.coordinator.single_type_managers
-        )
-        return align_headroom + sum(
-            self._bench_blocks_per_req(
-                context + 1 + repeats + self.num_lookahead_tokens,
-                apply_admission_cap=True,
-            )
-            for context in context_lengths
-        )
 
     def _kvwarm_native_pool_shortfall(self) -> int:
         """Check the remaining native allocation headroom before ranks agree."""
@@ -4629,23 +3009,20 @@ class VllmBenchScheduler(AsyncScheduler):
             for req_id in self._kvwarm_chain_ids
             for block in group.req_to_blocks[req_id]
         )
-        required = self._kvwarm_native_required_blocks(contexts)
+        required = bench_grid.native_required_blocks(self._bench_plan.inputs, [(length, 1) for length in contexts])
         return max(0, required - resident - manager.block_pool.get_num_free_blocks())
+
+    def _bench_injected_lengths(self, point: BenchmarkPoint) -> list[int]:
+        """The prompt length each request of a decode point is admitted with, one token short of its context."""
+        contexts = bench_grid.balanced_split(point.total_kv_read_tokens, point.batch_size)
+        return [max(1, context - 1) for context in bench_grid.expanded(contexts)]
 
     def _kvwarm_plan_covers(self, point) -> bool:
         """Plan-level coverage decision (independent of live chains): the shared
-        source of truth for chain building and injection dispatch."""
-        plan = getattr(self, "_kvwarm_plan", None)
-        if not plan:
+        source of truth for chain building and injection dispatch. A stage that failed covers nothing."""
+        if not self._kvwarm_plan.get(self._kvwarm_plan_key(point)):
             return False
-        depth = plan.get(self._kvwarm_plan_key(point), 0)
-        if not depth:
-            return False
-        if self._kvwarm_native:
-            return True
-        ctxs = self._bench_decode_context_lengths(point.total_kv_read_tokens, point.batch_size)
-        need = self._kvwarm_point_need()
-        return max(max(1, c - 1) for c in ctxs) + need <= depth
+        return self._bench_plan.covers(point.batch_size, point.total_kv_read_tokens)
 
     def _kvwarm_step_busy(self) -> bool:
         """DECODE_SWEEP phase: chain-fleet build/park/turnover. True = hand this
@@ -4664,27 +3041,27 @@ class VllmBenchScheduler(AsyncScheduler):
         output has drained them, so nothing draws from a pool that is still
         owed those blocks.
 
-        The soft timeout is read from the local clock, so two ranks can
+        The ranks share the deadline and read the clock on their own, so two ranks can
         evaluate the same step on opposite sides of the deadline: one starts
         the next build while the other heads for the timeout boundary and
         waits there for a peer that is building, and the group aborts on the
         protocol timeout. The window is the ranks' skew on that one step;
         closing it takes a group decision before every build, which this
         code does not make."""
-        if not getattr(self, "_kvwarm_plan", None):
+        if not self._kvwarm_plan:
             return False
         if self._bench_active_req_ids or self._bench_current_point is not None:
             return False
         if self._kvwarm_building:
-            if self._bench_soft_timeout_elapsed() or getattr(self, "_bench_stop_requested", False):
+            if self._bench_soft_timeout_elapsed() or self._bench_stop_requested:
                 # Soft timeout mid-build: never finish this fleet. Close the
                 # stage as failed so the group leaves the rung the same way.
                 closed = self._kvwarm_stage_outcome(False, {"soft_timeout": True})
             else:
                 closed = self._kvwarm_monitor_build()
             if self._bench_synchronizer is None:
-                # dp=1: the build's steps, and the step that closes it, stay
-                # idle steps for the real scheduler, as before.
+                # dp=1: the build's steps, and the step that closes it, are
+                # idle steps for the real scheduler.
                 return closed
         if self._bench_synchronizer is not None and self._kvwarm_stage_round():
             return True
@@ -4693,7 +3070,7 @@ class VllmBenchScheduler(AsyncScheduler):
         if nxt is None:
             self._kvwarm_shed_chains()
             return self._bench_frees_pending()
-        if self._bench_soft_timeout_elapsed() or getattr(self, "_bench_stop_requested", False):
+        if self._bench_soft_timeout_elapsed() or self._bench_stop_requested:
             # Soft timeout: never build another fleet. Release the chains and
             # let the decode step reach the coordinated timeout boundary.
             if self._kvwarm_chain_ids:
@@ -4731,9 +3108,7 @@ class VllmBenchScheduler(AsyncScheduler):
         if self._kvwarm_native:
             if point is None:
                 raise ValueError("native KV warm-up requires an exact benchmark point")
-            depths = [
-                max(1, context - 1) for context in self._bench_decode_context_lengths(point.total_kv_read_tokens, batch)
-            ]
+            depths = self._bench_injected_lengths(point)
         self._kvwarm_stage_point = point
         t0 = time.monotonic()
         for i, request_depth in enumerate(depths):
@@ -4798,12 +3173,12 @@ class VllmBenchScheduler(AsyncScheduler):
             # served lose real-KV coverage: every point of the batch rung for
             # shared chains, the one point for native prefills. Outside
             # attention-DP they take the fake-injection fallback; under
-            # attention-DP they are skipped, because fake injection is not
+            # attention-DP they fail the run, because fake injection is not
             # rank-consistent.
             logger.warning(
                 "KVWARM: %d chain(s) of stage batch=%s vanished during the "
                 "build; failing the stage, its points fall back to fake injection "
-                "(skipped under attention-DP)",
+                "(fatal under attention-DP)",
                 len(vanished),
                 self._kvwarm_stage_batch,
             )
@@ -4817,7 +3192,7 @@ class VllmBenchScheduler(AsyncScheduler):
         elif self._bench_synchronizer is not None:
             # Under attention-DP the rung's verdict is shared, so the pool
             # check injection repeats per point runs here for the whole rung
-            # first: a rank skipping one point on its own would fork the
+            # first: a rank failing one point on its own would fork the
             # group. The per-point check stays as the last line of defence.
             shortfall = self._kvwarm_stage_shadow_shortfall(self._kvwarm_stage_batch)
             if shortfall:
@@ -4828,7 +3203,7 @@ class VllmBenchScheduler(AsyncScheduler):
                     self._kvwarm_stage_batch,
                 )
                 return self._kvwarm_stage_outcome(False, {"pool_shortfall": shortfall})
-        secs = time.monotonic() - getattr(self, "_kvwarm_stage_t0", time.monotonic())
+        secs = time.monotonic() - self._kvwarm_stage_t0
         return self._kvwarm_stage_outcome(
             True,
             {
@@ -4890,7 +3265,8 @@ class VllmBenchScheduler(AsyncScheduler):
             ok = None
             phase = "building" if self._kvwarm_building else "none"
         self._kvwarm_round_seq += 1
-        view = synchronizer.stage_round(self._kvwarm_round_seq, batch, phase, ok)
+        with self._bench_peer_exchange():
+            view = synchronizer.stage_round(self._kvwarm_round_seq, batch, phase, ok)
         if not view.all_done:
             return phase != "none"
         if local is None:
@@ -4917,11 +3293,11 @@ class VllmBenchScheduler(AsyncScheduler):
         depth zeroed, so the points it served lose coverage
         (``_kvwarm_plan_covers`` reads the plan): the whole batch rung for
         shared chains, the one point for native prefills. Outside attention-DP
-        they take the fake-injection fallback; under attention-DP they are
-        skipped, because fake injection is not rank-consistent."""
-        meta = self._kvwarm_meta_init()
+        they take the fake-injection fallback; under attention-DP, and when the
+        request asks for real contexts, they fail the run."""
+        stages = self._kvwarm_meta["stages"]
         if ok:
-            meta["stages"].append({"batch": batch, **detail})
+            stages.append({"batch": batch, **detail})
             logger.info(
                 "KVWARM: stage ready batch=%s (%.1fs)",
                 batch,
@@ -4932,9 +3308,9 @@ class VllmBenchScheduler(AsyncScheduler):
             self._kvwarm_plan[self._kvwarm_plan_key(self._kvwarm_stage_point)] = 0
         elif batch is not None:
             self._kvwarm_plan[batch] = 0
-        meta["stages"].append({"batch": batch, "failed": True, **detail})
+        stages.append({"batch": batch, "failed": True, **detail})
         logger.warning(
-            "KVWARM: stage batch=%s failed (%s); its points fall back to fake injection (skipped under attention-DP)",
+            "KVWARM: stage batch=%s failed (%s); its points fall back to fake injection (fatal under attention-DP)",
             batch,
             detail,
         )
@@ -4945,14 +3321,12 @@ class VllmBenchScheduler(AsyncScheduler):
         point fits). Same per-point arithmetic as ``_kvwarm_inject_borrowed``
         (``_kvwarm_shadow_pool_shortfall``), with the full repeat count as
         headroom, so it bounds what injection will ask for."""
-        headroom = self._kvwarm_giant_repeats()
+        headroom = self._bench_repeats
         worst = 0
         for point in self._bench_grid:
             if point.point_type != "decode" or point.batch_size != batch or not self._kvwarm_plan_covers(point):
                 continue
-            ctxs = self._bench_decode_context_lengths(point.total_kv_read_tokens, point.batch_size)
-            injected = [max(1, ctx - 1) for ctx in ctxs]
-            worst = max(worst, self._kvwarm_shadow_pool_shortfall(injected, headroom))
+            worst = max(worst, self._kvwarm_shadow_pool_shortfall(self._bench_injected_lengths(point), headroom))
         return worst
 
     def _kvwarm_shed_chains(self) -> None:
@@ -4964,7 +3338,7 @@ class VllmBenchScheduler(AsyncScheduler):
         may still write stay behind the deferred-free fence (callers wait on
         ``_bench_frees_pending`` before drawing from the pool).
         """
-        self._bench_finish_requests(list(getattr(self, "_kvwarm_chain_ids", [])))
+        self._bench_finish_requests(list(self._kvwarm_chain_ids))
         self._kvwarm_chain_ids = []
         self._kvwarm_chain_prompts = {}
         self._kvwarm_stage_batch = None
@@ -4982,11 +3356,11 @@ class VllmBenchScheduler(AsyncScheduler):
         (``_bench_step_decode``), and ``_kvwarm_register_shadow`` checks the
         chain blocks against the same ``injected + 1 + headroom`` span, so
         this is the single figure both the plan margin and coverage use."""
-        return 1 + self._kvwarm_giant_repeats()
+        return 1 + self._bench_repeats
 
     def _kvwarm_covers(self, point, injected_lengths) -> bool:
         """Whether the parked chains can serve every request of ``point``."""
-        if not getattr(self, "_kvwarm_plan", None):
+        if not self._kvwarm_plan:
             return False
         if self._kvwarm_building or self._kvwarm_stage_batch is None:
             return False
@@ -5139,15 +3513,11 @@ class VllmBenchScheduler(AsyncScheduler):
 
     def _kvwarm_shadow_pool_shortfall(self, context_lengths, headroom: int) -> int:
         """Free blocks the pool lacks for the private tails of these shadows
-        (0 when they fit). Uses the per-context reserve of
-        ``_kvwarm_shadow_tail_blocks_for`` so planning, this check and the
+        (0 when they fit). Uses the per-context reserve of the grid
+        (``shadow_tail_blocks``) so planning, this check and the
         allocation in ``_kvwarm_register_shadow`` agree."""
-        manager = self.kv_cache_manager
-        free_fn = getattr(manager.block_pool, "get_num_free_blocks", None)
-        if not callable(free_fn):
-            return 0
-        need = sum(self._kvwarm_shadow_tail_blocks_for(ctx_len, headroom) for ctx_len in context_lengths)
-        return max(0, need - int(free_fn()))
+        need = sum(bench_grid.shadow_tail_blocks(self._bench_cache, ctx_len, headroom) for ctx_len in context_lengths)
+        return max(0, need - self._bench_available_blocks())
 
     def _kvwarm_take_cow_copies(self) -> list:
         """Drain the copy-on-write forks queued by shadow registration and
@@ -5186,18 +3556,18 @@ class VllmBenchScheduler(AsyncScheduler):
         # the model length): the shadow writes positions ctx .. ctx+headroom,
         # which is exactly what ``_kvwarm_point_need`` (1 + repeats) and the
         # plan margin reserve.
-        headroom = max(1, int(getattr(self, "_bench_extra_steps_left", 1)))
+        headroom = max(1, self._bench_extra_steps_left)
         shortfall = self._kvwarm_shadow_pool_shortfall(context_lengths, headroom)
         if shortfall > 0:
             # Not enough free blocks for the private tails: register nothing
             # and hand back an empty step; the caller's injection-shortfall
-            # path skips the point (explicit points still fail loudly there).
+            # path fails the point.
             # Under attention-DP the stage check (``_kvwarm_monitor_build``)
             # has already covered the rung, so this is the last line of
             # defence rather than the decision point.
             logger.warning(
                 "KVWARM: pool short of %d block(s) for %d shadow tail(s); "
-                "skipping point instead of over-referencing the chains",
+                "injecting nothing instead of over-referencing the chains",
                 shortfall,
                 len(context_lengths),
             )
@@ -5250,7 +3620,9 @@ class VllmBenchScheduler(AsyncScheduler):
             # block left referenced fails the prefix-cache reset).
             self._kvwarm_take_cow_copies()
             raise
-        self._bench_record_prompt_evidence([request.prompt_token_ids for request in new_reqs_data])
+        self._bench_prompt_evidence = bench_record.prompt_evidence(
+            request.prompt_token_ids for request in new_reqs_data
+        )
         output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=CachedRequestData.make_empty(),
@@ -5277,7 +3649,9 @@ class VllmBenchScheduler(AsyncScheduler):
         req_ids = self._kvwarm_chain_ids
         # The stage prompts are this point's injected input. The admission
         # token is a sampled continuation, which prompt evidence never covers.
-        self._bench_record_prompt_evidence([self._kvwarm_chain_prompts[req_id] for req_id in req_ids])
+        self._bench_prompt_evidence = bench_record.prompt_evidence(
+            self._kvwarm_chain_prompts[req_id] for req_id in req_ids
+        )
         self._kvwarm_native_active = True
         self._kvwarm_native_resume_ids = set(req_ids)
         self._bench_active_req_ids.update(req_ids)
@@ -5294,7 +3668,7 @@ class VllmBenchScheduler(AsyncScheduler):
         -- a shape that production decode traffic never has after its prefill.
         The step built here goes out through ``scheduled_cached_reqs`` exactly
         like a real decode iteration: a per-request delta instead of the full
-        token arrays. Only this step's FPM is recorded.
+        token arrays. The passes of these steps are what a decode point keeps.
 
         Mirrors the parent scheduler's running-request branch
         (vllm/v1/core/sched/scheduler.py); ``delay_cache_blocks=True`` matches
@@ -5317,11 +3691,10 @@ class VllmBenchScheduler(AsyncScheduler):
         ]
         if not reqs:
             return None
-        kvwarm_borrowed: set[str] = getattr(self, "_kvwarm_borrowed_ids", set())
         new_blocks: dict[str, Any] = {}
         try:
             for request in reqs:
-                if request.request_id in kvwarm_borrowed:
+                if request.request_id in self._kvwarm_borrowed_ids:
                     # KVWARM shadow: blocks borrowed from a parked chain; depth headroom
                     # already covers the steady write -- zero allocation.
                     new_blocks[request.request_id] = None
@@ -5329,7 +3702,7 @@ class VllmBenchScheduler(AsyncScheduler):
                 blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     1,
-                    num_lookahead_tokens=getattr(self, "num_lookahead_tokens", 0),
+                    num_lookahead_tokens=self.num_lookahead_tokens,
                     delay_cache_blocks=True,
                 )
                 if blocks is None:
@@ -5393,9 +3766,7 @@ class VllmBenchScheduler(AsyncScheduler):
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=[],
             new_block_ids_to_zero=(
-                (self.kv_cache_manager.take_new_block_ids() or None)
-                if getattr(self, "needs_kv_cache_zeroing", False)
-                else None
+                (self.kv_cache_manager.take_new_block_ids() or None) if self.needs_kv_cache_zeroing else None
             ),
         )
         if self._kvwarm_native:
@@ -5415,7 +3786,7 @@ class VllmBenchScheduler(AsyncScheduler):
             pass  # fall through to inject next point
 
         elif self._bench_active_req_ids:
-            if getattr(self, "_bench_extra_steps_left", 0) > 0 and not self._bench_point_result_timed_out():
+            if self._bench_extra_steps_left > 0 and not self._bench_point_result_timed_out():
                 # The steady step deliberately does NOT re-arm the READY/GO
                 # barrier: production decode steps have no per-step barrier
                 # either (ranks stay aligned through the collectives), and a
@@ -5429,11 +3800,11 @@ class VllmBenchScheduler(AsyncScheduler):
                     return steady
                 # Defensive: feasibility reserved ctx+1 slots per request, so
                 # this should be unreachable. Wait out the point deadline; the
-                # admission-only FPM then fails shape validation and the point
-                # is skipped through the normal group-synchronized save path.
+                # admission-only pass then fails shape validation
+                # through the normal group-synchronized save path.
                 return None
             if (
-                len(self._bench_current_fpms) < getattr(self, "_bench_expected_fpms", 1)
+                len(self._bench_current_passes) < self._bench_expected_passes
                 and not self._bench_point_result_timed_out()
             ):
                 return None
@@ -5458,92 +3829,64 @@ class VllmBenchScheduler(AsyncScheduler):
             self._bench_phase = _BenchPhase.DONE
             return None
 
-        context_lengths = self._bench_decode_context_lengths(point.total_kv_read_tokens, point.batch_size)
         # Steady-state measurement: admit the requests one token short so the
         # SECOND step -- a production-shaped decode step -- reads the point's
-        # context. A request must keep at least one computed token, so ctx=1
-        # entries are clamped; the point is then recorded at the coordinate
-        # the steady step actually measures.
-        injected_lengths = [max(1, ctx - 1) for ctx in context_lengths]
+        # context. A request must keep at least one computed token; the plan
+        # already names the coordinate the steady step then measures.
+        injected_lengths = self._bench_injected_lengths(point)
         self._bench_admission_kv_tokens = sum(injected_lengths)
-        steady_kv_tokens = self._bench_admission_kv_tokens + point.batch_size
-        if steady_kv_tokens != point.total_kv_read_tokens:
-            point = replace(
-                point,
-                total_kv_read_tokens=steady_kv_tokens,
-                sample_reasons=[*point.sample_reasons, "context_clamped"],
-            )
         kvwarm_real = self._kvwarm_covers(point, injected_lengths)
-        if (
-            not kvwarm_real
-            and self._kvwarm_flag_on()
-            and getattr(self, "_bench_dp_size", 1) > 1
-            and self._kvwarm_warm_eligible()
-        ):
-            # Attention-DP grids are real-KV only (``_kvwarm_prepare``); a point reaches
-            # here without coverage only when its rung's stage failed afterwards (group
-            # verdict, so every rank sees the same point). Fake injection is not
-            # rank-consistent, so record a skip instead -- explicit points raise in the
-            # skip path.
-            logger.warning(
-                "KVWARM: attention-DP point without real-KV coverage (stage failed): skipping %s",
-                point,
-            )
-            self._bench_skip_point(point, "stage_failed_under_attention_dp")
-            self._bench_current_point = None
-            self._bench_extra_steps_left = 0
+        warmed = self._bench_strategy != bench_grid.STRATEGY_NONE
+        real_only = (
+            self._bench_dp_size > 1 or self._bench_config.request["state"]["decode_context"] == contract.STATE_REAL
+        )
+        if warmed and real_only and not kvwarm_real:
+            # The plan of such a run holds covered points alone; a point reaches here without coverage only when
+            # its stage failed afterwards (group verdict, so every rank sees the same point). Fake injection is
+            # not rank-consistent, and it is not what a request for real contexts asked for.
+            stages = self._kvwarm_meta["stages"]
+            detail = f"its warm-up stage failed: {stages[-1]}" if stages else "no warm-up stage was built for it"
+            self._bench_point_failed(point, contract.REASON_CACHED_STATE_UNAVAILABLE, detail)
             return None
-        if self._kvwarm_flag_on():
-            meta = self._kvwarm_meta_init()
-            stamp: str | None
-            if kvwarm_real:
-                meta["points_real_kv"] += 1
-                stamp = "kvwarm_real_kv"
-            elif meta.get("warm_eligible") is False:
-                # The gate rejected the whole configuration, so every point uses
-                # synthetic KV and none fell back: no real-KV attempt existed. The
-                # row regime reads skip:<reason> (``_kvwarm_seed_regime``); the
-                # reason says why, for example dense_model_content_insensitive
-                # (synthetic KV is correct by construction) or dataset_empty.
-                meta["points_gate_skipped"] += 1
-                stamp = None
-            else:
-                meta["points_fake_fallback"] += 1
-                stamp = "kvwarm_fake_fallback"
-            if stamp is not None:
-                point = replace(point, sample_reasons=[*point.sample_reasons, stamp])
+        if kvwarm_real:
+            self._kvwarm_meta["points_real_kv"] += 1
+            point.sample_reasons.append(contract.REAL_STATE_STAMPS[contract.PHASE_DECODE])
+        elif warmed:
+            self._kvwarm_meta["points_fake_fallback"] += 1
+            point.sample_reasons.append(contract.SYNTHETIC_STATE_STAMPS[contract.PHASE_DECODE])
+        else:
+            # No context of the run is warmed, so every point uses synthetic KV and none fell back: the row says
+            # ``skip:<reason>``, for example dense_model_content_insensitive (synthetic KV is correct by
+            # construction).
+            self._kvwarm_meta["points_gate_skipped"] += 1
         self._bench_current_point = point
-        self._bench_current_fpms = []
+        self._bench_current_passes = []
         self._bench_prompt_evidence = None
         self._bench_extra_steps_left = 1
-        self._bench_expected_fpms = 2
-        if self._kvwarm_flag_on() and (kvwarm_real or point.total_kv_read_tokens >= self._kvwarm_giant_threshold()):
-            # Warmed points allocate nothing at steady state, so extra steps
-            # are nearly free: median protection covers all of them,
-            # eliminating sporadic timer migration; fake points keep median
-            # protection for giants only.
-            # Giant-KV timing guard (HANDOVER #6.1): repeat the steady step
-            # and take the median. A fake-injected giant that cannot fit the
-            # extra steps at the pool boundary degrades to the legacy
-            # two-step flow (warmed shadows allocate nothing, unaffected).
-            repeats = self._kvwarm_giant_repeats()
+        self._bench_expected_passes = 2
+        repeated = kvwarm_real or point.total_kv_read_tokens >= self._bench_repeat_threshold
+        if repeated and self._bench_skip_reason != rules.SKIP_FLAG_OFF:
+            # Repeat the steady step and take the median, which removes
+            # sporadic timer outliers. Warmed points allocate nothing at steady
+            # state, so the extra steps are nearly free; synthetic points get
+            # them from the repeat threshold on. A synthetic point that
+            # cannot fit the extra steps at the pool boundary runs one steady
+            # step.
             # Model-length cap: after step k, total = ctx+k <= max_model_len,
             # and runner bookkeeping writes through +1 (points at the cap
-            # fall back to the legacy single steady step automatically).
+            # run one steady step).
             # Use the negotiated limit so every DP rank executes the same steps.
             max_ctx = max(injected_lengths) + 1
-            repeats = min(
-                repeats,
-                max(1, self._bench_capacity_limit("max_model_len") - 1 - max_ctx),
-            )
+            repeats = min(self._bench_repeats, max(1, self._bench_max_model_len - 1 - max_ctx))
             if not kvwarm_real:
                 multi = sum(
-                    self._bench_blocks_per_req(max(c, 2) + repeats, apply_admission_cap=True) for c in injected_lengths
+                    bench_grid.blocks_per_request(self._bench_cache, max(c, 2) + repeats, admission_cap=True)
+                    for c in injected_lengths
                 )
-                if multi > self._bench_usable_blocks(point.batch_size, reserve_watermark=True):
+                if multi > max(0, self._bench_available_blocks() - self.kv_cache_manager.watermark_blocks):
                     repeats = 1
             self._bench_extra_steps_left = repeats
-            self._bench_expected_fpms = repeats + 1
+            self._bench_expected_passes = repeats + 1
         logger.info(
             "Benchmark decode: total_kv_reads=%d batch_size=%d",
             point.total_kv_read_tokens,
@@ -5556,489 +3899,166 @@ class VllmBenchScheduler(AsyncScheduler):
             if kvwarm_real
             else self._bench_inject_fake_decode(injected_lengths)
         )
-        if output is None or output.total_num_scheduled_tokens != point.batch_size:
-            logger.warning(
-                "Skipping benchmark decode point after request injection produced %d of %d requests: %s",
-                output.total_num_scheduled_tokens if output is not None else 0,
-                point.batch_size,
-                point,
-            )
+        injected = output.total_num_scheduled_tokens if output is not None else 0
+        if injected != point.batch_size:
             self._bench_cleanup_requests()
-            self._bench_skip_point(point, "decode_injection_failed")
-            self._bench_current_point = None
-            self._bench_extra_steps_left = 0
+            self._bench_point_failed(
+                point, rules.REASON_INJECTION_FAILED, f"{injected} of {point.batch_size} decode requests fit the pool"
+            )
             return None
         self._bench_sync_pending = True
         return output
 
     def _bench_pop_next(self, point_type: str) -> BenchmarkPoint | None:
-        while self._bench_grid:
-            pt = self._bench_grid[0]
-            if pt.point_type == point_type:
-                point = self._bench_grid.popleft()
-                if EAGER_WARMUP_REASON in point.sample_reasons:
-                    self._bench_begin_warmup("eager_shape", asdict(point), eager=True)
-                return point
-            break
-        return None
+        if not self._bench_grid or self._bench_grid[0].point_type != point_type:
+            return None
+        point = self._bench_grid.popleft()
+        self._bench_open_point = point
+        if EAGER_WARMUP_REASON in point.sample_reasons:
+            self._bench_begin_warmup("eager_shape", asdict(point), eager=True)
+        return point
 
     def _bench_point_result_timed_out(self) -> bool:
         return self._bench_point_deadline > 0 and time.monotonic() >= self._bench_point_deadline
 
+    def _bench_step_record(self, point: BenchmarkPoint) -> dict[str, Any] | None:
+        """This rank's step record of the current point, or None when no pass of it ran before the deadline."""
+        passes = [record for record, _ in self._bench_current_passes]
+        # The result of a replica is discarded, so a replica does not wait for its iteration records.
+        iterations = None
+        if EAGER_WARMUP_REASON not in point.sample_reasons:
+            iterations = self._bench_gpu_iterations(point, [ordinal for _, ordinal in self._bench_current_passes])
+        return bench_record.step_record(
+            benchmark_id=point.benchmark_id,
+            dp_rank=self._fpm_dp_rank,
+            passes=passes,
+            iterations=iterations,
+            planned_samples=self._bench_expected_passes,
+            prompts=self._bench_prompt_evidence,
+            preparation={
+                "completed_points_before": self._bench_completed_points,
+                "warmup_records_before": len(self._bench_warmup_evidence),
+            },
+        )
+
     def _bench_save_current_point(self) -> None:
-        if self._bench_current_point is not None:
-            point = self._bench_current_point
-            local_fpms = list(self._bench_current_fpms)
-            # The GPU times of the recorded samples, in sample order, when every one of them has its record.
-            gpu_times = self._bench_gpu_take_sample_times(local_fpms)
-            raw_fpms = deepcopy(local_fpms)
-            reduction = "single_step"
-            sample_indices = list(range(len(local_fpms)))
-            expected_fpms = getattr(self, "_bench_expected_fpms", 1)
-            if expected_fpms > 2 and len(local_fpms) >= 2:
-                # Giant-KV median: several adjacent steady steps, counting however
-                # many actually ran (later steady steps at pool-boundary
-                # points may fail allocation and stop early; median_of
-                # records what happened); coordinates come from the first
-                # steady step; with only admission left, fall back to the
-                # original path and let shape validation skip the point.
-                steadies = local_fpms[1:expected_fpms]
-                walls = sorted(float(f.get("wall_time", 0.0)) for f in steadies)
-                chosen = dict(steadies[0])
-                chosen["wall_time"] = walls[len(walls) // 2]
-                if gpu_times is not None:
-                    # The same reduction, applied to the GPU times of the same steady steps on their own:
-                    # the two medians may come from different steps.
-                    steady_gpu_times = sorted(gpu_times[1:expected_fpms])
-                    chosen["gpu_time"] = steady_gpu_times[len(steady_gpu_times) // 2]
-                chosen["kvwarm_giant_median_of"] = len(steadies)
-                chosen["kvwarm_steady_sample"] = True
-                local_fpms = [chosen]
-                reduction = "adjacent_upper_median"
-                sample_indices = list(range(1, 1 + len(steadies)))
-            elif expected_fpms > 1 and len(local_fpms) >= expected_fpms:
-                # Keep only the steady-state sample; the admission step is
-                # scaffolding. A rank that reached the deadline with the
-                # admission FPM alone sends it through collect_result
-                # unchanged: the shape validator rejects it
-                # (sum_decode_kv_tokens mismatch) and every rank skips the
-                # point together -- no rank ever bypasses the barrier. Both
-                # save paths mark the sample they keep as a recorded steady
-                # step, which the giant off-by-batch correction requires.
-                chosen = dict(local_fpms[-1])
-                chosen["kvwarm_steady_sample"] = True
-                local_fpms = [chosen]
-                reduction = "last_step"
-                sample_indices = [len(raw_fpms) - 1]
-            if len(local_fpms) == 1:
-                # A median combines several raw samples; its copied shape is
-                # not the execution that supplied its wall time. Observations
-                # stay attached only to their raw sample identities.
-                local_fpms[0].pop("benchmark_sample", None)
-                local_fpms[0]["benchmark_measurement"] = {
-                    "schema_version": 1,
-                    "point_key": self._bench_point_content_key(point),
-                    "dp_rank": self._fpm_dp_rank,
-                    "prompts": self._bench_prompt_evidence or {"status": "unavailable", "sha256": None, "requests": []},
-                    "preparation": {
-                        "grid_digest": self._bench_grid_digest,
-                        "completed_points_before": len(self._bench_results),
-                        "kv_seed_regime": self._kvwarm_seed_regime(point),
-                        "warmup_records_before": len(self._bench_warmup_evidence)
-                        if self._bench_warmup_evidence is not None
-                        else None,
-                    },
-                    "expected_internal_samples": expected_fpms,
-                    "raw_fpms": raw_fpms,
-                    "estimate": {
-                        "method": reduction,
-                        "raw_sample_indices": sample_indices,
-                    },
-                }
-            if self._bench_synchronizer is not None:
+        """Exchange the records of the current point, hold them against the plan and report the point.
+
+        A rank that reached the deadline with the admission pass alone, or without any, sends what it has: every
+        rank sees the same records and fails the point with the same reason, so no rank bypasses the exchange.
+        """
+        point = self._bench_current_point
+        if point is None:
+            return
+        planned = asdict(point)
+        record = self._bench_step_record(point)
+        local_records = [] if record is None else [record]
+        if self._bench_synchronizer is not None:
+            with self._bench_peer_exchange():
                 group_result = self._bench_synchronizer.collect_result(
-                    point,
-                    local_fpms,
-                    stop_deadline_monotonic=self._bench_deadline_monotonic,
-                    gpu_timing_invalid=self._bench_gpu_own_invalid_reason(),
+                    planned,
+                    local_records,
+                    stop_deadline_monotonic=self._bench_config.deadline,
+                    gpu_timing_invalid=self._bench_gpu_invalid_reason(),
                 )
-                # One clock for all ranks: GPU timing that is invalid on one rank is invalid on every rank.
-                self._bench_gpu_peer_invalid(getattr(group_result, "gpu_timing_invalid", None))
-            else:
-                group_result = _BenchmarkGroupResult(
-                    rank_results=[{"dp_rank": self._fpm_dp_rank, "fpms": local_fpms}],
-                    stop_requested=self._bench_soft_timeout_elapsed(),
-                )
-            rank_results = group_result.rank_results
-
-            expected_ranks = list(range(self._bench_dp_size))
-            actual_ranks = [result.get("dp_rank") for result in rank_results]
-            if actual_ranks != expected_ranks:
-                raise RuntimeError(
-                    f"attention-DP benchmark result ranks do not match: expected={expected_ranks} actual={actual_ranks}"
-                )
-
-            wall_times: list[float] = []
-            rank_gpu_times: list[float] = []
-            validation_failure: tuple[int, str] | None = None
-            measured_decode_totals: dict[int, int] = {}
-            for result in rank_results:
-                dp_rank = result["dp_rank"]
-                fpms = result.get("fpms")
-                if isinstance(fpms, list) and not fpms:
-                    # The point deadline elapsed before this rank recorded a
-                    # single FPM (the first pass at a fresh giant shape can
-                    # outlast the deadline where a kernel JIT-compiles or the
-                    # backend is simply slower than the validation platform).
-                    # The deadline contract is a group-synchronized skip --
-                    # the same funnel an admission-only shape mismatch takes
-                    # -- not a sweep abort.
-                    if validation_failure is None:
-                        validation_failure = (dp_rank, "no_fpm_before_deadline")
-                    continue
-                if not isinstance(fpms, list) or len(fpms) != 1:
-                    raise RuntimeError(
-                        "each self-benchmark point must produce exactly one FPM: "
-                        f"benchmark_id={point.benchmark_id} rank={dp_rank} "
-                        f"count={len(fpms) if isinstance(fpms, list) else 'invalid'}"
-                    )
-                fpm = fpms[0]
-                if fpm.get("counter_id") != point.benchmark_id:
-                    raise RuntimeError(
-                        "self-benchmark FPM counter mismatch: "
-                        f"rank={dp_rank} benchmark_id={point.benchmark_id} "
-                        f"counter_id={fpm.get('counter_id')}"
-                    )
-                if fpm.get("dp_rank") != dp_rank:
-                    raise RuntimeError(
-                        f"self-benchmark FPM rank mismatch: result_rank={dp_rank} fpm_rank={fpm.get('dp_rank')}"
-                    )
-                wall_times.append(float(fpm.get("wall_time", 0.0)))
-                if fpm.get("gpu_time") is not None:
-                    rank_gpu_times.append(float(fpm["gpu_time"]))
-                reason = self._bench_fpm_validation_failure(point, fpm)
-                if reason is not None and validation_failure is None:
-                    validation_failure = (dp_rank, reason)
-                if point.point_type == "decode":
-                    measured_decode_totals[dp_rank] = int(
-                        fpm.get("scheduled_requests", {}).get("sum_decode_kv_tokens", -1)
-                    )
-            if (
-                point.point_type == "decode"
-                and validation_failure is None
-                and len(set(measured_decode_totals.values())) > 1
-            ):
-                # Giant fake-KV points may run one batch short of the plan; the
-                # normalization below must move every rank to the SAME coordinate,
-                # otherwise the rank artifacts disagree and the merge rejects them.
-                odd = next(
-                    r
-                    for r, m in measured_decode_totals.items()
-                    if m != measured_decode_totals[rank_results[0]["dp_rank"]]
-                )
-                validation_failure = (odd, "giant_measured_coordinate_mismatch")
-
-            if EAGER_WARMUP_REASON in point.sample_reasons:
-                self._bench_finish_eager_warmup(
-                    point,
-                    reason=validation_failure[1] if validation_failure else None,
-                    validated=True,
-                    failed_dp_rank=validation_failure[0] if validation_failure else None,
-                )
-                # Warmup replicas are best-effort scaffolding and must be
-                # discarded BEFORE the shape-validation skip: recording one
-                # as a skipped point would flip the published artifact to
-                # unusable/invalid (both gates require skipped_points == 0)
-                # even though every real measurement succeeded.
-                if validation_failure is not None:
-                    logger.warning(
-                        "Discarding eager-shape warmup result with mismatched shape on ADP rank %d: point=%s reason=%s",
-                        validation_failure[0],
-                        point,
-                        validation_failure[1],
-                    )
-                else:
-                    logger.debug("Discarding eager-shape warmup result: %s", point)
-                self._bench_current_point = None
-                self._bench_current_fpms = []
-                self._bench_point_deadline = 0.0
-                if group_result.stop_requested:
-                    self._bench_request_timeout_stop(point)
-                return
-
-            if validation_failure is not None:
-                dp_rank, reason = validation_failure
-                logger.warning(
-                    "Skipping benchmark point after measured shape mismatch on ADP rank %d: point=%s reason=%s",
-                    dp_rank,
-                    point,
-                    reason,
-                )
-                self._bench_skip_point(point, reason)
-                self._bench_current_point = None
-                self._bench_current_fpms = []
-                self._bench_point_deadline = 0.0
-                if group_result.stop_requested:
-                    self._bench_request_timeout_stop(point)
-                return
-
-            if point.point_type == "decode":
-                # Benign giant-KV fake off-by-batch (accepted by
-                # _bench_fpm_validation_failure): the steady step measured one token per
-                # request short of the declared coordinate. Record the point AT THE
-                # MEASURED coordinate so the artifact stays self-consistent -- the
-                # collector re-checks scheduled.sum_decode_kv_tokens ==
-                # point.total_kv_read_tokens exactly and fails the whole cell otherwise.
-                measured = set(measured_decode_totals.values())
-                if len(measured) == 1:
-                    m = measured.pop()
-                    if m > 0 and m != point.total_kv_read_tokens:
-                        point = replace(
-                            point,
-                            total_kv_read_tokens=m,
-                            sample_reasons=[
-                                *point.sample_reasons,
-                                "giant_fake_off_by_batch",
-                            ],
-                        )
-                        # Every rank keyed its measurement evidence at the
-                        # declared coordinate before the exchange; the merge
-                        # requires point_key to name the recorded point.
-                        point_key = self._bench_point_content_key(point)
-                        for fpm in local_fpms + [fpm for result in rank_results for fpm in result["fpms"]]:
-                            measurement = fpm.get("benchmark_measurement")
-                            if isinstance(measurement, dict):
-                                measurement["point_key"] = point_key
-            self._bench_results.append(
-                BenchmarkPointResult(
-                    point=point,
-                    fpms=local_fpms,
-                )
+            # One clock for all ranks: GPU timing that is invalid on one rank is invalid on every rank.
+            self._bench_gpu_peer_invalid(group_result.gpu_timing_invalid)
+        else:
+            group_result = _BenchmarkGroupResult(
+                rank_results=[{"dp_rank": self._fpm_dp_rank, "fpms": local_records}],
+                stop_requested=self._bench_soft_timeout_elapsed(),
             )
-            group = {
-                "benchmark_id": point.benchmark_id,
-                "point": asdict(point),
-                "expected_dp_ranks": expected_ranks,
-                "complete": True,
-                "wall_time": max(wall_times, default=0.0),
-                "rank_results": rank_results,
-            }
-            if rank_gpu_times and len(rank_gpu_times) == len(rank_results):
-                # The slowest rank, as for the wall time.
-                group["gpu_time"] = max(rank_gpu_times)
-            elif self._bench_gpu is not None and self._bench_gpu.valid:
-                # A measured point without a GPU time on every rank: the run cannot end as GPU-timed.
-                self._bench_gpu.invalidate(f"point_without_gpu_time:benchmark_id={point.benchmark_id}")
-            self._bench_iteration_groups.append(group)
-            if group_result.stop_requested and len(self._bench_results) < self._bench_expected_points:
-                self._bench_request_timeout_stop(point)
+
+        rank_records = self._bench_rank_records(point, group_result.rank_results)
+        problem: tuple[int, str] | None = None
+        for rank, rank_record in rank_records.items():
+            reason = bench_record.point_problem(planned, rank_record)
+            if reason is not None:
+                problem = (rank, reason)
+                break
+
+        if EAGER_WARMUP_REASON in point.sample_reasons:
+            self._bench_finish_eager_warmup(
+                point,
+                reason=problem[1] if problem else None,
+                validated=True,
+                failed_dp_rank=problem[0] if problem else None,
+            )
+            # Warmup replicas are best-effort scaffolding: a mismatch says
+            # nothing about the real point of the shape, which is held to its
+            # own passes.
+            if problem is not None:
+                logger.warning(
+                    "Discarding eager-shape warmup result with mismatched shape on ADP rank %d: point=%s reason=%s",
+                    problem[0],
+                    point,
+                    problem[1],
+                )
+            else:
+                logger.debug("Discarding eager-shape warmup result: %s", point)
+        elif problem is not None:
+            rank, reason = problem
+            measured = rank_records[rank]
+            shown = "no pass" if measured is None else measured["scheduled_requests"]
+            raise _BenchmarkFailure(reason, f"rank {rank} measured {shown} for {planned}")
+        else:
+            if self._fpm_dp_rank == 0:
+                state, state_method = bench_record.row_state(
+                    planned, self._bench_skip_reason, random_state=self._bench_random_kda
+                )
+                self._bench_report(
+                    "measured",
+                    {"point": planned, "state": state, "state_method": state_method, "rank_fpms": rank_records},
+                )
+            self._bench_completed_points += 1
+        self._bench_close_point()
+        if group_result.stop_requested and self._bench_completed_points < self._bench_expected_points:
+            self._bench_request_timeout_stop()
+
+    def _bench_rank_records(self, point: BenchmarkPoint, rank_results: Sequence[dict]) -> dict[int, dict | None]:
+        """The step record of every rank for a point, None where a rank has none. Anything else is a fault."""
+        expected_ranks = list(range(self._bench_dp_size))
+        actual_ranks = [result.get("dp_rank") for result in rank_results]
+        if actual_ranks != expected_ranks:
+            raise RuntimeError(
+                f"attention-DP benchmark result ranks do not match: expected={expected_ranks} actual={actual_ranks}"
+            )
+        records: dict[int, dict | None] = {}
+        for result in rank_results:
+            dp_rank, fpms = result["dp_rank"], result["fpms"]
+            if not fpms:
+                # The point deadline elapsed before this rank recorded a
+                # single pass (the first pass at a fresh giant shape can
+                # outlast the deadline where a kernel JIT-compiles or the
+                # backend is simply slower than the validation platform).
+                records[dp_rank] = None
+                continue
+            identities = [(fpm.get("counter_id"), fpm.get("dp_rank")) for fpm in fpms]
+            if identities != [(point.benchmark_id, dp_rank)]:
+                raise RuntimeError(
+                    "each rank must send exactly one step record of the point: "
+                    f"benchmark_id={point.benchmark_id} rank={dp_rank} got (counter_id, dp_rank)={identities}"
+                )
+            records[dp_rank] = fpms[0]
+        return records
+
+    def _bench_close_point(self) -> None:
+        """Forget the point that was measured or discarded."""
+        self._bench_open_point = None
         self._bench_current_point = None
-        self._bench_current_fpms = []
+        self._bench_current_passes = []
+        self._bench_extra_steps_left = 0
         self._bench_point_deadline = 0.0
 
-    def _bench_fpm_validation_failure(self, point: BenchmarkPoint, fpm: dict) -> str | None:
-        scheduled = fpm.get("scheduled_requests", {})
-        batch_size_key = "num_prefill_requests" if point.point_type == "prefill" else "num_decode_requests"
-        if scheduled.get(batch_size_key) != point.batch_size:
-            return "measured_batch_size_mismatch"
-        if point.point_type == "prefill":
-            if scheduled.get("sum_prefill_tokens") != point.total_prefill_tokens:
-                return "measured_prefill_tokens_mismatch"
-            if scheduled.get("sum_prefill_kv_tokens") != point.total_kv_read_tokens:
-                return "measured_kv_read_mismatch"
-        elif scheduled.get("sum_decode_kv_tokens") != point.total_kv_read_tokens:
-            # Giant-KV fake points: the repeated-steady-step fake path measures exactly
-            # one token per request short of the declared coordinate (measured ==
-            # declared - batch, all requests admitted). That is a <0.1% context shift on
-            # a giant point; ``_bench_save_current_point`` records it at the MEASURED
-            # coordinate instead of skipping the point and failing the strict
-            # all-or-nothing publish gate. The admission step has the same total, so
-            # the correction requires a recorded steady sample (``kvwarm_steady_sample``,
-            # set by both save paths): a point that hit its deadline with the admission
-            # FPM alone stays a validation skip. Fake means any warm-up point without
-            # real KV: gate-skipped points take the same path but carry no stamp.
-            measured = scheduled.get("sum_decode_kv_tokens")
-            if (
-                self._kvwarm_flag_on()
-                and "kvwarm_real_kv" not in (point.sample_reasons or ())
-                and point.total_kv_read_tokens >= self._kvwarm_giant_threshold()
-                and measured == point.total_kv_read_tokens - point.batch_size
-                and bool(fpm.get("kvwarm_steady_sample"))
-            ):
-                return None
-            return "measured_decode_context_mismatch"
-        return None
+    def _bench_point_failed(self, point: BenchmarkPoint, reason: str, detail: str) -> None:
+        """End the run at a point that cannot be measured as planned.
 
-    def _bench_skip_point(self, point: BenchmarkPoint, reason: str) -> None:
-        if "explicit" in point.sample_reasons:
-            raise RuntimeError(f"benchmark_id={point.benchmark_id}: explicit benchmark point failed: {reason}")
-        if EAGER_WARMUP_REASON in point.sample_reasons:
-            self._bench_finish_eager_warmup(point, reason=reason, validated=False)
-            # Warmup replicas are best-effort scaffolding on EVERY failure
-            # path, not just shape validation: fake-prefix allocation,
-            # injection shortfall, and validation failures all land here,
-            # and a single skipped-point entry flips the published artifact
-            # to unusable/invalid (both gates require skipped_points == 0).
-            logger.warning(
-                "Discarding failed eager-shape warmup replica instead of recording a skipped point: reason=%s point=%s",
-                reason,
-                point,
-            )
-            return
-        self._bench_skipped_points.append(SkippedBenchmarkPoint(point=point, reason=reason))
-
-    # -- Results output -------------------------------------------------
-
-    def _bench_write_results(self) -> None:
-        self._bench_finish_timing()
-        completed_points = len(self._bench_results)
-        skipped_points = len(self._bench_skipped_points)
-        missing_phases = list(getattr(self, "_bench_missing_phases", []))
-        error = getattr(self, "_bench_grid_error", None)
-        dp_size = getattr(self, "_bench_dp_size", 1)
-        iteration_groups = list(getattr(self, "_bench_iteration_groups", []))
-        measured_iteration_seconds = sum(float(group.get("wall_time", 0.0)) for group in iteration_groups)
-        gpu_timing = self._bench_gpu_finish(iteration_groups)
-        elapsed_seconds = float(self._bench_elapsed_seconds or 0.0)
-        timing_valid = (
-            bool(self._bench_started_at)
-            and bool(self._bench_completed_at)
-            and measured_iteration_seconds <= elapsed_seconds + 1e-12
-        )
-        coverage_complete = completed_points == self._bench_expected_points
-        stop_reason = getattr(self, "_bench_stop_reason", None)
-        status = (
-            "failed"
-            if error is not None
-            else "partial"
-            if stop_reason is not None and not coverage_complete
-            else "complete"
-        )
-        usable = (
-            error is None
-            and completed_points > 0
-            and len(iteration_groups) == completed_points
-            and all(group.get("complete") for group in iteration_groups)
-            and skipped_points == 0
-            and not missing_phases
-            and timing_valid
-        )
-        output = {
-            "schema_version": BENCHMARK_RESULT_SCHEMA_VERSION,
-            **({"kvwarm": self._kvwarm_meta} if getattr(self, "_kvwarm_meta", None) is not None else {}),
-            "artifact_type": "rank",
-            "producer": bench_producer_block(),
-            "status": status,
-            "valid": coverage_complete
-            and len(iteration_groups) == completed_points
-            and all(group.get("complete") for group in iteration_groups)
-            and skipped_points == 0
-            and not missing_phases
-            and error is None
-            and timing_valid,
-            "usable": usable,
-            "stop_reason": stop_reason if status == "partial" else None,
-            "timing_valid": timing_valid,
-            "run_id": getattr(self, "_bench_run_id", None),
-            "grid_digest": getattr(self, "_bench_grid_digest", None),
-            "timing": {
-                "started_at": self._bench_started_at,
-                "completed_at": self._bench_completed_at,
-                "benchmark_elapsed_seconds": elapsed_seconds,
-                "measured_iteration_seconds": measured_iteration_seconds,
-                **gpu_timing.get("timing", {}),
-            },
-            **gpu_timing.get("top_level", {}),
-            "dp": {
-                "rank": getattr(self, "_fpm_dp_rank", 0),
-                "size": dp_size,
-            },
-            "synchronization": {
-                "enabled": dp_size > 1,
-                "coordinator_rank": 0,
-                "port": (int(os.environ.get(ENV_FPM_PORT, str(DEFAULT_FPM_PORT))) + dp_size if dp_size > 1 else None),
-            },
-            "coverage": {
-                "expected_points": self._bench_expected_points,
-                "completed_points": completed_points,
-                "skipped_points": skipped_points,
-            },
-            "config": asdict(self._bench_config),
-            "limits": {
-                "max_num_scheduled_tokens": self.max_num_scheduled_tokens,
-                "max_num_running_reqs": self.max_num_running_reqs,
-                "max_model_len": self.max_model_len,
-                "block_size": self.block_size,
-                "num_gpu_blocks": self.cache_config.num_gpu_blocks,
-                "configured_max_batch_size": self.max_num_running_reqs,
-                "feasible_max_batch_size": getattr(self, "_bench_feasible_max_decode_batch_size", 0),
-            },
-            "recurrent_state": {
-                "initialization": "random" if self._bench_random_kda else "unchanged",
-                "policy": RANDOM_KDA_POLICY if self._bench_random_kda else None,
-                "uniform_bound": RANDOM_KDA_BOUND if self._bench_random_kda else None,
-            },
-            "measurement_protocol": self._bench_measurement_protocol(),
-            "warmup_evidence": {
-                "status": "recorded" if self._bench_warmup_evidence is not None else "unavailable",
-                "records": [msgspec.to_builtins(asdict(record)) for record in self._bench_warmup_evidence or []],
-            },
-            "measurement_policy": {
-                "decode": "steady_state_second_step",
-                "prefill": "single_step",
-            },
-            # Provenance for the synthetic prompt content: a vocab-size
-            # lookup failure silently reverts prompts to all-zeros, whose
-            # MoE bias this schema exists to rule out -- consumers must be
-            # able to tell the two artifact populations apart.
-            "synthetic_prompts": {
-                "mode": ("salted_random" if getattr(self, "_bench_vocab_size", 0) > 1 else "zeros"),
-                "vocab_size": getattr(self, "_bench_vocab_size", 0),
-            },
-            "capacity": {
-                "common": (
-                    asdict(negotiated_capacity)
-                    if (negotiated_capacity := getattr(self, "_bench_negotiated_capacity", None)) is not None
-                    else None
-                ),
-            },
-            "cudagraph": {
-                "mode": getattr(self, "_bench_cudagraph_mode", "NONE"),
-                "prefill_mode": getattr(self, "_bench_prefill_cudagraph_mode", "NONE"),
-                "decode_mode": getattr(self, "_bench_decode_cudagraph_mode", "NONE"),
-                "max_capture_size": getattr(self, "_bench_max_cudagraph_capture_size", 0),
-                "capture_sizes": getattr(self, "_bench_cudagraph_capture_sizes", []),
-                "prefill_capture_sizes": getattr(self, "_bench_prefill_capture_sizes", []),
-                "decode_capture_sizes": getattr(self, "_bench_decode_capture_sizes", []),
-            },
-            **({"engine": self._bench_engine} if getattr(self, "_bench_engine", None) is not None else {}),
-            "results": [
-                {
-                    "point": asdict(r.point),
-                    "kv_seed_regime": self._kvwarm_seed_regime(r.point),
-                    "fpms": r.fpms,
-                }
-                for r in self._bench_results
-            ],
-            "iteration_groups": iteration_groups,
-            "skipped_points": [
-                {
-                    "point": asdict(skipped.point),
-                    "kv_seed_regime": self._kvwarm_seed_regime(skipped.point),
-                    "reason": skipped.reason,
-                }
-                for skipped in self._bench_skipped_points
-            ],
-            "missing_phases": missing_phases,
-            "error": error,
-        }
-        dest = self._bench_config.output_path
-        tmp = dest + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(output, f, indent=2)
-        os.replace(tmp, dest)
-        logger.info(
-            "Benchmark results written to %s (%d points)",
-            dest,
-            len(self._bench_results),
-        )
+        Warmup replicas are best-effort scaffolding on every failure path:
+        one that cannot be prepared or injected is discarded, and the sweep
+        goes on.
+        """
+        if EAGER_WARMUP_REASON not in point.sample_reasons:
+            raise _BenchmarkFailure(reason, detail)
+        self._bench_finish_eager_warmup(point, reason=reason, validated=False)
+        logger.warning("Discarding failed eager-shape warmup replica: reason=%s (%s) point=%s", reason, detail, point)
+        self._bench_close_point()

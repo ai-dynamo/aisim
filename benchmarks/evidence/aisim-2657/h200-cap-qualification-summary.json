@@ -1,0 +1,172 @@
+{
+  "dataset": "local staged H200 SXM Qwen3-32B-FP8 vLLM 0.34.0 TP2",
+  "profile_sha256": "cc00f3ef0262df76463a3be0f708f672386997a06aa211e7371aadcccf92d513",
+  "before_resolver_commit": "6dfbb649d381d1f6f7083174f336a61587573b37",
+  "after_resolver_commit": "8bdf54d27da933eb555d527860d3bb1e2c8f8c28",
+  "uncapped_native_comparison": {
+    "queries": 85,
+    "exact_queries": 76,
+    "leave_one_out_prefill_queries": 9,
+    "unsupported": 0,
+    "zero_or_missing_draw_support_points": 0,
+    "latency_changes": 0,
+    "support_weight_changes": 0,
+    "material_energy_changes": 9,
+    "max_abs_energy_change_pct": 14.356837258117206
+  },
+  "uncapped_energy_formulas": {
+    "before": "interpolated latency multiplied by weighted mean draw",
+    "after": "sum of weight multiplied by each endpoint latency and draw"
+  },
+  "uncapped_energy_deltas": [
+    {
+      "id": "fold/0",
+      "workload": [
+        "prefill",
+        1,
+        16,
+        1024
+      ],
+      "change_pct": 0.23006303603982925
+    },
+    {
+      "id": "fold/1",
+      "workload": [
+        "prefill",
+        1,
+        16,
+        2048
+      ],
+      "change_pct": 0.2333623675905061
+    },
+    {
+      "id": "fold/2",
+      "workload": [
+        "prefill",
+        1,
+        24,
+        1024
+      ],
+      "change_pct": 2.327259318353514
+    },
+    {
+      "id": "fold/3",
+      "workload": [
+        "prefill",
+        1,
+        2048,
+        0
+      ],
+      "change_pct": 14.356837258117206
+    },
+    {
+      "id": "fold/4",
+      "workload": [
+        "prefill",
+        2,
+        4096,
+        1024
+      ],
+      "change_pct": -0.008576466717580278
+    },
+    {
+      "id": "fold/5",
+      "workload": [
+        "prefill",
+        4,
+        4096,
+        0
+      ],
+      "change_pct": 10.28822021006044
+    },
+    {
+      "id": "fold/6",
+      "workload": [
+        "prefill",
+        4,
+        4096,
+        1024
+      ],
+      "change_pct": -0.0024196681624344407
+    },
+    {
+      "id": "fold/7",
+      "workload": [
+        "prefill",
+        4,
+        8192,
+        1024
+      ],
+      "change_pct": 0.00022498079990107556
+    },
+    {
+      "id": "fold/8",
+      "workload": [
+        "prefill",
+        4,
+        8192,
+        2048
+      ],
+      "change_pct": -0.005390983172248731
+    }
+  ],
+  "independent_measured_cap_checks": {
+    "fresh_512_w_holdouts_between_475_and_550": {
+      "phase": "prefill",
+      "targets": 11,
+      "resolutions": {
+        "tgp_interpolation": 11
+      },
+      "latency_supported": 11,
+      "latency_support_pct": 100.0,
+      "latency_p90_ape_pct": 1.271143584184986,
+      "latency_response_mae_pp": 1.2633972691627042,
+      "latency_support_pass": true,
+      "latency_absolute_pass": true,
+      "latency_response_pass": true,
+      "power_supported": 11,
+      "power_support_pct": 100.0,
+      "power_p90_ape_pct": 0.38262664323859275,
+      "power_response_mae_pp": 0.16103794893201653,
+      "power_support_pass": true,
+      "power_absolute_pass": true,
+      "power_response_pass": true
+    },
+    "archived_551_to_699_w_windows": {
+      "targets": 51,
+      "latency_supported": 51,
+      "latency_raw_p90_pct": 1.5764143937369357,
+      "latency_normalized_p90_pct": 1.2682312961802777,
+      "latency_response_mae_pp": 0.7017153236694448,
+      "draw_supported": 51,
+      "draw_raw_p90_pct": 1.9419927275036164,
+      "draw_normalized_p90_pct": 2.4670926749640554,
+      "draw_response_mae_pp": 1.1300608933200544
+    },
+    "recovered_frozen_555_to_660_w_queries": {
+      "targets": 8,
+      "latency_supported": 8,
+      "latency_raw_p90_pct": 5.83167839855927,
+      "latency_normalized_p90_pct": 1.1391398932248498,
+      "latency_response_mae_pp": 0.756426817321218,
+      "draw_supported": 8,
+      "draw_raw_p90_pct": 2.4837687199415703,
+      "draw_normalized_p90_pct": 2.2589581440276563,
+      "draw_response_mae_pp": 0.8830078954631421
+    },
+    "replay_coverage": {
+      "cases": 15,
+      "caps_w": [
+        475,
+        550,
+        600,
+        650,
+        700
+      ],
+      "latency_coverage_pct": 100,
+      "lowest_power_coverage_pct": 100.0,
+      "fallback": "deny"
+    }
+  },
+  "publication_scope": "Aggregate qualification results and relative changes only. Measured profile and per-query traces are held separately."
+}

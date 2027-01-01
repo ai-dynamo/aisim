@@ -30,6 +30,7 @@ online correction (or when correction is disabled). Enabled correction can
 change the public estimate. This does not establish support for visual inputs
 or KDA speculative verification.
 
+K3.1 is collected by Dynamo's vLLM worker alone (`--fpm-vllm-producer dynamo`).
 FP8 collection requires `--fpm-attention-backend=flashmla` or `trtllm_mla`.
 For the K3.1 vLLM runtime these request `FLASHMLA_SPARSE` and
 `FLASHINFER_MLA_SPARSE`, respectively, with FP8 indexer keys. The model-facing
@@ -100,6 +101,8 @@ appends fused all-reduce at tag 51 and fused MoE at tag 52. Under schema 33,
 `HostEmbedding` appends at tag 53 and TRT-LLM Nemotron Shortcut appends `Gdp`
 (tag 54), `NvsaContext` (tag 55), and `NvsaGeneration` (tag 56) while preserving
 existing v33 encodings (older v33 readers reject unknown tail tags on decode).
+Schema 35 adds nullable `FpmForwardOp.tgp_cap_w`. Its reader rejects schema 34
+payloads.
 
 ## Hybrid FPM/OP deprecation and migration
 
@@ -307,11 +310,12 @@ CUDA-event interval of one engine step, from the start of the worker's
 `execute_model` to the return of `sample_tokens`, as vLLM 0.35.0 and later
 report it in their iteration records. A prefill row is its one step. A decode
 row is the last steady step (`single_sample`, count 1) or the upper median of
-up to three steady steps (`actual_upper_median`, count at least 2). The steady
-steps of one point are adjacent steps of the same requests, each with one more
-KV token per request than the step before. An `actual_upper_median` row of this
-policy carries the workload coordinates of the first of them and the upper
-median of their times, so its time can be that of the second or the third step.
+several steady steps, three by default (`actual_upper_median`, count at least
+2). The steady steps of one point are adjacent steps of the same requests, each
+with one more KV token per request than the step before. An
+`actual_upper_median` row of this policy carries the workload coordinates of the
+first of them and the upper median of their times, so its time can be that of
+the second or the third step.
 
 The sidecar and row contract is the one of `vllm_native_ar_model_step_cuda_v1`,
 except for those coordinates of an upper median:
@@ -319,8 +323,8 @@ backend `vllm`, schema 7, `timing_scope: model_step_cuda` on the sidecar and on
 every row, the sample fields listed above, the full text AR execution identity,
 and no speculative-round timing. Neither policy prices the verify step of a
 draft scheme (an FPM target with an operation-level draft); readiness and the
-query reject it. The two policies differ in KV provenance only. The
-self-benchmark times single steps on state that it seeds itself, not a
+query reject it. Beside that, the two policies differ in KV provenance only.
+The self-benchmark times single steps on state that it seeds itself, not a
 continuous serving window, so this policy admits every `kv_seed_regime` that a
 `dynamo_native_single_sample_v1` row of a full text cell may carry:
 
@@ -328,7 +332,7 @@ continuous serving window, so this policy admits every `kv_seed_regime` that a
 |---|---|
 | `real_kv` | Reached through real forward passes |
 | `skip:<reason>` | A warm-up that the protocol leaves out on purpose, such as the fabricated KV of a dense model (`skip:dense_model_content_insensitive`) |
-| `fake_fallback` | Fabricated after the real warm-up was not reached |
+| `fake_fallback` | Fabricated where the real warm-up was not reached, or because the run was asked for fabricated contexts |
 | `legacy`, null or no column | No recorded warm-up |
 
 The loader handles these rows as it handles single-sample rows. A
@@ -351,42 +355,16 @@ The two clocks of the self-benchmark time different intervals of the same step:
 The host clock therefore holds the hand-over of the step to the workers and of
 its output back to the engine. The CUDA-event time holds the forward pass and
 sampling with the gaps in which the host submits the step, and no scheduling,
-hand-over, waiting or detokenization.
+hand-over, waiting or detokenization. In the
+[GPU runs of two small models](../../../benchmarks/evidence/fpm_vllmbench_selfbench_api_20270101/README.md#the-two-clocks)
+the two were close for prefill and for decode with async scheduling, and the GPU
+time of a decode step was clearly the shorter one with the synchronous scheduling
+of a memory observation.
 
 A decode interval of the host clock is the time between two outputs. It is the
-steady step only when the engine was still working on that step as it read the
-previous output:
-
-- **Which engines.** With vLLM's in-process executor (`UniProcExecutor`) the
-  engine thread submits a step itself, before it reads the output of the step
-  before. vLLM chooses that executor itself only for an engine of one worker
-  (TP, PP and DP of 1) that is started without `--distributed-executor-backend`;
-  a command can also name it (`uni`). With worker processes
-  (`--distributed-executor-backend mp`, tensor parallelism above 1, attention
-  DP) the submission is a message to the workers, and the interval is the
-  step.
-- **Which step.** With the in-process executor the last non-empty step of a
-  point, the one a `last_step` reduction retains, has nothing submitted after
-  it, so its interval holds no submission. The interval is the step when the
-  GPU sets the pace. When the host sets the pace it is short, by at most the
-  time the engine thread took to submit that step; a step without a CUDA graph
-  is executed while it is submitted, so its reading then says nothing about its
-  cost. Prefill steps, and steady steps with another step after them (the upper
-  median of three steady steps), are not affected.
-- **Both producers.** Dynamo's vLLM worker and AISim's launcher read the same on
-  the same engine flags: the protocol and the formula are Dynamo's.
-- **Collector cells.** Every vLLM cell that the collector renders, for either
-  producer, passes `--distributed-executor-backend mp`, so collector cells are
-  not affected. AISim's launcher started by hand uses the same backend unless
-  the command names one, and warns when the engine runs the in-process
-  executor.
-- **`gpu_time`** is not affected: it does not depend on when the engine reads an
-  output.
-
-The [evidence record](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md)
-holds the runs behind these statements: both producers with the in-process
-executor and with worker processes, engines with TP 2 and with two attention-DP
-ranks, and collector cells. It also says what was not run.
+steady step, because every vLLM cell runs its model workers in processes of
+their own (`--distributed-executor-backend mp`, for either producer): the engine
+only waits for the output of the step.
 
 ### Consuming a measured round
 
@@ -480,6 +458,20 @@ Direct prefill first uses an exact measurement or interpolates new-token counts 
 
 Both orders stay within measured bounds at the same batch size and selected cell. Neither uses SOL, synthetic `fake_fallback` rows, or extrapolation. The fallback is part of `method: direct` and needs no extra setting; decode interpolation is unchanged. Detailed evidence reports `cross_kv_interpolation` for the usual token-first order and `kv_first_interpolation` for the fallback, with weights flattened to original measurements. Additional query coverage does not establish interpolation accuracy or matching CUDA graph execution regimes.
 
+A vLLM profile measured with a fixed prefill CUDA Graph limit can declare it
+in its parquet sidecar as `prefill_cuda_graph_max_tokens`, a positive integer.
+Use the inclusive limit from the measured serving configuration. The limit
+applies only to `method: direct`. Both direct interpolation orders use only
+measurements on the query's side of the limit. Exact rows still resolve, and a
+query with missing same-regime support returns unsupported coverage. For mixed
+steps, the limit applies to the `P + B` token coordinate. SOL ignores the field.
+All prefill rows in the table must share the limit, so the collector refuses to
+add prefill rows from another collection plan to a table that declares one.
+Publication and sealed-commit validation accept the field only for vLLM, and
+only as a positive integer that fits in a 32-bit unsigned value. A present null
+or any other value is rejected before either published file changes. Profiles
+that omit the field keep their existing lookup behavior.
+
 Readiness is phase-specific: prefill needs real prefill rows, decode needs real
 decode rows, and aggregated needs both. A ready table still can lack an individual
 query's measured domain. Missing timing and pending [resource memory](../memory.md)
@@ -571,9 +563,15 @@ Ordinary replay uses this returned model for FPM timing and emits
 pass with one `estimate_forward_pass_time_ms()` query over every attention-DP
 rank (see [engine replay timing](../configuration.md#engine-replay-timing)).
 A vLLM or TensorRT-LLM rank that computes prefill alongside decode steps runs
-as one forward: the prefill at the rank's exact totals plus only the latency
-the decode requests add, `max(0, decode - decode_pass_baseline)` at their
-totals. A tuned model applies the online correction of that mixed iteration,
+as one forward: a prefill lookup at every token the pass computes, plus
+`max(0, decode - decode_pass_baseline)` at the decode totals. With `P` new
+prefill tokens and `B` decode requests, the prefill lookup uses `P + B` tokens
+and the rank's own prefill request and KV totals. The pass baseline is a decode
+pass of the same `B` requests at their smallest measured KV, so the difference
+keeps only their added KV cost; the `B` in the prefill lookup carries their
+token cost. The static mixed step uses the same composition. The prefill table
+must therefore cover `P + B`, and a prefill curve without points near a CUDA
+graph boundary interpolates across it. A tuned model applies the online correction of that mixed iteration,
 so the pass costs what `estimate_forward_pass_time_ms()` returns for it.
 Measured SD-round profiles define no such decode share: their mixed rank costs
 the prefill plus a full decode round as one forward. Without online corrections
@@ -717,22 +715,23 @@ Detailed per-query support and weights are described in the [Python API](../api/
 
 ## Measured power (schema 8)
 
-Schema 8 adds measured GPU power to vLLM and SGLang self-benchmark tables
-and to the pinned TRT-LLM 1.3.0rc29 observer tables. It is the only whole-forward table
+Schema 8 adds measured GPU power to self-benchmark tables of Dynamo's vLLM worker
+and of SGLang, and to the pinned TRT-LLM 1.3.0rc29 observer tables. AISim's own
+vLLM launcher measures no power. It is the only whole-forward table
 that supplies operation energy. Where V1 publishes that power, and where it
 does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
 
 ### Table contract
 
 - The sidecar declares `schema_version: 8` and the power-window policy of its
-  `backend`; no other sidecar field is added. Each backend has exactly one
-  schema-8 policy:
+  `backend`. The supported policies are listed by backend.
 
   | `backend` | `measurement_policy` |
   |---|---|
   | `vllm` | `dynamo_native_single_sample_power_window_v1` |
   | `sglang` | `sglbench_single_sample_power_window_v1` |
   | `trtllm` | `trtllm_observer_single_sample_power_window_v1` |
+  | `vllm` | `dynamo_native_settled_tgp_window_v1` |
 
   A schema-8 pair with any other backend, or with another backend's policy,
   is rejected. Every other policy stays at schema 6 or 7 and is latency-only.
@@ -765,11 +764,53 @@ rows into an existing schema-6 or 7 pair, or latency-only rows into a schema-8
 pair, before writing anything; publish to a clean destination or collect every
 cell with the same `--fpm-measure-power` setting.
 
-The accuracy dataset gate selects the expected schema-8 policy from the
+For ordinary power-window pairs, the accuracy dataset gate selects the expected schema-8 policy from the
 configuration's backend, then validates the sidecar policy, the selector and
 row bindings, the DOUBLE column and the power values before it admits a pair. Its Gym worker adapter still
 rejects schema 7 and 8 execution identities as unsupported, so passing artifact
 validation does not establish predictor support or measured serving accuracy.
+
+#### Cap-aware vLLM profiles
+
+vLLM profiles with the `dynamo_native_settled_tgp_window_v1` policy provide
+default-TGP energy from the baseline rows when measured draw is available.
+The usual [Replay power coverage gate](../power.md#supported-paths) applies.
+Only the native reader loads these pairs; the Python data library and
+`aisim data validate` reject the policy.
+Synthetic contract tests verify baseline latency and power readback. The
+direct method also supports Replay lookup at a requested cap through
+`estimator_config.fpm_interpolation.tgp_cap_w`. Its qualification is tracked in
+[AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
+The Gym accuracy dataset gate rejects the settled-TGP policy.
+
+The settled-window policy is the discriminator for cap-aware pairs. Readers
+that lack this policy reject the pair. The sidecar also requires
+`tgp_limits` as one JSON object, with positive integer `default_mw`,
+`min_mw`, `max_mw`, and `increment_mw` fields. These describe the verified
+common GPU power settings in milliwatts. The default must be within the
+bounds and on the setting grid starting at the minimum.
+
+| Parquet column | Type | Meaning |
+| --- | --- | --- |
+| `enforced_tgp_cap_mw` | Nullable INT32 | Verified setting in mW per GPU. Null identifies the baseline run at default TGP. A measured cap can equal default TGP and remains a separate row. |
+| `nominal_tier_bps` | Nullable INT32 | Target fraction of baseline draw in basis points, from 1 through 10,000. Leave null for baseline and explicit watt targets. |
+| `power_w` | Nullable DOUBLE | Observed mean draw in W per GPU, including valid measurements above default TGP. |
+
+The enforced cap extends the physical row key. Each capped observation must
+share an execution identity and workload coordinate with a baseline row.
+When a pair records DCP, every row must record a positive DCP size that
+divides its TP size. Pairs may also omit the DCP column entirely. When DCP
+is recorded, reuse and legacy explicit checkpoints require a single DCP group
+to contain every requested workload point. Lookup selects one DCP identity,
+so separate groups cannot cover the request together.
+Only baselines populate the ordinary workload indexes. Capped observations
+are indexed by workload and enforced setting. Cached prefill and decode rows
+require real KV provenance.
+
+Apply and verify the setting on each GPU before active warmup. Collect the
+median iteration latency and average draw over the same settled window. For
+decode, discard the warmup requests and use a fresh scored request set seeded
+to the target KV.
 
 ### Measurement method
 
@@ -828,11 +869,13 @@ only.
 
 ### From rows to operation energy
 
-The SOL and direct methods blend each row's power with the same weights as its
-latency, using the anchors selected by that method: exact hits, curve
-interpolation, SOL transfer, decode brackets and the decode pass baseline. The FPM operation then returns
-`energy_wms = power_w * latency_ms` for the query. A prefill clamp scales
-latency and energy and leaves power unchanged.
+The SOL and direct methods use the anchors selected by that method: exact
+hits, curve interpolation, SOL transfer, decode brackets and the decode pass
+baseline. The SOL method blends each row's power with the same weights as its
+latency, then returns `energy_wms = power_w * latency_ms` for the query. The
+direct method blends energy instead: each contributing endpoint adds
+`weight * latency_ms * power_w`, and `energy_wms` is the sum. A prefill clamp
+scales latency and energy and leaves power unchanged.
 
 A query that touches a row without power, whether as an exact hit, an
 interpolation neighbour, a bracket side or a boundary-hold anchor, returns
@@ -840,7 +883,8 @@ energy 0. Its latency is unchanged. Energy 0 is the missing-data sentinel, so
 the query counts as uncovered and coverage drops by exactly its latency.
 Queries whose rows all carry power stay covered.
 
-In a non-speculative mixed step, the prefill contributes its own energy.
+In a non-speculative mixed step, the prefill lookup at `P + B` tokens
+contributes its own energy.
 Effective decode energy is `max(0, E_target - E_floor)` only when the marginal
 latency is positive and both target and KV-floor baseline queries have power;
 otherwise it is zero. Coverage is tracked per component, so powered prefill

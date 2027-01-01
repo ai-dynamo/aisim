@@ -18,6 +18,7 @@ from collector.fpm_forward.config import FPMCollectionOptions, add_fpm_arguments
 from collector.fpm_forward.database import (
     POWER_WINDOW_MEASUREMENT_POLICY,
     SINGLE_SAMPLE_MEASUREMENT_POLICY,
+    TGP_MEASUREMENT_POLICY,
     TRTLLM_POWER_MEASUREMENT_POLICY,
     aggregate_cell,
     validate_formal_database_commit,
@@ -586,6 +587,279 @@ def test_latency_gated_power_round_trips_through_the_power_window_publication(tm
     assert validate_formal_database_commit(parquet, metadata, plan)["schema_version"] == 8
 
 
+@pytest.fixture
+def cap_aware_publication(tmp_path):
+    plan, cell, cell_dir = _tp2_gated(tmp_path)
+    (baseline,) = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    baseline.update(
+        measurement_policy=TGP_MEASUREMENT_POLICY,
+        enforced_tgp_cap_mw=None,
+        nominal_tier_bps=None,
+        kv_seed_regime="real_kv",
+        power_w=704.0,
+    )
+    limits = dict(default_mw=700_000, min_mw=350_000, max_mw=700_000, increment_mw=1_000)
+    floor = dict(baseline, enforced_tgp_cap_mw=475_000, latency_ms=6.0, power_w=None)
+    return plan, baseline, floor, dict(systems_root=tmp_path / "systems" / "data", tgp_limits=limits)
+
+
+def test_cap_aware_publication_merges_separate_enforced_settings(cap_aware_publication):
+    plan, baseline, floor, options = cap_aware_publication
+    limits = options["tgp_limits"]
+    top = dict(baseline, enforced_tgp_cap_mw=700_000, nominal_tier_bps=10_000, power_w=695.0)
+
+    parquet, metadata, _ = write_formal_database(plan, [baseline, top], **options)
+    write_formal_database(plan, [floor], **options)
+    assert validate_formal_database_commit(parquet, metadata, plan)["tgp_limits"] == limits
+    table = pq.read_table(parquet)
+    assert str(table.schema.field("enforced_tgp_cap_mw").type) == "int32"
+    assert table["enforced_tgp_cap_mw"].to_pylist() == [None, 475_000, 700_000]
+    assert table["power_w"].to_pylist() == [704.0, None, 695.0]
+    assert table["latency_ms"].to_pylist() == [4.0, 6.0, 4.0]
+
+    committed = parquet.read_bytes(), metadata.read_bytes()
+    with pytest.raises(ValueError, match="duplicate cap-aware FPM physical row key"):
+        write_formal_database(plan, [floor, floor], **options)
+    with pytest.raises(ValueError, match="unsupported enforced TGP cap"):
+        write_formal_database(plan, [dict(floor, enforced_tgp_cap_mw=475_100)], **options)
+    with pytest.raises(ValueError, match="different TGP contracts"):
+        write_formal_database(plan, [floor], **dict(options, tgp_limits=dict(limits, increment_mw=500)))
+    ordinary = dict(baseline, measurement_policy=POWER_WINDOW_MEASUREMENT_POLICY)
+    del ordinary["enforced_tgp_cap_mw"], ordinary["nominal_tier_bps"]
+    with pytest.raises(ValueError, match="different TGP contracts"):
+        write_formal_database(plan, [ordinary], systems_root=options["systems_root"])
+    assert (parquet.read_bytes(), metadata.read_bytes()) == committed
+
+
+def test_cap_aware_publication_validates_distinct_dcp_baselines(cap_aware_publication):
+    plan, baseline, floor, options = cap_aware_publication
+    cell_id = baseline["cell_id"]
+    point = {key: baseline[key] for key in ("batch_size", "total_prefill_tokens", "total_kv_read_tokens")}
+    plan.options.benchmark_points_json = json.dumps({"decode": [point]})
+    rows = [dict(row, dcp=dcp) for dcp in (1, 2) for row in (baseline, floor)]
+
+    parquet, metadata, _ = write_formal_database(plan, rows, **options)
+
+    assert (
+        validate_formal_database_commit(parquet, metadata, plan, reused_cell_ids=(cell_id,))["tgp_limits"]
+        == options["tgp_limits"]
+    )
+    table = pq.read_table(parquet)
+    assert set(zip(table["dcp"].to_pylist(), table["enforced_tgp_cap_mw"].to_pylist(), strict=True)) == {
+        (1, None),
+        (1, 475_000),
+        (2, None),
+        (2, 475_000),
+    }
+
+
+def test_cap_aware_reuse_requires_one_dcp_group_to_cover_requested_points(cap_aware_publication):
+    plan, baseline, _, options = cap_aware_publication
+    cell_id = baseline["cell_id"]
+    point_a = {key: baseline[key] for key in ("batch_size", "total_prefill_tokens", "total_kv_read_tokens")}
+    point_b = dict(point_a, total_kv_read_tokens=point_a["total_kv_read_tokens"] + 128)
+    point_c = dict(point_a, total_kv_read_tokens=point_a["total_kv_read_tokens"] + 256)
+    row_b = dict(baseline, total_kv_read_tokens=point_b["total_kv_read_tokens"])
+    row_c = dict(baseline, total_kv_read_tokens=point_c["total_kv_read_tokens"])
+    rows = [
+        dict(baseline, dcp=1),
+        dict(row_b, dcp=1),
+        dict(baseline, dcp=2),
+        dict(row_c, dcp=2),
+    ]
+    parquet, metadata, _ = write_formal_database(plan, rows, **options)
+
+    plan.options.benchmark_points_json = json.dumps({"decode": [point_a, point_b]})
+    assert (
+        validate_formal_database_commit(parquet, metadata, plan, reused_cell_ids=(cell_id,))["tgp_limits"]
+        == options["tgp_limits"]
+    )
+    plan.options.benchmark_points_json = json.dumps({"decode": [point_a, point_b, point_c]})
+    with pytest.raises(ValueError, match="does not cover requested coordinates"):
+        validate_formal_database_commit(parquet, metadata, plan, reused_cell_ids=(cell_id,))
+
+
+@pytest.mark.parametrize("existing_dcp", [False, True])
+def test_cap_aware_publication_rejects_mixed_dcp_presence(cap_aware_publication, existing_dcp):
+    plan, baseline, floor, options = cap_aware_publication
+    unrecorded = [baseline, floor]
+    recorded = [dict(row, dcp=2) for row in unrecorded]
+    existing, incoming = (recorded, unrecorded) if existing_dcp else (unrecorded, recorded)
+    parquet, metadata, _ = write_formal_database(plan, existing, **options)
+    committed = parquet.read_bytes(), metadata.read_bytes()
+
+    with pytest.raises(ValueError, match="DCP must be recorded for every row or omitted from every row"):
+        write_formal_database(plan, incoming, **options)
+
+    assert (parquet.read_bytes(), metadata.read_bytes()) == committed
+    assert validate_formal_database_commit(parquet, metadata, plan)["tgp_limits"] == options["tgp_limits"]
+
+
+@pytest.mark.parametrize("dcp", [None, 0, 3, True, 2.0])
+def test_cap_aware_publication_rejects_invalid_dcp(cap_aware_publication, dcp):
+    plan, baseline, _, options = cap_aware_publication
+    with pytest.raises(ValueError, match="DCP must be a positive integer that divides TP"):
+        write_formal_database(plan, [dict(baseline, dcp=dcp)], **options)
+
+
+@pytest.mark.parametrize(
+    "cap_fields",
+    [
+        {"enforced_tgp_cap_mw": None},
+        {"nominal_tier_bps": None},
+        {"measurement_policy": TGP_MEASUREMENT_POLICY},
+    ],
+)
+def test_cap_aware_publication_requires_tgp_limits(cap_aware_publication, cap_fields):
+    plan, baseline, _, options = cap_aware_publication
+    ordinary = dict(baseline, measurement_policy=POWER_WINDOW_MEASUREMENT_POLICY)
+    del ordinary["enforced_tgp_cap_mw"], ordinary["nominal_tier_bps"]
+
+    with pytest.raises(ValueError, match="cap-aware FPM publication requires tgp_limits"):
+        write_formal_database(plan, [dict(ordinary, **cap_fields)], systems_root=options["systems_root"])
+
+
+def test_cap_aware_publication_requires_vllm(cap_aware_publication):
+    plan, baseline, _, options = cap_aware_publication
+    plan.backend = "trtllm"
+    with pytest.raises(ValueError, match="cap-aware FPM measurement policy requires vLLM"):
+        write_formal_database(plan, [baseline], **options)
+
+
+@pytest.mark.parametrize("tgp_in", ["sidecar", "columns"])
+def test_schema_eight_rejects_tgp_settings_under_an_ordinary_policy(cap_aware_publication, tgp_in):
+    plan, baseline, _, options = cap_aware_publication
+    if tgp_in == "columns":
+        parquet, metadata, _ = write_formal_database(plan, [baseline], **options)
+        sidecar = json.loads(metadata.read_text())
+        sidecar["measurement_policy"] = POWER_WINDOW_MEASUREMENT_POLICY
+        del sidecar["tgp_limits"]
+    else:
+        ordinary = dict(baseline, measurement_policy=POWER_WINDOW_MEASUREMENT_POLICY)
+        del ordinary["enforced_tgp_cap_mw"], ordinary["nominal_tier_bps"]
+        parquet, metadata, _ = write_formal_database(plan, [ordinary], systems_root=options["systems_root"])
+        sidecar = dict(json.loads(metadata.read_text()), tgp_limits=options["tgp_limits"])
+
+    metadata.write_text(json.dumps(sidecar))
+    with pytest.raises(ValueError, match="FPM TGP settings require the cap-aware measurement policy"):
+        validate_formal_database_commit(parquet, metadata, plan)
+
+
+@pytest.mark.parametrize("column", ["enforced_tgp_cap_mw", "nominal_tier_bps"])
+@pytest.mark.parametrize("arrow_type", [pa.int64(), pa.null(), pa.date32()], ids=str)
+def test_cap_aware_rejects_non_int32_columns_without_changing_the_pair(cap_aware_publication, column, arrow_type):
+    plan, baseline, floor, options = cap_aware_publication
+    parquet, metadata, _ = write_formal_database(plan, [baseline], **options)
+    table = pq.read_table(parquet)
+    values = pa.nulls(len(table), type=arrow_type)
+    pq.write_table(table.set_column(table.schema.get_field_index(column), column, values), parquet)
+    sidecar = json.loads(metadata.read_text())
+    sidecar["parquet_sha256"] = hashlib.sha256(parquet.read_bytes()).hexdigest()
+    metadata.write_text(json.dumps(sidecar))
+    before = _sealed(metadata, parquet)
+
+    message = f"{column} must be a nullable Parquet INT32"
+    with pytest.raises(ValueError, match=message):
+        validate_formal_database_commit(parquet, metadata, plan)
+    with pytest.raises(ValueError, match=message):
+        write_formal_database(plan, [floor], **options)
+    assert _sealed(metadata, parquet) == before
+
+
+def test_cap_aware_collector_pair_preserves_baseline_in_rust(cap_aware_publication, monkeypatch):
+    from aisim_core.sdk.engine import EngineHandle
+    from aisim_core.sdk.operations.fpm_forward import _CELL_MATCH_COLUMNS, _norm_identity
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    plan, baseline, floor, options = cap_aware_publication
+    parquet, _, _ = write_formal_database(plan, [baseline, floor], **options)
+    systems = options["systems_root"].parent
+    spec = Path(__file__).resolve().parents[3] / "src" / "aisim_core" / "systems" / f"{plan.system}.yaml"
+    (systems / spec.name).write_bytes(spec.read_bytes())
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    database = PerfDatabase(plan.system, plan.backend, parquet.parent.name, systems_root=str(systems))
+    handle = EngineHandle.for_database(database, systems_path=str(systems))
+    op = {
+        "FpmForward": {
+            "name": "fpm_forward_decode",
+            "phase": "decode",
+            "model_path": plan.model_path,
+            "match_identity": [_norm_identity(baseline[key]) for key in _CELL_MATCH_COLUMNS],
+            "sol_ops": [],
+            "interpolation": "direct",
+        }
+    }
+    batch = baseline["batch_size"]
+    (result,) = handle.evaluate_ops_json(
+        json.dumps([op]), is_context=False, batch_size=batch, s=baseline["total_kv_read_tokens"] // batch
+    )
+    # The Python writer supplied 4 ms at 704 W for the baseline and 6 ms without
+    # draw for the 475 W sample. The uncapped native query uses the baseline.
+    assert result[1:3] == (4.0, 4.0 * 704.0)
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"nominal_tier_bps": 0}, "invalid nominal_tier_bps"),
+        ({"nominal_tier_bps": 10_001}, "invalid nominal_tier_bps"),
+        ({"kv_seed_regime": None}, "measured KV provenance"),
+        ({"workload_kind": "prefill", "kv_seed_regime": "fake_fallback"}, "measured KV provenance"),
+    ],
+)
+def test_cap_aware_publication_rejects_invalid_rows(cap_aware_publication, changes, message):
+    plan, baseline, floor, options = cap_aware_publication
+    with pytest.raises(ValueError, match=message):
+        write_formal_database(plan, [baseline, dict(floor, **changes)], **options)
+
+
+@pytest.mark.parametrize(
+    ("limits", "message"),
+    [
+        ({}, "must specify"),
+        ({"default_mw": True, "min_mw": 350_000, "max_mw": 700_000, "increment_mw": 1_000}, "positive INT32"),
+        ({"default_mw": 700_000, "min_mw": 350_000, "max_mw": 699_000, "increment_mw": 1_000}, "bounds or increment"),
+        ({"default_mw": 700_000, "min_mw": 350_000, "max_mw": 700_000, "increment_mw": 3_000}, "bounds or increment"),
+    ],
+)
+def test_cap_aware_publication_rejects_invalid_limits(cap_aware_publication, limits, message):
+    plan, baseline, _, options = cap_aware_publication
+    with pytest.raises(ValueError, match=message):
+        write_formal_database(plan, [baseline], **dict(options, tgp_limits=limits))
+
+
+def test_cap_aware_publication_rejects_an_orphan_capped_row(cap_aware_publication):
+    plan, _, floor, options = cap_aware_publication
+    with pytest.raises(ValueError, match="capped FPM rows require matching baseline rows"):
+        write_formal_database(plan, [floor], **options)
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"latency_ms": 0.0}, "finite positive latency_ms"),
+        ({"latency_ms": float("nan")}, "finite positive latency_ms"),
+        ({"backend": "sglang"}, "vLLM backend"),
+    ],
+)
+def test_cap_aware_publication_rejects_unreadable_rows_without_replacing(cap_aware_publication, changes, message):
+    plan, baseline, floor, options = cap_aware_publication
+    parquet, metadata, _ = write_formal_database(plan, [baseline], **options)
+    committed = parquet.read_bytes(), metadata.read_bytes()
+    # Backend is part of the physical key. A non-vLLM capped row would miss the
+    # vLLM baseline before the measurement check, so publish it as its own baseline.
+    incoming = dict(floor, **changes)
+    if incoming.get("backend") != "vllm":
+        incoming["enforced_tgp_cap_mw"] = None
+        incoming["total_kv_read_tokens"] = baseline["total_kv_read_tokens"] + 128
+
+    with pytest.raises(ValueError, match=message):
+        write_formal_database(plan, [incoming], **options)
+
+    assert (parquet.read_bytes(), metadata.read_bytes()) == committed
+    assert validate_formal_database_commit(parquet, metadata, plan)["tgp_limits"] == options["tgp_limits"]
+
+
 _TRTLLM_VERSION = "1.3.0rc29"
 _TRTLLM_IMAGE_SHA256 = "c" * 64
 
@@ -672,49 +946,6 @@ def _trtllm_fixture(tmp_path, *, bundle=None, run_id="run", grid_digest="grid", 
     _edit_ranks(cell_dir, edit)
     _seal_trtllm_attempt(cell_dir, run_id=run_id, grid_digest=grid_digest)
     return plan, cell, cell_dir
-
-
-def test_sglang_power_fixture_publishes_schema_eight(tmp_path):
-    points = [_point("prefill", 1, total_kv=0), _point("prefill", 2, total_kv=0)]
-    points[0]["total_prefill_tokens"] = 8192
-    plan, cell, cell_dir = _write_cell(
-        tmp_path,
-        phase="prefill",
-        tp=2,
-        points=points,
-        powers={
-            1: {0: _power([("GPU-a", 600_000), ("GPU-b", 640_000)], window_s=2.0)},
-            2: {0: _unavailable("rank_steps_mismatch")},
-        },
-    )
-    cell = replace(cell, topology=replace(cell.topology, moe_tp=2, moe_ep=1))
-    plan.cells = (cell,)
-    plan.backend = "sglang"
-    plan.capability.is_moe = False
-    plan.runtime_backend_version = "0.5.23"
-    provenance_path = next((cell_dir / "raw").glob("*/collector-provenance.json"))
-    provenance = json.loads(provenance_path.read_text())
-    provenance["runtime"] = {"backend": "sglang", "backend_version": "0.5.23"}
-    provenance_path.write_text(json.dumps(provenance))
-
-    def add_sglang_producer(payload):
-        payload["producer"] = {
-            "sglang_version": "0.5.23",
-            "kv_cache_dtype": "fp8_e4m3",
-            "kv_cache_stored_dtype": "torch.float8_e4m3fn",
-            "tp_size": 2,
-            "attn_dp_size": 1,
-            "moe": None,
-        }
-
-    _edit_ranks(cell_dir, add_sglang_producer)
-    rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
-    parquet, metadata, _ = write_formal_database(plan, rows, systems_root=tmp_path / "systems")
-    commit = validate_formal_database_commit(parquet, metadata, plan)
-    assert commit["schema_version"] == 8
-    assert commit["measurement_policy"] == "sglbench_single_sample_power_window_v1"
-    by_tokens = {row["total_prefill_tokens"]: row["power_w"] for row in pq.read_table(parquet).to_pylist()}
-    assert by_tokens == {8192: 310.0, 257: None}
 
 
 def test_trtllm_power_fixture_publishes_schema_eight(tmp_path):

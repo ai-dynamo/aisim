@@ -27,6 +27,7 @@ from aisim.support.schema import FPMDeployment, SupportRequest
 
 from .test_onboard_model_config import _args, _files
 
+# These tests exercise the cells of Dynamo's vLLM worker.
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 

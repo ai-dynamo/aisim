@@ -314,7 +314,7 @@ def test_ar_native_cuda_policy_keeps_ar_and_speculative_measurements_separate(pr
             source_sample_count=1,
         )
         if policy == "vllm_selfbench_ar_model_step_cuda_v1":
-            # The self-benchmark's dense-model decode regime: fabricated KV, which the native AR policy refuses.
+            # A dense model decodes from fabricated KV in the self-benchmark, which the native AR policy refuses.
             row["kv_seed_regime"] = (
                 "n/a" if row["workload_kind"] == "prefill" else "skip:dense_model_content_insensitive"
             )
@@ -1598,8 +1598,8 @@ def test_generated_glm_collector_plan_preserves_backend_and_rank_local_bounds(
                 "context_length": 8192,
             },
             "workload": {"input_tokens": 1024, "output_tokens": 128, "concurrency": 8, "request_count": 8},
-            # The pinned MoE backend and vLLM 0.25.1 are collected by Dynamo's vLLM worker; the request names it,
-            # so the recorded collector command does too.
+            # The pinned MoE backend and vLLM 0.25.1 are collected by Dynamo's vLLM worker. The request names it, so
+            # the recorded collector command does too.
             "collection": {"vllm_producer": "dynamo"},
             "fpm_profile": profile,
         }

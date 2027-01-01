@@ -390,20 +390,33 @@ def _check_row_declarations(
     """Bind the rows to what the sidecar and entry declare, as native admission does (bounded scan).
 
     Returns ``(code, message)`` findings for: a row naming another system, backend or backend version than the
-    entry; a DCP that disagrees with the sidecar selector or is not positive and a divisor of ``tp``; and the
-    per-row measurement policy and repeat columns that a per-row sidecar policy requires.
+    entry; a DCP that disagrees with the sidecar selector or is not positive and a divisor of ``tp``; the
+    per-row measurement policy and repeat columns that a per-row sidecar policy requires; and a row with a
+    model-step CUDA time under the sidecar of another clock.
     """
     identity = manifest.identity
-    wanted = ["system", "backend", "backend_version", "tp", "dcp", "measurement_policy", "measurement_repeats"]
+    wanted = [
+        "system",
+        "backend",
+        "backend_version",
+        "tp",
+        "dcp",
+        "measurement_policy",
+        "measurement_repeats",
+        "timing_scope",
+    ]
     present = [name for name in wanted if name in columns]
     runtime: dict[str, set] = {"system": set(), "backend": set(), "backend_version": set()}
     dcp_pairs: set[tuple] = set()
     policy_pairs: set[tuple] = set()
+    clocks: set[str | None] = set()
     dcp_nulls = False
     for batch in pq.ParquetFile(parquet).iter_batches(batch_size=4096, columns=present):
         table = pa.Table.from_batches([batch])
         for name in runtime:
             runtime[name].update(table.column(name).unique().to_pylist())
+        for name in {"measurement_policy", "timing_scope"} & columns:
+            clocks.update(table.column(name).unique().to_pylist())
         if "dcp" in columns:
             dcp_nulls = dcp_nulls or table.column("dcp").null_count > 0
             dcp_pairs.update((row["tp"], row["dcp"]) for row in table.group_by(["tp", "dcp"]).aggregate([]).to_pylist())
@@ -464,6 +477,15 @@ def _check_row_declarations(
                     f"{metadata['measurement_policy']!r}",
                 )
             )
+    policy = metadata.get("measurement_policy")
+    if policy not in NATIVE_CUDA_POLICIES and (cuda := clocks & {*NATIVE_CUDA_POLICIES, "model_step_cuda"}):
+        findings.append(
+            (
+                "library-measurement-policy",
+                f"library rows carry a model-step CUDA time ({', '.join(sorted(cuda))}), and the sidecar "
+                f"measurement_policy {policy!r} does not",
+            )
+        )
     return findings
 
 

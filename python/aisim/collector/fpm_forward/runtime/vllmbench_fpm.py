@@ -5,26 +5,19 @@
 # See THIRD_PARTY_NOTICES.md.
 
 """
-ForwardPassMetrics schema of AISim's vLLM self-benchmark: one record per scheduler iteration.
+The counters of the work vLLM scheduled in one iteration, for AISim's vLLM self-benchmark.
 
 This module runs inside the vLLM pod, where AISim is not installed: standard library and ``msgspec`` only, and
 no import of another ``vllmbench_*`` module.
 
-The structs keep the fields, the defaults and the field order of Dynamo's ``ForwardPassMetrics``, so a record
-written as JSON into a rank artifact has the keys AISim already reads from Dynamo's vLLM self-benchmark, and
-``encode`` / ``decode`` keep its msgpack form. The self-benchmark scheduler builds one record per measured
-forward pass and keeps it in the EngineCore process; nothing here is sent over a socket.
+``ScheduledRequestMetrics`` keeps the fields, the defaults and the field order of the struct of that name in
+Dynamo's ``ForwardPassMetrics``. ``msgspec.structs.asdict`` gives the seven counters under the names that
+``vllmbench_record.pass_record`` takes. Nothing here is sent over a socket.
 """
 
 from __future__ import annotations
 
-import logging
-
 import msgspec
-
-logger = logging.getLogger(__name__)
-
-FPM_VERSION: int = 1
 
 
 class WelfordAccumulator:
@@ -99,118 +92,3 @@ class ScheduledRequestMetrics(
     # Population variance of KV context lengths across decode requests.
     # High variance means a mix of short and long sequences decoding together.
     var_decode_kv_tokens: float = 0.0
-
-
-class QueuedRequestMetrics(
-    msgspec.Struct,
-    frozen=True,  # type: ignore[call-arg]
-    gc=False,
-):
-    """Metrics for requests waiting in the queue (not scheduled this iteration).
-
-    All token counts here are raw totals -- prefix cache effects are unknown
-    until a request is actually scheduled.
-    """
-
-    # Number of queued prefill requests (status=WAITING).
-    num_prefill_requests: int = 0
-
-    # Total prompt token count of queued prefill requests.
-    sum_prefill_tokens: int = 0
-
-    # Population variance of prompt lengths for queued prefill requests.
-    var_prefill_length: float = 0.0
-
-    # Number of queued decode requests (preempted -- were decoding but got
-    # evicted back to the waiting queue due to memory pressure).
-    num_decode_requests: int = 0
-
-    # Total KV context length of queued decode (preempted) requests.
-    sum_decode_kv_tokens: int = 0
-
-    # Population variance of KV context lengths for queued decode requests.
-    var_decode_kv_tokens: float = 0.0
-
-
-class ForwardPassMetrics(
-    msgspec.Struct,
-    frozen=True,  # type: ignore[call-arg]
-    gc=False,
-):
-    """Per-iteration metrics built by ``VllmBenchScheduler``.
-
-    One record is built per scheduler iteration (one per forward pass). In
-    Dynamo's serving path the same struct also carries heartbeats (wall_time=0,
-    empty scheduled_requests); the self-benchmark builds none.
-    """
-
-    # Schema version. Consumers must check this before interpreting
-    # the remaining fields. Bump when the schema changes incompatibly.
-    version: int = FPM_VERSION
-
-    # Unique worker identifier (Dynamo runtime connection_id). The
-    # self-benchmark has none and leaves the default.
-    worker_id: str = ""
-
-    # Data parallel rank. Each DP rank has its own scheduler and ZMQ port.
-    dp_rank: int = 0
-
-    # Sequence number per (worker_id, dp_rank) in Dynamo's serving path. A
-    # self-benchmark record carries the benchmark_id of its point here.
-    counter_id: int = 0
-
-    # Host-clock time of this iteration in seconds, as the scheduler measured
-    # it (``vllmbench_scheduler``, "How samples are measured").
-    wall_time: float = 0.0
-
-    # Requests that were scheduled and executed in this iteration.
-    scheduled_requests: ScheduledRequestMetrics = ScheduledRequestMetrics()
-
-    # Requests that exist in the waiting queue but were not scheduled.
-    queued_requests: QueuedRequestMetrics = QueuedRequestMetrics()
-
-    # Id of the engine iteration that this message reports, for a worker whose
-    # DP ranks step together: the messages of one iteration from all ranks
-    # carry the same id, and the id rises with each iteration and never
-    # repeats. None for heartbeats. Always None when the ranks of a worker
-    # step on their own, even if each rank counts its steps: equal ids are
-    # read as one iteration.
-    iteration_id: int | None = None
-
-    def is_idle(self) -> bool:
-        """Whether both scheduled and queued work are empty."""
-        return self.scheduled_requests == ScheduledRequestMetrics() and self.queued_requests == QueuedRequestMetrics()
-
-
-_encoder = msgspec.msgpack.Encoder()
-_decoder = msgspec.msgpack.Decoder(ForwardPassMetrics)
-
-
-def encode(metrics: ForwardPassMetrics) -> bytes:
-    return _encoder.encode(metrics)
-
-
-class UnsupportedFpmVersionError(Exception):
-    """Raised when a ForwardPassMetrics message has an unrecognised version."""
-
-
-def decode(data: bytes) -> ForwardPassMetrics | None:
-    """Decode a ForwardPassMetrics message, returning None for unknown versions.
-
-    Returns None (and logs a warning) if the message cannot be decoded or
-    carries a version this code does not understand, so callers can simply
-    skip unsupported messages without crashing.
-    """
-    try:
-        metrics = _decoder.decode(data)
-    except Exception:
-        logger.warning("Failed to decode ForwardPassMetrics message, skipping")
-        return None
-    if metrics.version != FPM_VERSION:
-        logger.warning(
-            "Unsupported ForwardPassMetrics version %d (expected %d), skipping",
-            metrics.version,
-            FPM_VERSION,
-        )
-        return None
-    return metrics

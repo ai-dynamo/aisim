@@ -9,8 +9,8 @@ Without vLLM
     Everything that stands in for vLLM is FAKE and is named so. ``fake_world`` puts a FAKE ``vllm`` package tree
     into ``sys.modules``, built from the seam rows themselves: every module a row names, holding the name as
     the kind the row gives. It also puts FAKE modules in the place of the benchmark modules that import vLLM
-    (the scheduler, the worker and what they import), holding the names the preflight looks up. The launcher,
-    the artifact module and the timing module are the real ones; they need no vLLM at import. A test then takes
+    (the scheduler, the worker and what they import), holding the names the preflight looks up. The launcher
+    and what it imports are the real ones; they need no vLLM at import. A test then takes
     one thing away and reads what the preflight says. Like the module under test, the tests type no vLLM name
     of their own apart from the root package.
 
@@ -20,7 +20,7 @@ Without vLLM
 
 With vLLM
     Guarded with ``require_real_vllm()``: the preflight against the installed vLLM, with the real
-    scheduler, worker and points modules, in this process and as the shipped file started in a process of its
+    scheduler and worker modules, in this process and as the shipped file started in a process of its
     own.
 """
 
@@ -45,19 +45,26 @@ if str(RUNTIME) not in sys.path:
     sys.path.append(str(RUNTIME))
 
 import vllmbench_launcher as launcher
+import vllmbench_points as points_module
 import vllmbench_preflight as preflight
+import vllmbench_rules as rules
+import vllmbench_timing as timing
 
 pytestmark = pytest.mark.unit
 
 MODULE_PATH = RUNTIME / "vllmbench_preflight.py"
+SCHEDULER_PATH = RUNTIME / "vllmbench_scheduler.py"
 
-# The benchmark modules that import vLLM, torch or pydantic at module level. The tests without vLLM put FAKE
-# modules in their place.
-HEAVY_MODULES = sorted(
-    path.stem
-    for path in RUNTIME.glob("vllmbench_*.py")
-    if path.stem not in ("vllmbench_artifact", "vllmbench_launcher", "vllmbench_timing", "vllmbench_preflight")
-)
+# The benchmark modules that import vLLM, torch or msgspec at module level. The tests without vLLM put FAKE modules in
+# their place.
+HEAVY_MODULES = [
+    "vllmbench_fpm",
+    "vllmbench_kv_groups",
+    "vllmbench_scheduler",
+    "vllmbench_sync",
+    "vllmbench_types",
+    "vllmbench_worker",
+]
 
 ALWAYS_ROWS = [
     *preflight.RUNTIME_SEAM_NAMES,
@@ -212,8 +219,39 @@ def fake_world(monkeypatch):
     return FakeWorld(monkeypatch)
 
 
-def _run(*argv: str, environ: dict | None = None) -> dict:
-    return preflight.run_checks(list(argv), environ or {})
+@pytest.fixture(scope="session")
+def requests(tmp_path_factory):
+    """Write a request and return its path."""
+    folder = tmp_path_factory.mktemp("requests")
+
+    def write(clock: str = "auto", options: dict | None = None) -> str:
+        document = {
+            "schema": "aisim.selfbench.request",
+            "schema_version": 1,
+            "run": {"cell_id": "cell", "plan_sha256": "a" * 64, "attempt_id": "attempt-0"},
+            "target": {
+                "backend": "vllm",
+                "backend_version": "0.35.0",
+                "model": {"path": "/m", "served_name": "m", "revision": None, "has_expert_layers": False},
+                "layout": {"tp": 1, "pp": 1, "dp": 1, "cp": 1, "moe_tp": 1, "moe_ep": 1, "nodes": 1},
+            },
+            "engine": {"kv_cache_dtype": "auto", "options": options or {}},
+            "workload": {"phases": ["decode"]},
+            "measurement": {"clock": clock},
+        }
+        path = folder / f"request-{len(list(folder.iterdir()))}.json"
+        path.write_text(json.dumps(document))
+        return str(path)
+
+    return write
+
+
+@pytest.fixture
+def run(requests):
+    def checks(clock: str = "auto", options: dict | None = None) -> dict:
+        return preflight.run_checks(["--request", requests(clock, options)])
+
+    return checks
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -257,10 +295,9 @@ def test_the_rows_of_vllm_name_modules_of_vllm_and_the_required_names_modules_of
 def _class_paths() -> list[str]:
     """The classes vLLM resolves by the qualified names the launcher hands it."""
     return [
-        launcher.SCHEDULER_CLS,
-        launcher.BENCHMARK_WORKER_EXTENSION,
-        launcher.GC_WORKER_EXTENSION,
-        launcher.RANDOM_KDA_WORKER,
+        points_module.BENCHMARK_SCHEDULER,
+        points_module.BENCHMARK_WORKER_EXTENSION,
+        points_module.RANDOM_KDA_WORKER,
     ]
 
 
@@ -295,29 +332,59 @@ def test_every_vllm_name_a_benchmark_module_imports_at_module_level_has_a_seam_r
     assert missing == []
 
 
+def test_every_method_the_scheduler_calls_on_its_parent_and_on_the_kv_cache_has_a_seam_row():
+    """One that is gone would fail a hand-built step, or the end of the run after its whole sweep."""
+    tree = ast.parse(SCHEDULER_PATH.read_text(encoding="utf-8"))
+    (scheduler,) = (n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "VllmBenchScheduler")
+    own = {node.name for node in scheduler.body if isinstance(node, ast.FunctionDef)}
+    owners = {
+        "super()": "AsyncScheduler",
+        "self": "AsyncScheduler",
+        "self.kv_cache_manager": "KVCacheManager",
+        "manager": "KVCacheManager",
+        "self.kv_cache_manager.block_pool": "BlockPool",
+        "manager.block_pool": "BlockPool",
+        "block_pool": "BlockPool",
+    }
+    called = set()
+    for node in ast.walk(scheduler):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            receiver = ast.unparse(node.func.value)
+            if receiver in owners and not (receiver == "self" and node.func.attr in own):
+                called.add(f"{owners[receiver]}.{node.func.attr}")
+
+    assert {name.partition(".")[0] for name in called} == set(owners.values())
+    rows = {name for _module, name, _kind in ALL_ROWS}
+    assert sorted(called - rows - {"AsyncScheduler.__init__"}) == []
+
+
 def test_every_vllm_name_the_launcher_imports_has_a_seam_row_of_its_own():
     imported = _vllm_imports(RUNTIME / "vllmbench_launcher.py", everywhere=True)
-    # Imported under ``try``: the launcher has a value of its own for a vLLM without the function, and tells an
-    # in-process executor by the backend's word where it cannot ask vLLM for the executor class.
-    optional = {
-        ("vllm.v1.engine.utils", "get_engine_process_shutdown_timeout"),
-        ("vllm.v1.executor.abstract", "Executor"),
-        ("vllm.v1.executor.uniproc_executor", "UniProcExecutor"),
-    }
     rows = [*launcher.VLLM_SEAM_NAMES, *launcher.VLLM_GPU_TIMING_SEAM_NAMES]
 
-    assert optional <= imported
-    assert sorted(pair for pair in imported - optional if not _rows_that_cover(pair, rows)) == []
-    # Neither the preflight nor the artifact and timing modules import vLLM at all.
-    for name in ("vllmbench_artifact", "vllmbench_timing"):
-        tree = ast.parse((RUNTIME / f"{name}.py").read_text(encoding="utf-8"))
-        imports = [node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
-        names = [alias.name for node in imports if isinstance(node, ast.Import) for alias in node.names]
-        names += [node.module or "" for node in imports if isinstance(node, ast.ImportFrom)]
-        assert not [name for name in names if name.split(".")[0] == ROOT_PACKAGE]
+    assert imported
+    assert sorted(pair for pair in imported if not _rows_that_cover(pair, rows)) == []
 
 
-SCHEDULER_PATH = RUNTIME / "vllmbench_scheduler.py"
+def test_the_call_that_reaches_every_data_parallel_engine_is_a_row():
+    """The public ``collective_rpc`` of ``AsyncLLM`` answers for the first data-parallel engine only."""
+    rows = {name: (module, kind) for module, name, kind in launcher.VLLM_SEAM_NAMES}
+
+    assert rows["AsyncMPClient.call_utility_all_async"] == ("vllm.v1.engine.core_client", "attribute")
+    assert rows[f"EngineCore.{launcher.PROBE_UTILITY}"] == ("vllm.v1.engine.core", "attribute")
+    assert rows["AsyncLLM.engine_core"] == ("vllm.v1.engine.async_llm", "instance_attribute")
+    assert ("vllmbench_worker", f"FpmBenchmarkWorkerExtension.{launcher.PROBE_METHOD}", "attribute") in (
+        preflight.REQUIRED_NAMES
+    )
+    assert "AsyncLLM.collective_rpc" not in rows
+
+
+def test_the_modules_are_the_files_of_the_two_families():
+    """A module that is missing here is imported all the same when it is staged, but nobody notices when it is not."""
+    files = {path.stem for pattern in preflight.MODULE_PATTERNS for path in RUNTIME.glob(pattern)}
+    assert set(preflight.REQUIRED_MODULES) == files - {"vllmbench_preflight", "selfbench_api"}
+
+
 HAND_BUILT_OWNERS = ("SchedulerOutput", "NewRequestData", "CachedRequestData")
 
 
@@ -352,7 +419,7 @@ def test_the_hand_built_fields_of_the_scheduler_are_what_its_construction_sites_
         owner = ast.literal_eval(key)
         assert isinstance(value, ast.Tuple)
         listed = [element.value for element in value.elts if isinstance(element, ast.Constant)]
-        conditional = [ast.unparse(element.value) for element in value.elts if isinstance(element, ast.Starred)]
+        conditional = [element for element in value.elts if isinstance(element, ast.Starred)]
         assert len(listed) + len(conditional) == len(value.elts) and len(set(listed)) == len(listed)
         sites = calls[owner]
         # Every object is built by keyword, and the list is what every site passes: a field that one site
@@ -367,23 +434,14 @@ def test_the_hand_built_fields_of_the_scheduler_are_what_its_construction_sites_
             row = ("vllm.v1.core.sched.output", f"{owner}.{keyword}", "optional_field")
             assert row in preflight.RUNTIME_SEAM_NAMES, row
         # What a site passes only where the installed vLLM has the fields is spread from a dict there.
-        spread = sorted({ast.unparse(keyword.value) for site in sites for keyword in site.keywords if not keyword.arg})
-        if owner == "CachedRequestData":
-            assert conditional == ["_V1_RESUME_FIELDS if _HAS_V1_RESUME_FIELDS else ()"]
-            assert spread == ["v1_resume_fields"]
-        else:
-            assert (conditional, spread) == ([], [])
+        spread = [keyword for site in sites for keyword in site.keywords if keyword.arg is None]
+        assert len(conditional) == len(spread) == (owner == "CachedRequestData"), owner
 
-    # The spread dict is filled under the same condition, with the fields of the conditional part.
-    filled = [
-        statement.value
-        for node in ast.walk(tree)
-        if isinstance(node, ast.If) and ast.unparse(node.test) == "_HAS_V1_RESUME_FIELDS"
-        for statement in node.body
-        if isinstance(statement, ast.Assign) and ast.unparse(statement.targets[0]) == "v1_resume_fields"
+    # That dict has the fields of the conditional part.
+    dicts = [
+        tuple(getattr(key, "value", None) for key in node.keys) for node in ast.walk(tree) if isinstance(node, ast.Dict)
     ]
-    assert len(filled) == 1 and isinstance(filled[0], ast.Dict)
-    assert tuple(ast.literal_eval(key) for key in filled[0].keys) == resume_fields
+    assert resume_fields in dicts
 
     # The rows the preflight reads are made from the constant and from nothing else.
     rows = ast.unparse(_module_value(tree, "VLLM_SEAM_NAMES"))
@@ -413,22 +471,19 @@ def test_the_module_needs_the_standard_library_only_at_import(tmp_path):
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def test_a_complete_image_passes_and_the_audit_names_everything_that_was_looked_up(fake_world):
-    audit = _run()
+def test_a_complete_image_passes_and_the_audit_names_everything_that_was_looked_up(fake_world, run):
+    audit = run()
 
     assert audit["status"] == "passed"
     assert audit["failures"] == []
     assert audit["schema_version"] == 1
-    assert audit["runtime_contract"] == "vllmbench_launcher_seam_v1"
+    assert audit["runtime_contract"] == "vllmbench_launcher_seam_v2"
     assert audit["runtime_modules"][: len(preflight.REQUIRED_MODULES)] == list(preflight.REQUIRED_MODULES)
-    assert sorted(audit["runtime_modules"]) == sorted(
-        ["vllmbench_artifact", "vllmbench_launcher", "vllmbench_timing", *HEAVY_MODULES]
-    )
     assert "vllmbench_preflight" not in audit["runtime_modules"]
     assert (audit["vllm_version"], audit["vllm_version_tested"], audit["tested_versions"]) == (
         "0.35.0",
-        True,
-        ["0.34.0", "0.35.0"],
+        "0.35.0" in rules.TESTED_RELEASES,
+        list(rules.TESTED_RELEASES),
     )
     assert audit["minimum_version"] == "0.33.0"
     assert audit["gpu_timing"] == {"requested": "auto", "available": True, "reason": None}
@@ -447,11 +502,11 @@ def test_a_complete_image_passes_and_the_audit_names_everything_that_was_looked_
 
 
 @pytest.mark.parametrize("row", ALWAYS_ROWS, ids=lambda row: f"{row[0]}:{row[1]}")
-def test_a_name_that_is_gone_fails_and_names_its_row(fake_world, row):
+def test_a_name_that_is_gone_fails_and_names_its_row(fake_world, row, run):
     module_name, name, kind = row
     fake_world.remove(module_name, name, kind)
 
-    audit = _run()
+    audit = run()
 
     assert audit["status"] == "failed"
     assert [failure for failure in audit["failures"] if failure.startswith(f"{module_name}: {kind} {name} is missing")]
@@ -468,125 +523,126 @@ def test_a_name_that_is_gone_fails_and_names_its_row(fake_world, row):
 
 
 @pytest.mark.parametrize("row", GPU_TIMING_ROWS, ids=lambda row: f"{row[0]}:{row[1]}")
-def test_a_gpu_timing_name_that_is_gone_fails_on_a_release_that_has_gpu_timing(monkeypatch, row):
+def test_a_gpu_timing_name_that_is_gone_fails_on_a_release_that_has_gpu_timing(monkeypatch, row, run):
     world = FakeWorld(monkeypatch, version="0.35.0")
     world.remove(*row)
 
-    audit = _run()
+    audit = run()
 
     assert audit["status"] == "failed"
     assert audit["gpu_timing"] == {"requested": "auto", "available": False, "reason": "names_missing"}
     assert any(row[1].partition(".")[0] in failure for failure in audit["failures"])
 
 
-def test_a_release_without_gpu_timing_passes_on_the_host_clock_and_its_gpu_names_are_not_looked_up(monkeypatch):
+def test_a_release_without_gpu_timing_passes_on_the_host_clock_and_its_gpu_names_are_not_looked_up(monkeypatch, run):
     FakeWorld(monkeypatch, version="0.34.0", rows=ALWAYS_ROWS)
 
-    audit = _run()
+    audit = run()
 
     assert audit["status"] == "passed"
     assert audit["gpu_timing"] == {"requested": "auto", "available": False, "reason": "vllm_version_below_0.35.0"}
-    # 0.34.0 is a release the benchmark ran on, on the host clock.
-    assert (audit["vllm_version_tested"], audit["vllm_version"]) == (True, "0.34.0")
+    assert audit["vllm_version"] == "0.34.0"
     assert len(audit["seam_names"]) == len(preflight.REQUIRED_NAMES) + len(ALWAYS_ROWS)
 
 
-def test_required_gpu_timing_fails_on_a_release_without_it(monkeypatch):
+def test_a_request_for_the_gpu_clock_fails_on_a_release_without_it(monkeypatch, run):
     FakeWorld(monkeypatch, version="0.34.0", rows=ALWAYS_ROWS)
 
-    audit = _run("--benchmark-timing-source", "cuda-event")
+    audit = run("gpu")
 
     assert audit["status"] == "failed"
     assert audit["failures"] == [
-        "cuda-event timing was requested and vLLM 0.34.0 does not offer it: vllm_version_below_0.35.0"
+        "the request asks for the gpu clock, and vLLM 0.34.0 has none: vllm_version_below_0.35.0"
     ]
-    assert audit["gpu_timing"]["requested"] == "cuda-event"
+    assert audit["gpu_timing"]["requested"] == "gpu"
 
 
 @pytest.mark.parametrize(
-    ("argv", "environ", "requested", "available", "reason"),
-    [
-        ([], {}, "auto", True, None),
-        (["--benchmark-timing-source", "host"], {}, "host", False, "disabled_by_flag"),
-        (["--benchmark-timing-source=cuda-event"], {}, "cuda-event", True, None),
-        ([], {"DYN_BENCHMARK_TIMING_SOURCE": " HOST "}, "host", False, "disabled_by_flag"),
-        (["--benchmark-timing-source", "auto"], {"DYN_BENCHMARK_TIMING_SOURCE": "host"}, "auto", True, None),
-        (["--model", "m", "--benchmark-mode", "decode"], {"DYN_BENCHMARK_TIMING_SOURCE": ""}, "auto", True, None),
-    ],
+    ("clock", "available", "reason"),
+    [("auto", True, None), ("gpu", True, None), ("host", False, "disabled_by_flag")],
 )
-def test_the_requested_timing_source_is_the_launchers_flag_or_variable(
-    fake_world, argv, environ, requested, available, reason
-):
-    audit = _run(*argv, environ=environ)
+def test_the_clock_of_the_request_decides_which_names_are_looked_up(fake_world, run, clock, available, reason):
+    audit = run(clock)
 
     assert audit["status"] == "passed"
-    assert audit["gpu_timing"] == {"requested": requested, "available": available, "reason": reason}
+    assert audit["gpu_timing"] == {"requested": clock, "available": available, "reason": reason}
     # On the host clock the GPU-timing names are not needed and not looked up.
     expected = len(preflight.REQUIRED_NAMES) + len(ALWAYS_ROWS) + (len(GPU_TIMING_ROWS) if available else 0)
     assert len(audit["seam_names"]) == expected
 
 
+def test_a_command_without_a_request_or_with_a_broken_one_fails(fake_world, tmp_path):
+    usage = "usage: vllmbench_preflight.py --request <request file>"
+    for argv in ([], ["--request"], ["--benchmark-timing-source", "host"], ["--request", "a", "--"]):
+        assert preflight.run_checks(argv)["failures"] == [usage]
+
+    path = tmp_path / "request.json"
+    [failure] = preflight.run_checks(["--request", str(path)])["failures"]
+    assert failure.startswith(f"cannot read the request {path}: FileNotFoundError")
+    path.write_text("{}")
+    audit = preflight.run_checks(["--request", str(path)])
+    [failure] = audit["failures"]
+    assert failure.startswith(f"cannot read the request {path}: ValueError")
+    # Everything else is still looked up, as for a request that leaves the clock open.
+    assert audit["gpu_timing"]["requested"] == "auto"
+    assert len(audit["seam_names"]) == len(preflight.REQUIRED_NAMES) + len(ALL_ROWS)
+
+
+@pytest.mark.parametrize("observer", rules.OBSERVERS)
+def test_the_classes_of_an_observer_are_looked_up_when_the_request_names_one(fake_world, run, monkeypatch, observer):
+    rows = [(*path.rpartition(".")[::2], "class") for path in rules.OBSERVERS[observer]]
+    for module_name, name, _kind in rows:
+        module = types.ModuleType(module_name)
+        setattr(module, name, type(name, (), {}))
+        monkeypatch.setitem(sys.modules, module_name, module)
+    options = {"vllm": {"observer": observer}}
+
+    audit = run(options=options)
+    found = [row for row in audit["seam_names"] if row["source"] == "vllmbench_rules.OBSERVERS"]
+    assert audit["failures"] == []
+    assert [(row["module"], row["name"], row["kind"]) for row in found] == rows
+
+    monkeypatch.setitem(sys.modules, "fpm_memory_worker", None)
+    assert any(failure.startswith("cannot import fpm_memory_worker: ") for failure in run(options=options)["failures"])
+    assert run()["failures"] == []
+
+
 @pytest.mark.parametrize(
-    ("argv", "environ", "failure"),
+    ("version", "failure"),
     [
-        (
-            ["--benchmark-timing-source", "gpu"],
-            {},
-            "--benchmark-timing-source 'gpu': choose from auto, cuda-event, host",
-        ),
-        (
-            [],
-            {"DYN_BENCHMARK_TIMING_SOURCE": "wall"},
-            "DYN_BENCHMARK_TIMING_SOURCE 'wall': choose from auto, cuda-event, host",
-        ),
+        ("0.35.0", None),
+        ("0.34.0", None),
+        ("0.36.2", None),
+        ("0.33.0", None),
+        ("0.32.4", "vLLM 0.32.4 is older than 0.33.0, the oldest release the benchmark supports"),
+        ("dev", "vLLM dev is no release: the benchmark needs 0.33.0 or later"),
     ],
 )
-def test_an_unknown_timing_source_fails(fake_world, argv, environ, failure):
-    audit = _run(*argv, environ=environ)
+def test_the_version_is_held_against_the_supported_and_the_tested_releases(monkeypatch, run, version, failure):
+    monkeypatch.setattr(rules, "TESTED_RELEASES", ("0.35.0",))
+    FakeWorld(monkeypatch, version=version, rows=ALL_ROWS if version >= "0.35" and failure is None else ALWAYS_ROWS)
 
-    assert audit["failures"] == [failure]
+    audit = run()
 
-
-@pytest.mark.parametrize(
-    ("version", "status", "tested", "failure"),
-    [
-        ("0.35.0", "passed", True, None),
-        ("0.34.0", "passed", True, None),
-        ("0.36.2", "passed", False, None),
-        ("0.34.1", "passed", False, None),
-        ("0.33.0", "passed", False, None),
-        ("0.32.4", "failed", False, "vLLM 0.32.4 is older than 0.33.0, the oldest release the benchmark supports"),
-    ],
-)
-def test_the_version_is_held_against_the_launchers_floor_and_tested_versions(
-    monkeypatch, version, status, tested, failure
-):
-    release = launcher.release_numbers(version)
-    FakeWorld(
-        monkeypatch, version=version, rows=ALL_ROWS if release >= launcher.MIN_GPU_TIMING_VERSION else ALWAYS_ROWS
-    )
-
-    audit = _run()
-
-    assert (audit["status"], audit["vllm_version_tested"]) == (status, tested)
+    assert audit["vllm_version_tested"] is (version == "0.35.0")
     assert audit["failures"] == ([] if failure is None else [failure])
 
 
-def test_a_vllm_without_a_version_fails(fake_world):
+def test_a_vllm_without_a_version_fails(fake_world, run):
     del fake_world.vllm[ROOT_PACKAGE].__version__
 
-    audit = _run()
+    audit = run()
 
     assert audit["vllm_version"] is None
     assert any(failure.startswith("cannot read the vLLM version: AttributeError") for failure in audit["failures"])
     assert audit["gpu_timing"]["available"] is False
 
 
-@pytest.mark.parametrize("module", ["vllmbench_scheduler", "vllmbench_worker", "vllmbench_points", "vllmbench_types"])
-def test_a_benchmark_module_that_does_not_import_fails_once_and_the_rest_is_still_checked(fake_world, module):
+@pytest.mark.parametrize("module", ["vllmbench_scheduler", "vllmbench_worker", "vllmbench_types"])
+def test_a_benchmark_module_that_does_not_import_fails_once_and_the_rest_is_still_checked(fake_world, module, run):
     fake_world.forbid(module)
 
-    audit = _run()
+    audit = run()
 
     assert audit["status"] == "failed"
     assert sum(failure.startswith(f"cannot import {module}: ") for failure in audit["failures"]) == 1
@@ -596,7 +652,7 @@ def test_a_benchmark_module_that_does_not_import_fails_once_and_the_rest_is_stil
     assert all(row["found"] for row in audit["seam_names"] if row["module"] != module)
 
 
-def test_a_module_that_ends_the_interpreter_at_import_is_a_failure_not_an_exit(fake_world, monkeypatch, tmp_path):
+def test_a_module_that_ends_the_interpreter_at_import_is_a_failure_not_an_exit(fake_world, monkeypatch, tmp_path, run):
     """A module that calls ``sys.exit(0)`` while it is imported must not end the preflight as passed."""
     (tmp_path / "vllmbench_exits.py").write_text("import sys\nsys.exit(0)\n")
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -605,13 +661,13 @@ def test_a_module_that_ends_the_interpreter_at_import_is_a_failure_not_an_exit(f
     )
     monkeypatch.delitem(sys.modules, "vllmbench_exits", raising=False)
 
-    audit = _run()
+    audit = run()
 
     assert audit["failures"] == ["cannot import vllmbench_exits: SystemExit: 0"]
 
 
 @pytest.mark.parametrize("row", preflight.REQUIRED_NAMES, ids=lambda row: f"{row[0]}:{row[1]}")
-def test_a_name_of_the_benchmark_that_is_gone_fails(fake_world, monkeypatch, row):
+def test_a_name_of_the_benchmark_that_is_gone_fails(fake_world, monkeypatch, row, run):
     module_name, name, kind = row
     owner_name, _, member = name.partition(".")
     if module_name in fake_world.benchmark:
@@ -627,16 +683,16 @@ def test_a_name_of_the_benchmark_that_is_gone_fails(fake_world, monkeypatch, row
         copy.__dict__.update({key: value for key, value in vars(real).items() if key != name})
         monkeypatch.setitem(sys.modules, module_name, copy)
 
-    audit = _run()
+    audit = run()
 
     assert audit["status"] == "failed"
     assert any(failure.startswith(f"{module_name}: {kind} {name} is missing") for failure in audit["failures"])
 
 
-def test_a_scheduler_that_is_not_a_class_fails(fake_world):
+def test_a_scheduler_that_is_not_a_class_fails(fake_world, run):
     fake_world.benchmark["vllmbench_scheduler"].VllmBenchScheduler = "vllmbench_scheduler.VllmBenchScheduler"
 
-    audit = _run()
+    audit = run()
 
     assert audit["failures"] == ["vllmbench_scheduler: class VllmBenchScheduler is not a class"]
 
@@ -662,20 +718,20 @@ def test_a_scheduler_that_is_not_a_class_fails(fake_world):
         ((("vllm", "__version__", "attribute"),), "vllm: attribute __version__ does not have the form Owner.attribute"),
     ],
 )
-def test_a_constant_of_rows_that_is_malformed_fails(fake_world, monkeypatch, rows, failure):
+def test_a_constant_of_rows_that_is_malformed_fails(fake_world, monkeypatch, rows, failure, run):
     monkeypatch.setattr(launcher, "VLLM_SEAM_NAMES", rows)
 
-    audit = _run()
+    audit = run()
 
     assert [text for text in audit["failures"] if text.startswith(failure)], audit["failures"]
 
 
-def test_a_field_row_needs_a_dataclass(fake_world):
+def test_a_field_row_needs_a_dataclass(fake_world, run):
     module_name, name, _ = next(row for row in ALWAYS_ROWS if row[2] == "field")
     owner = name.partition(".")[0]
     setattr(fake_world.vllm[module_name], owner, type(owner, (), {name.partition(".")[2]: None}))
 
-    audit = _run()
+    audit = run()
 
     assert f"{module_name}: field {name} cannot be looked up: {owner} is not a dataclass" in audit["failures"]
 
@@ -690,14 +746,12 @@ def test_the_two_guards_of_dynamos_api_contract_test_that_no_other_kind_can_expr
     the other from every request it turns into a hand-built step."""
     assert OPTIONAL_FIELD_ROW in preflight.RUNTIME_SEAM_NAMES
     assert INSTANCE_ATTRIBUTE_ROW in preflight.RUNTIME_SEAM_NAMES
-    scheduler = (RUNTIME / "vllmbench_scheduler.py").read_text(encoding="utf-8")
-    assert "req._all_token_ids" in scheduler
     # The field is a name the scheduler never writes: it leaves it to its default in every step it builds.
-    assert "SchedulerOutput(" in scheduler and "kv_connector_block_state" not in scheduler
+    assert "kv_connector_block_state" not in SCHEDULER_PATH.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("row", [row for row in ALWAYS_ROWS if row[2] == "optional_field"], ids=lambda row: row[1])
-def test_a_field_the_benchmark_leaves_out_fails_when_it_has_no_default(fake_world, row):
+def test_a_field_the_benchmark_leaves_out_fails_when_it_has_no_default(fake_world, row, run):
     """A field no hand-built step passes, and a field that only some of them pass."""
     module_name, name, kind = row
     owner, _, member = name.partition(".")
@@ -705,7 +759,7 @@ def test_a_field_the_benchmark_leaves_out_fails_when_it_has_no_default(fake_worl
     rebuilt = getattr(fake_world.vllm[module_name], owner)
     assert member in {field.name for field in dataclasses.fields(rebuilt)}
 
-    audit = _run()
+    audit = run()
 
     assert audit["status"] == "failed"
     assert audit["failures"] == [
@@ -730,7 +784,7 @@ def test_a_field_with_a_default_factory_is_a_field_the_benchmark_may_leave_out()
     assert preflight._optional_field_problem(module, "Output") == "does not have the form Owner.field"
 
 
-def test_an_attribute_the_init_no_longer_sets_fails_although_the_class_is_there(fake_world):
+def test_an_attribute_the_init_no_longer_sets_fails_although_the_class_is_there(fake_world, run):
     module_name, name, kind = INSTANCE_ATTRIBUTE_ROW
     owner, _, member = name.partition(".")
     before = getattr(fake_world.vllm[module_name], owner)
@@ -738,7 +792,7 @@ def test_an_attribute_the_init_no_longer_sets_fails_although_the_class_is_there(
     assert not hasattr(before, member) and hasattr(before(), member)
     fake_world.rebuild(module_name, owner, without=member)
 
-    audit = _run()
+    audit = run()
 
     assert audit["status"] == "failed"
     assert audit["failures"] == [
@@ -896,7 +950,7 @@ def test_a_hand_built_row_needs_every_listed_field_and_every_field_without_a_def
         assert problem(module, name) == "does not have the form Owner(field, ...)"
 
 
-def test_a_step_class_with_a_new_field_without_a_default_fails_the_preflight(fake_world):
+def test_a_step_class_with_a_new_field_without_a_default_fails_the_preflight(fake_world, run):
     """A row as the scheduler holds one for every class it builds by hand, on a FAKE of such a class."""
     extra = types.ModuleType("vllm.extra")
     extra.Step = dataclasses.make_dataclass("Step", [("tokens", int), ("blocks", list, None)])
@@ -905,10 +959,10 @@ def test_a_step_class_with_a_new_field_without_a_default_fails_the_preflight(fak
     row = ("vllm.extra", "Step(tokens)", "hand_built")
     fake_world.benchmark["vllmbench_scheduler"].VLLM_SEAM_NAMES = (row,)
     try:
-        passed = _run()
+        passed = run()
         # The same class once vLLM gives it a field without a default.
         extra.Step = dataclasses.make_dataclass("Step", [("tokens", int), ("epoch", int), ("blocks", list, None)])
-        failed = _run()
+        failed = run()
     finally:
         del sys.modules["vllm.extra"]
 
@@ -928,7 +982,7 @@ def test_a_step_class_with_a_new_field_without_a_default_fails_the_preflight(fak
     ]
 
 
-def test_a_benchmark_module_may_hold_rows_of_its_own(fake_world):
+def test_a_benchmark_module_may_hold_rows_of_its_own(fake_world, run):
     extra = types.ModuleType("vllm.extra")
     extra.Thing = type("Thing", (), {"go": lambda self: None})
     fake_world.vllm["vllm.extra"] = extra
@@ -939,7 +993,7 @@ def test_a_benchmark_module_may_hold_rows_of_its_own(fake_world):
             ("vllm.extra", "Thing.stop", "attribute"),
         )
 
-        audit = _run()
+        audit = run()
     finally:
         del sys.modules["vllm.extra"]
 
@@ -955,39 +1009,50 @@ def test_a_benchmark_module_may_hold_rows_of_its_own(fake_world):
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def test_main_writes_the_audit_and_says_one_line_when_nothing_failed(fake_world, monkeypatch, tmp_path, capsys):
+def test_main_writes_the_audit_and_says_one_line_when_nothing_failed(
+    fake_world, monkeypatch, tmp_path, capsys, run, requests
+):
     monkeypatch.setattr(preflight, "_AUDIT_PATH", tmp_path / "runtime-preflight.json")
-    monkeypatch.delenv("DYN_BENCHMARK_TIMING_SOURCE", raising=False)
 
-    assert preflight.main([]) == 0
+    assert preflight.main(["--request", requests()]) == 0
 
     captured = capsys.readouterr()
     assert captured.err == ""
     names = len(preflight.REQUIRED_NAMES) + len(ALL_ROWS)
-    assert captured.out == (
+    assert captured.out.splitlines()[-1] + "\n" == (
         f"[vllmbench] preflight passed: vLLM 0.35.0, {names} names found; GPU iteration timing is available\n"
     )
     audit = json.loads((tmp_path / "runtime-preflight.json").read_text())
     assert audit["status"] == "passed"
-    assert audit == _run()
+    assert audit == run()
 
 
-def test_main_says_the_host_clock_and_an_untested_version(monkeypatch, tmp_path, capsys):
+def test_main_says_the_host_clock_and_an_untested_version(monkeypatch, tmp_path, capsys, requests):
     FakeWorld(monkeypatch, version="0.34.1", rows=ALWAYS_ROWS)
+    monkeypatch.setattr(rules, "TESTED_RELEASES", ("0.35.0",))
     monkeypatch.setattr(preflight, "_AUDIT_PATH", tmp_path / "runtime-preflight.json")
-    monkeypatch.delenv("DYN_BENCHMARK_TIMING_SOURCE", raising=False)
 
-    assert preflight.main([]) == 0
+    assert preflight.main(["--request", requests()]) == 0
 
     lines = capsys.readouterr().out.splitlines()
-    assert lines[0] == "[vllmbench] vLLM 0.34.1 is not a tested version (tested: 0.34.0, 0.35.0)"
+    assert lines[0] == "[vllmbench] vLLM 0.34.1 is not a tested release (tested: 0.35.0)"
     assert lines[1].startswith("[vllmbench] preflight passed: vLLM 0.34.1, ")
     assert lines[1].endswith(
         "GPU iteration timing is not available (vllm_version_below_0.35.0): the run uses the host clock"
     )
 
 
-def test_main_prints_one_line_per_failure_and_exits_1(fake_world, monkeypatch, tmp_path, capsys):
+def test_main_does_not_speak_of_a_missing_gpu_timing_when_the_request_wants_the_host_clock(
+    fake_world, monkeypatch, tmp_path, capsys, requests
+):
+    monkeypatch.setattr(preflight, "_AUDIT_PATH", tmp_path / "runtime-preflight.json")
+
+    assert preflight.main(["--request", requests("host")]) == 0
+
+    assert capsys.readouterr().out.endswith(" names found; the request asks for the host clock\n")
+
+
+def test_main_prints_one_line_per_failure_and_exits_1(fake_world, monkeypatch, tmp_path, capsys, requests):
     monkeypatch.setattr(preflight, "_AUDIT_PATH", tmp_path / "runtime-preflight.json")
     first, second = (
         ALWAYS_ROWS[0],
@@ -996,7 +1061,7 @@ def test_main_prints_one_line_per_failure_and_exits_1(fake_world, monkeypatch, t
     fake_world.remove(*first)
     fake_world.remove(*second)
 
-    assert preflight.main([]) == 1
+    assert preflight.main(["--request", requests()]) == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -1007,10 +1072,10 @@ def test_main_prints_one_line_per_failure_and_exits_1(fake_world, monkeypatch, t
     assert len(lines) >= 2
 
 
-def test_an_audit_that_cannot_be_written_fails_the_preflight(fake_world, monkeypatch, tmp_path, capsys):
+def test_an_audit_that_cannot_be_written_fails_the_preflight(fake_world, monkeypatch, tmp_path, capsys, requests):
     monkeypatch.setattr(preflight, "_AUDIT_PATH", tmp_path / "no-such-directory" / "runtime-preflight.json")
 
-    assert preflight.main([]) == 1
+    assert preflight.main(["--request", requests()]) == 1
 
     assert "[vllmbench] preflight FAILED: cannot write " in capsys.readouterr().err
 
@@ -1024,18 +1089,18 @@ def test_the_audit_goes_to_the_results_directory_of_the_pod():
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def test_the_installed_vllm_passes_with_the_real_benchmark_modules():
+def test_the_installed_vllm_passes_with_the_real_benchmark_modules(run):
     require_real_vllm()
     import vllm
 
-    audit = preflight.run_checks([], {})
+    audit = run()
 
     assert audit["failures"] == []
     assert audit["status"] == "passed"
     assert audit["vllm_version"] == vllm.__version__
-    assert audit["vllm_version_tested"] is (vllm.__version__ in launcher.TESTED_VERSIONS)
+    assert audit["vllm_version_tested"] is (vllm.__version__ in rules.TESTED_RELEASES)
     assert all(row["found"] for row in audit["seam_names"])
-    has_gpu_timing = launcher.release_numbers(vllm.__version__) >= launcher.MIN_GPU_TIMING_VERSION
+    has_gpu_timing = timing.supports_gpu_timing(vllm.__version__)
     assert audit["gpu_timing"]["available"] is has_gpu_timing
     looked_up = {(row["module"], row["name"], row["kind"]) for row in audit["seam_names"]}
     assert set(ALWAYS_ROWS) | set(preflight.REQUIRED_NAMES) <= looked_up
@@ -1100,17 +1165,17 @@ def test_the_installed_vllm_holds_the_two_names_the_class_itself_does_not_show()
     )
 
 
-def test_the_installed_vllm_passes_on_the_host_clock_without_its_gpu_timing_names():
+def test_the_installed_vllm_passes_on_the_host_clock_without_its_gpu_timing_names(run):
     require_real_vllm()
 
-    audit = preflight.run_checks(["--benchmark-timing-source", "host"], {})
+    audit = run("host")
 
     assert audit["status"] == "passed"
     assert audit["gpu_timing"] == {"requested": "host", "available": False, "reason": "disabled_by_flag"}
     assert not {(row["module"], row["name"], row["kind"]) for row in audit["seam_names"]} & set(GPU_TIMING_ROWS)
 
 
-def test_the_shipped_file_runs_in_a_process_of_its_own(tmp_path):
+def test_the_shipped_file_runs_in_a_process_of_its_own(tmp_path, requests):
     """Started as the gate starts it, by path, from another directory. The audit path is the one thing that
     is changed: the pod's results directory does not exist here."""
     require_real_vllm()
@@ -1122,7 +1187,7 @@ def test_the_shipped_file_runs_in_a_process_of_its_own(tmp_path):
     )
 
     done = subprocess.run(
-        [sys.executable, "-c", program, str(MODULE_PATH), str(audit_path), "--benchmark-timing-source", "auto"],
+        [sys.executable, "-c", program, str(MODULE_PATH), str(audit_path), "--request", requests()],
         cwd=tmp_path,
         capture_output=True,
         text=True,

@@ -57,6 +57,12 @@ import aisim_core
 _CORE_SYSTEMS = os.path.join(os.path.dirname(aisim_core.__file__), "systems")
 
 
+def test_fpm_compile_context_preserves_requested_tgp_cap():
+    assert "tgp_cap_w" not in FpmCompileConfig().options
+    context = FpmCompileConfig({"method": "direct", "tgp_cap_w": 512.5}, has_profile=True)
+    assert context.options["tgp_cap_w"] == 512.5
+
+
 def test_fpm_compile_context_uses_rust_defaults_without_python_fallbacks(monkeypatch):
     resolved = {"text_only": True, "unrecorded_quant_modes": ["fmha"], "fpm_parquet_path": "/profile.parquet"}
     calls = []

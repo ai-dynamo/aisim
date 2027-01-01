@@ -755,6 +755,7 @@ pub(crate) mod tests {
         // Recursive like Overlap/Fallback: sol_ops carries the model's
         // original granular list, so the round-trip must preserve nesting.
         crate::operators::FpmForwardOp {
+            tgp_cap_w: None,
             interpolation: Default::default(),
             dcp_size: None,
             name: "fpm_forward_prefill".into(),
@@ -1386,7 +1387,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v34_engine_spec_matches_frozen_bytes() {
+    fn v35_engine_spec_matches_frozen_bytes() {
         use sha2::{Digest, Sha256};
 
         let spec = |schema_version: u32| -> EngineSpec {
@@ -1401,24 +1402,34 @@ pub(crate) mod tests {
             }))
             .unwrap()
         };
-        // SHA-256 of this complete EngineSpec written by the v34 reader/writer.
-        // Ops appended under v34 must leave it unchanged. Until v34 this test
-        // pinned the v33 encoding (e0ead84e...f0e8, written at fb9a9140e);
-        // v34 refuses that version before decoding its ops.
-        let bytes = spec(34).to_bincode().unwrap();
+        // SHA-256 of this complete EngineSpec written by the v35 reader/writer.
+        // Ops appended under v35 must leave it unchanged. Until v35 this test
+        // pinned the v34 encoding (77a2be83...db07); v35 refuses that version
+        // before decoding its ops.
+        let bytes = spec(35).to_bincode().unwrap();
         assert_eq!(
             format!("{:x}", Sha256::digest(&bytes)),
-            "77a2be83877f5344f9c1c54c4a57ef2e36d44635d0434c6198a646b2679cdb07"
+            "b28c8e9611f7f1f3ca712fc9d001b7503ab76f9955ccae2da440ecb697668f59"
         );
-        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec(34));
+        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec(35));
         assert!(matches!(
-            EngineSpec::from_bincode(&spec(33).to_bincode().unwrap()),
+            EngineSpec::from_bincode(&spec(34).to_bincode().unwrap()),
             Err(AicError::UnsupportedSchemaVersion {
-                got: 33,
-                expected: 34,
+                got: 34,
+                expected: 35,
                 ..
             })
         ));
+        let mut spec = spec(35);
+        let mut fpm = fpm_forward();
+        let mut old_json = serde_json::to_value(&fpm).unwrap();
+        old_json.as_object_mut().unwrap().remove("tgp_cap_w");
+        let restored: crate::operators::FpmForwardOp = serde_json::from_value(old_json).unwrap();
+        assert_eq!(restored.tgp_cap_w, None);
+        fpm.tgp_cap_w = Some(475.0);
+        spec.generation_ops.push(OpSpec::FpmForward(fpm));
+        let bytes = spec.to_bincode().unwrap();
+        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec);
     }
 
     #[test]
@@ -1600,7 +1611,7 @@ pub(crate) mod tests {
             vec![OpSpec::Gdn(context)],
             vec![OpSpec::Gdn(decode), OpSpec::Gdn(verify)],
         );
-        assert_eq!(spec.schema_version, 34);
+        assert_eq!(spec.schema_version, 35);
         let decoded = EngineSpec::from_bincode(&spec.to_bincode().unwrap()).unwrap();
         assert_eq!(decoded, spec);
         let json: EngineSpec =
@@ -1762,15 +1773,15 @@ pub(crate) mod tests {
         let bytes = spec.to_bincode().unwrap();
         assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec);
         // The final op ends in interpolation (4 bytes), empty sol_ops (8),
-        // original-FMHA None (1), recorded-DCP None (1), then the absent
-        // vision and AFD-plan sections (one byte each).
-        let selector = bytes.len() - 16;
+        // original-FMHA None (1), recorded-DCP None (1), TGP-cap None (1), then
+        // the absent vision and AFD-plan sections (one byte each).
+        let selector = bytes.len() - 17;
         assert_eq!(&bytes[selector..selector + 4], &1u32.to_le_bytes());
         // Recreate both branches' incompatible payloads, not just their stamps.
         for version in [20u32, 21, 22, 23, 24, 25, 26, 27, 28] {
             let mut stale = bytes.clone();
-            // Schemas before 29 end with the last op.
-            stale.truncate(stale.len() - 2);
+            // Schemas before 29 end with the last op, which had no TGP cap.
+            stale.truncate(stale.len() - 3);
             // The decoupling branch's 21 and the merged 25 through 28 carry the selector.
             if !matches!(version, 21 | 25 | 26 | 27 | 28) {
                 stale.drain(selector..selector + 4);
