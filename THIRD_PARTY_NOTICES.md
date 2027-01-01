@@ -3561,6 +3561,12 @@ source is copied.
 `python/aisim/collector/fpm_forward/sglang_backend.py`, with the test
 `python/aisim/tests/unit/collector/test_fpm_selfbench_entries.py`, repeats the 37 names in
 a table of what an entry of each name is for an SGLang cell.
+`python/aisim/collector/fpm_forward/vllm_backend.py`, with the test
+`python/aisim/tests/unit/collector/test_fpm_vllm_entries.py`, does so for a vLLM cell, and
+gives the six sample caps the defaults of upstream's flags (`backend_args.py`). Its table of
+vLLM's flags follows the names of `vllm/engine/arg_utils.py` in vLLM v0.35.0
+(https://github.com/vllm-project/vllm/tree/4cc0dd4cb95e7cbe783e2532778520cfda95b914,
+Apache-2.0). No source of either project is copied.
 
 `python/aisim/collector/fpm_forward/runtime/sglbench_driver.py`,
 `python/aisim/collector/fpm_forward/runtime/sglbench_launcher.py` and

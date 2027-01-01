@@ -202,10 +202,11 @@ def measurement_evidence(raw_root: Path, collection: NativeCollection, *, eviden
     """How the points of a validated cell were measured, from its result files (``Backend.measurement_evidence``).
 
     The points are those the publication selects of the collection, by the key of their coordinates. Each
-    holds its time (the slowest rank's) and what its rank results record of how it was measured: the cached
-    state and how it was made, and for each rank the requests the scheduler saw, the estimate (the method,
-    the kept samples and the repeats) and the basis and the graph of every sample. A run that names no graph
-    for a sample leaves the graph unobserved, and the evidence says so (``unobserved``).
+    holds its time (the slowest rank's), under the name of the time that the results publish
+    (``wall_time_seconds`` or ``gpu_time_seconds``), and what its rank results record of how it was measured:
+    the cached state and how it was made, and for each rank the requests the scheduler saw, the estimate (the
+    method, the kept samples and the repeats) and the basis and the graph of every sample. A run that names no
+    graph for a sample leaves the graph unobserved, and the evidence says so (``unobserved``).
     """
     from .measurement_evidence import _coordinates, _hash
     from .native_artifact import select_native_measurements
@@ -235,7 +236,8 @@ def measurement_evidence(raw_root: Path, collection: NativeCollection, *, eviden
             "kv_seed_regime": item.kv_seed_regime,
             "state": first["results"][index]["state"],
             "state_method": first["results"][index]["state_method"],
-            "wall_time_seconds": max(value for _rank, value in item.rank_wall_times),
+            # ``rank_wall_times`` holds the published time of each rank, whichever clock it is of.
+            f"{collection.measurement_metric}_seconds": max(value for _rank, value in item.rank_wall_times),
             "ranks": ranks,
             "reasons": [],
             "status": "recorded",

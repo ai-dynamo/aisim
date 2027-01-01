@@ -492,8 +492,9 @@ option is part of the plan and of its hash, also where it gives the default.
 | `--fpm-engine-option KEY=VALUE` | `engine.options.sglang.KEY`. `VALUE` is read as JSON where it is JSON and as plain text otherwise. An SGLang cell takes the key `local_control_broadcast` only ([DEP cells](#dep-cells)). |
 
 These five options are refused for a backend that is not run through the
-request (`--fpm-time-budget is not supported with --backend vllm: only the
-cells of a backend that is run through the self-benchmark request (sglang)
+request (`--fpm-time-budget is not supported with --backend vllm and
+--fpm-vllm-producer dynamo: only the cells of a backend that is run through
+the self-benchmark request (sglang, vllm with --fpm-vllm-producer aisim)
 read what it sets`).
 
 Five settings have a second spelling, for every backend. The two spellings
@@ -684,7 +685,7 @@ The rule is for these two keys of `mainContainer` alone; what any other
 key of the pod spec does is not changed by it. A `--generator-config`
 file that also serves a vLLM campaign, whose cells take `args` and take a
 `command` that starts with `python3 -m dynamo.vllm`, cannot hold them for
-an SGLang plan. No vLLM plan is refused for them.
+an SGLang plan. No plan of Dynamo's vLLM worker is refused for them.
 
 The key is refused for being there and not for what its list asks for, so
 the refusal is the same for every list. It names four of the settings for

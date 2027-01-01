@@ -72,6 +72,8 @@ pytestmark = pytest.mark.unit
 AISIM_ROOT = Path(__file__).resolve().parents[3]
 VLLM_VERSION = "0.35.0"
 DEPLOYMENT = {"K8sConfig": {"k8s_image": "example.invalid/vllm:test"}}
+# --fpm-vllm-producer aisim: AISim's own launcher produces the points. A command without it names Dynamo's worker.
+AISIM_PRODUCER = {"fpm_vllm_producer": "aisim"}
 WORDS = PointGeneration("stub.owner", "stub_admission", "stub_precondition")
 DYNAMO_OWNER = "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
 
@@ -119,15 +121,6 @@ class _Stub:
         return asked
 
 
-class _ContractOptions(FPMCollectionOptions):
-    """The options of a plan whose points AISim's own launcher produces. No option of the collector names that
-    producer, so the point source is given here."""
-
-    @property
-    def point_source(self) -> str:
-        return POINT_SOURCE_AISIM_VLLM
-
-
 class _Plans(NamedTuple):
     stub: _Stub
     contract: planner.FPMCollectionPlan
@@ -155,7 +148,7 @@ def stub(monkeypatch) -> _Stub:
     return backend
 
 
-def _options(kind: type[FPMCollectionOptions] = FPMCollectionOptions, **arguments) -> FPMCollectionOptions:
+def _options(**arguments) -> FPMCollectionOptions:
     values = {
         "backend": "vllm",
         "fpm_max_gpus": 1,
@@ -163,7 +156,7 @@ def _options(kind: type[FPMCollectionOptions] = FPMCollectionOptions, **argument
         "fpm_prefill_cudagraph_policy": "runtime",
         **arguments,
     }
-    return kind.from_args(argparse.Namespace(**values))
+    return FPMCollectionOptions.from_args(argparse.Namespace(**values))
 
 
 def _build(tmp_path: Path, options: FPMCollectionOptions, **overrides):
@@ -181,7 +174,7 @@ def plans(tmp_path, stub) -> _Plans:
     """The two plans of one configuration: a dense model on one GPU."""
     dynamo = _build(tmp_path, _options())
     assert stub.planned == []
-    of_the_contract = _build(tmp_path, _options(_ContractOptions))
+    of_the_contract = _build(tmp_path, _options(**AISIM_PRODUCER))
     assert stub.planned == ["check_plan_inputs", "check_plan", "check_plan_entries"]
     stub.planned.clear()
     return _Plans(stub, of_the_contract, dynamo)
@@ -201,11 +194,13 @@ def _saved(folder: Path, plan) -> Path:
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def test_vllm_has_no_backend_of_the_contract_yet_whatever_produces_its_points():
-    assert "vllm" not in BACKENDS
+def test_vllm_has_a_producer_on_either_side_of_the_contract():
+    backend = BACKENDS["vllm"]
+    assert (backend.name, list(BACKENDS)) == ("vllm", ["sglang", "vllm"])
     assert OUTSIDE_THE_CONTRACT == ("vllm",)
     assert CONTRACT_POINT_SOURCES == {"vllm": "aisim_vllm_self_benchmark"}
-    for point_source in (None, *POINT_SOURCES):
+    assert producer_backend("vllm", POINT_SOURCE_AISIM_VLLM) is backend
+    for point_source in (None, POINT_SOURCE_DYNAMO):
         assert producer_backend("vllm", point_source) is None
 
 
@@ -242,7 +237,7 @@ def test_a_plan_a_cell_and_a_saved_plan_give_the_backend_of_their_producer(plans
         assert plan_backend(plan) is expected
         assert saved_plan_backend(saved) is expected
         assert [cell_backend("vllm", cell) for cell in plan.cells] == [expected] * 2
-        # The identity that is read back of a saved plan keeps no point source among its options.
+        # The identity that is read back of a saved plan keeps no producer among its options.
         identity = saved_plan_identity(saved)
         assert not hasattr(identity.options, "point_source")
         assert plan_backend(identity) is expected
@@ -311,9 +306,12 @@ def test_a_saved_cell_keeps_its_point_source_and_must_name_one_that_is_known(pla
 def test_the_command_line_takes_each_backend_once_and_keeps_the_power_default_of_dynamos_worker(stub):
     (action,) = [action for action in cli._parser()._actions if action.dest == "backend"]
     assert action.choices == ("vllm", "sglang", "trtllm")
-    # No option names a producer, so the options are those of a plan of Dynamo's worker.
-    options = _options(fpm_measure_power=None)
-    assert (options.point_source, options.measure_power) == (POINT_SOURCE_DYNAMO, True)
+    # The producer is chosen before the backend is asked for its power default.
+    dynamo, aisim = _options(fpm_measure_power=None), _options(fpm_measure_power=None, **AISIM_PRODUCER)
+    assert (dynamo.point_source, dynamo.measure_power) == (POINT_SOURCE_DYNAMO, True)
+    assert (aisim.point_source, aisim.measure_power) == (POINT_SOURCE_AISIM_VLLM, False)
+    # The option that asks for power is carried to the backend, which decides about it.
+    assert _options(fpm_measure_power=True, **AISIM_PRODUCER).measure_power is True
 
 
 def test_a_moe_plan_of_the_contract_is_given_no_content_variable_of_dynamos_worker(tmp_path, stub):
@@ -323,17 +321,17 @@ def test_a_moe_plan_of_the_contract_is_given_no_content_variable_of_dynamos_work
         "model_config_path": _config(tmp_path, MOE_CONFIG),
     }
     default = {
-        kind: _build(tmp_path, _options(kind), **model).options.default_prefill_content
-        for kind in (_ContractOptions, FPMCollectionOptions)
+        producer: _build(tmp_path, _options(fpm_vllm_producer=producer), **model).options.default_prefill_content
+        for producer in ("aisim", "dynamo")
     }
-    assert default == {_ContractOptions: None, FPMCollectionOptions: TEXT_PREFILL_CONTENT}
+    assert default == {"aisim": None, "dynamo": TEXT_PREFILL_CONTENT}
 
 
 def test_what_an_option_asks_of_the_request_is_taken_for_the_producer_that_is_given_one(tmp_path, stub):
     asked = {"fpm_time_budget": 600}
-    plan = _build(tmp_path, _options(_ContractOptions, **asked))
+    plan = _build(tmp_path, _options(**AISIM_PRODUCER, **asked))
     assert plan.to_dict()["options"]["time_budget_seconds"] == 600
-    with pytest.raises(ValueError, match="^--fpm-time-budget is not supported with --backend vllm: "):
+    with pytest.raises(ValueError, match="^--fpm-time-budget is not supported with --backend vllm and "):
         _build(tmp_path, _options(**asked))
 
 
@@ -549,26 +547,22 @@ def campaigns(plans, tmp_path) -> tuple[Path, Path]:
     return _saved(tmp_path / "contract", plans.contract), _saved(tmp_path / "dynamo", plans.dynamo)
 
 
-def test_a_saved_campaign_is_loaded_under_the_rules_of_its_producer(plans, campaigns, monkeypatch):
+def test_a_saved_campaign_is_loaded_under_the_rules_of_its_producer(plans, campaigns):
     assert repeatability.load_repeatability_source(campaigns[1]).to_dict() == plans.dynamo.to_dict()
     assert plans.stub.planned == []
 
-    monkeypatch.setattr(repeatability, "FPMCollectionOptions", _ContractOptions)
     loaded = repeatability.load_repeatability_source(campaigns[0])
     assert (loaded.to_dict(), plan_backend(loaded)) == (plans.contract.to_dict(), plans.stub)
     assert plans.stub.planned == ["check_campaign_reader onboard"]
 
 
-def test_the_readiness_check_reads_the_campaign_of_the_producer_that_is_run_through_the_contract(
-    plans, campaigns, monkeypatch
-):
+def test_the_readiness_check_reads_the_campaign_of_the_producer_that_is_run_through_the_contract(plans, campaigns):
     with pytest.raises(ValueError, match="^the readiness check .* reads no campaign of --backend vllm: "):
         readiness.assess_campaign(campaigns[1], campaigns[1] / "fpm_forward.json")
     # The refusal names the backends whose campaigns the check reads, and each says so itself.
     assert plans.stub.planned == [f"check_campaign_reader {READER_READINESS}"]
     plans.stub.planned.clear()
 
-    monkeypatch.setattr(repeatability, "FPMCollectionOptions", _ContractOptions)
     with pytest.raises(_Asked, match="^execution_evidence_basis$"):
         readiness.assess_campaign(campaigns[0], campaigns[0] / "fpm_forward.json")
     assert plans.stub.planned == [f"check_campaign_reader {READER_READINESS}"]

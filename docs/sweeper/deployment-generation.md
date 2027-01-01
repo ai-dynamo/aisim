@@ -493,7 +493,8 @@ as this section and its subsections say. TRT-LLM stays refused: its
 worker takes the engine configuration from a YAML file that the worker script
 writes or a ConfigMap mounts, and the target keeps neither. `render-artifacts`
 cannot pass a description. The FPM collector passes one for each cell of an
-SGLang plan (`--backend sglang`) and none for a cell of another backend.
+SGLang plan (`--backend sglang`) and of a vLLM plan of AISim's own producer
+(`--fpm-vllm-producer aisim`), and none for any other cell.
 
 ### FPM generator input
 

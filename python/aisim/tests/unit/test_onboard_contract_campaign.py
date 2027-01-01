@@ -24,6 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 from collector.fpm_forward import (
+    config,
     execution_evidence,
     readiness,
     repeatability,
@@ -47,7 +48,6 @@ from aisim.support.collection_readiness import _cell_report, assess_readiness
 
 from .collector import test_fpm_selfbench_gpu_publication as cells
 from .collector.test_fpm_repeatability import _runtime_config
-from .collector.test_fpm_selfbench_routing import _ContractOptions
 from .test_support_serving_validation import materialized_workload  # noqa: F401
 from .test_support_validation import validation_case  # noqa: F401
 from .test_support_validation_workflow import quality_case  # noqa: F401
@@ -213,8 +213,8 @@ class _World:
             )
         # The archived inputs of the launch are those of the twin of the plan that Dynamo's worker collects. The
         # script is not the one of the cell: a reader that takes the arguments of the engine from it finds none.
-        options = {item.name: getattr(plan.options, item.name) for item in dataclasses.fields(FPMCollectionOptions)}
-        twin = dataclasses.replace(plan, options=FPMCollectionOptions(**options))
+        of_dynamo = dataclasses.replace(plan.options, vllm_producer="dynamo", timing_source=None)
+        twin = dataclasses.replace(plan, options=of_dynamo)
         runner._render_cell(twin, cell, directory, overrides)
         (directory / "run.sh").write_text("# the engine of this cell is started from request.json\n")
         pod = directory / "raw" / "pod-0"
@@ -253,6 +253,16 @@ class _World:
         (pod / runner.POINTS_RECEIPT_FILENAME).write_text(json.dumps(receipt))
 
 
+class _OfAisimsLauncher:
+    """The options of a command line with ``--fpm-vllm-producer aisim``. The onboarding request of ``quality_case``
+    asks for power, which the command says by leaving out ``--no-fpm-measure-power``; for this producer that is off."""
+
+    @staticmethod
+    def from_args(args) -> FPMCollectionOptions:
+        args.fpm_vllm_producer, args.fpm_measure_power = "aisim", True
+        return FPMCollectionOptions.from_args(args)
+
+
 @pytest.fixture
 def world(monkeypatch, request) -> _World:
     """Plan and collect the campaign of ``quality_case`` through the contract. It stands before that fixture, and
@@ -262,8 +272,11 @@ def world(monkeypatch, request) -> _World:
     found = _World()
     getattr(request, "param", lambda _world: None)(found)
     monkeypatch.setitem(BACKENDS, "vllm", _Observed())
-    monkeypatch.setattr(of_dynamo, "FPMCollectionOptions", _ContractOptions)
-    monkeypatch.setattr(repeatability, "FPMCollectionOptions", _ContractOptions)
+    # The guided route names no producer yet, so the option is given to the collector command that it writes.
+    monkeypatch.setattr(of_dynamo, "FPMCollectionOptions", _OfAisimsLauncher)
+    # The release of ``quality_case`` has no GPU iteration timing. The plan freezes the clock of the world for it.
+    clocks = {"gpu": "cuda-event", "host": "host"}
+    monkeypatch.setattr(config, "derived_timing_source", lambda _version: clocks[found.clock])
     monkeypatch.setattr(of_dynamo, "_synthetic_campaign", found.write)
     monkeypatch.setattr(repeatability, "_cell_runner", lambda *_args: SimpleNamespace(cleanup=lambda: None))
     return found

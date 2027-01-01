@@ -44,6 +44,7 @@ from collector.fpm_forward.native_artifact import (
 )
 from collector.fpm_forward.planner import _canonical_hash
 from collector.fpm_forward.runtime import selfbench_contract as contract
+from collector.fpm_forward.runtime_memory import saved_plan_identity
 from collector.fpm_forward.selfbench_api import REQUEST_FILENAME, Launch, PublishedMeasurement
 from collector.fpm_forward.selfbench_registry import BACKENDS
 
@@ -52,7 +53,7 @@ from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS
 
 from .test_fpm_dense_synthetic_kv import _FULL_035
 from .test_fpm_selfbench_contract import merged_result, rank_result, request_document
-from .test_fpm_selfbench_routing import VLLM_VERSION, _build, _ContractOptions, _options, _Stub
+from .test_fpm_selfbench_routing import AISIM_PRODUCER, VLLM_VERSION, _build, _options, _Stub
 
 pytestmark = pytest.mark.unit
 
@@ -131,20 +132,6 @@ class _Backend(_Stub):
         return PublishedMeasurement("wall_time", SINGLE_SAMPLE_MEASUREMENT_POLICY, 0, 1)
 
 
-class _GpuClockOptions(_ContractOptions):
-    """The options of a plan that freezes the clock of the GPU."""
-
-    timing_source = "cuda-event"
-
-
-class _HostClockOptions(_ContractOptions):
-    timing_source = "host"
-
-
-class _AutoClockOptions(_ContractOptions):
-    timing_source = "auto"
-
-
 @pytest.fixture(autouse=True)
 def _hermetic_plans(monkeypatch):
     """Plan without a git checkout, without a memory estimate and without a retired name in the environment."""
@@ -165,15 +152,22 @@ def backend(monkeypatch) -> _Backend:
     return stub
 
 
-def _plan(tmp_path: Path, options=_GpuClockOptions, **arguments):
-    """A plan of a dense model on one GPU, by default one whose cells the stub collects on the GPU clock."""
+# The word of --fpm-timing-source for each clock.
+TIMING_SOURCES = {"gpu": "cuda-event", "host": "host"}
+
+
+def _plan(tmp_path: Path, clock: str | None = "gpu", **arguments):
+    """A plan of a dense model on one GPU, by default one whose cells the stub collects on the GPU clock. Without a
+    clock it is the plan of Dynamo's vLLM worker."""
+    if clock is not None:
+        arguments = {**AISIM_PRODUCER, "fpm_timing_source": TIMING_SOURCES[clock], **arguments}
     folder = tmp_path / "plan"
     folder.mkdir(parents=True, exist_ok=True)
     config = folder / "config.json"
     config.write_text(json.dumps(DENSE_MODEL))
     return _build(
         folder,
-        _options(options, **arguments),
+        _options(**arguments),
         model_path="org/dense-model",
         model_architecture=DENSE_MODEL["architectures"][0],
         model_config_path=str(config),
@@ -456,7 +450,7 @@ def test_a_row_names_the_samples_of_the_slowest_rank_and_of_the_lowest_one_of_a_
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 def test_only_the_rows_of_the_gpu_clock_have_the_three_columns(tmp_path, phase):
-    gpu_plan, host_plan = _plan(tmp_path), _plan(tmp_path, _HostClockOptions)
+    gpu_plan, host_plan = _plan(tmp_path), _plan(tmp_path, "host")
     on_gpu = _rows(tmp_path / "gpu", gpu_plan, _cell(gpu_plan, phase))
     on_host = _rows(tmp_path / "host", host_plan, _cell(host_plan, phase), clock="host")
 
@@ -488,7 +482,7 @@ def test_a_published_gpu_timed_pair_validates_and_is_the_form_of_the_data_librar
     before = pq.read_table(pair[0])
     assert _publish(tmp_path, plan, rows)[2] == ()
     assert pq.read_table(pair[0]).equals(before)
-    host = _plan(tmp_path, _HostClockOptions)
+    host = _plan(tmp_path, "host")
     on_host = _rows(tmp_path / "host", host, _cell(host, "prefill"), clock="host")
     _parquet, metadata, _skipped = _publish(tmp_path / "host", host, on_host)
     assert "timing_scope" not in json.loads(metadata.read_text())
@@ -535,7 +529,7 @@ def test_the_gpu_time_is_published_under_its_policy_alone(tmp_path, monkeypatch,
 
 
 def test_the_wall_time_of_a_run_on_the_host_clock_is_not_published_as_gpu_time(tmp_path, monkeypatch):
-    plan = _plan(tmp_path, _AutoClockOptions)
+    plan = _plan(tmp_path, "host")
     cell = _cell(plan, "prefill")
     _collect(tmp_path / "cell", plan, cell, clock="host")
     published = PublishedMeasurement("gpu_time", VLLM_SELFBENCH_CUDA_POLICY, 0, 1)
@@ -596,7 +590,7 @@ def test_a_dense_cell_without_a_cached_state_is_published_under_the_dense_regime
 
 
 def test_a_dense_cell_of_the_host_clock_has_the_same_regime(tmp_path):
-    assert _regimes(tmp_path, _plan(tmp_path, _HostClockOptions), clock="host") == {DENSE_SKIP}
+    assert _regimes(tmp_path, _plan(tmp_path, "host"), clock="host") == {DENSE_SKIP}
 
 
 def test_the_warm_up_record_of_a_decode_cell_is_the_one_of_its_protocol(tmp_path):
@@ -737,13 +731,13 @@ def test_the_hub_snapshot_of_the_launched_model_needs_the_revision_of_the_plan(t
 # ---------------------------------------------------------------------------------------------------------------
 
 CLOCKS = {
-    "gpu": (_GpuClockOptions, VLLM_SELFBENCH_CUDA_POLICY, "cuda-event"),
-    "host": (_HostClockOptions, SINGLE_SAMPLE_MEASUREMENT_POLICY, "host"),
+    "gpu": (VLLM_SELFBENCH_CUDA_POLICY, "cuda-event"),
+    "host": (SINGLE_SAMPLE_MEASUREMENT_POLICY, "host"),
 }
 
 
 def _clocked_rows(tmp_path: Path, clock: str, phase: str):
-    plan = _plan(tmp_path, CLOCKS[clock][0])
+    plan = _plan(tmp_path, clock)
     return plan, _rows(tmp_path / f"{clock}-{phase}", plan, _cell(plan, phase), clock=clock)
 
 
@@ -756,9 +750,9 @@ def test_a_pair_takes_no_cell_of_the_other_clock(tmp_path, published, incoming):
     text = _refused(lambda: _publish(tmp_path, plan, rows))
 
     assert text.startswith("cannot mix GPU-timed and host-clock FPM rows in one database: ")
-    held, carried = CLOCKS[published][1], CLOCKS[incoming][1]
+    held, carried = CLOCKS[published][0], CLOCKS[incoming][0]
     assert f"The published pair holds {held!r}; the incoming rows carry {carried!r}" in text
-    assert f"To add to the published pair, collect on its clock (--fpm-timing-source {CLOCKS[published][2]})." in text
+    assert f"To add to the published pair, collect on its clock (--fpm-timing-source {CLOCKS[published][1]})." in text
     assert KEEP_BOTH in text and text.endswith(f"Nothing was written: {pair[0]}")
     assert _sealed(pair) == before
 
@@ -777,7 +771,7 @@ def test_a_published_cell_that_arrives_on_the_other_clock_is_refused_and_not_ski
 
 
 def test_the_cells_of_one_collection_have_one_clock(tmp_path):
-    plan = _plan(tmp_path, _AutoClockOptions)
+    plan = _plan(tmp_path)
     rows = _rows(tmp_path / "prefill", plan, _cell(plan, "prefill"))
     rows += _rows(tmp_path / "decode", plan, _cell(plan, "decode"), clock="host")
 
@@ -801,7 +795,7 @@ def test_rows_from_before_the_policy_column_are_rows_of_the_host_clock(tmp_path)
 def _dynamo_rows(tmp_path: Path, phase: str, *, plan=None):
     """The rows that the plan of Dynamo's vLLM worker of the same configuration publishes, made of the rows of the
     contract: the cell id and the source plan are those of its own cell."""
-    plan = _plan(tmp_path, type(_options())) if plan is None else plan
+    plan = _plan(tmp_path, None) if plan is None else plan
     _own, rows = _clocked_rows(tmp_path / "dynamo", "host", phase)
     return plan, [{**row, "cell_id": _cell(plan, phase).cell_id, "source_plan_sha256": plan.sha256} for row in rows]
 
@@ -902,7 +896,7 @@ def test_a_pair_of_a_policy_that_the_backend_never_collects_takes_no_row_of_eith
     assert _refused(lambda: _publish(tmp_path, plan, rows)) == (
         "cannot add these FPM rows to a published pair of another measurement policy: the sidecar holds one "
         f"measurement_policy, which binds every row of the pair. The published pair holds {held!r}; the "
-        f"incoming rows carry {CLOCKS[incoming][1]!r}. {KEEP_BOTH}. To replace the published pair, move it away "
+        f"incoming rows carry {CLOCKS[incoming][0]!r}. {KEEP_BOTH}. To replace the published pair, move it away "
         f"first. Nothing was written: {pair[0]}"
     )
     assert _sealed(pair) == before
@@ -1096,23 +1090,40 @@ def test_rows_that_break_the_policy_are_not_published(tmp_path, changes, message
 
 
 @pytest.mark.parametrize("published", ["gpu", "host"])
-@pytest.mark.parametrize("planned", ["gpu", "host", "auto"])
+@pytest.mark.parametrize("planned", ["gpu", "host", None])
 def test_a_published_pair_is_held_to_the_clock_of_the_plan(tmp_path, published, planned):
-    options = {"gpu": _GpuClockOptions, "host": _HostClockOptions, "auto": _AutoClockOptions}[planned]
-    pair = _publish(tmp_path, *_clocked_rows(tmp_path, published, "prefill"))
-    # The three plans differ in the clock alone, which is no part of their hash here.
-    plan = _plan(tmp_path, options)
+    plan, rows = _clocked_rows(tmp_path, published, "prefill")
+    pair = _publish(tmp_path, plan, rows)
+    # The clock of the plan in hand is changed alone: its hash stays that of the published rows.
+    source = TIMING_SOURCES.get(planned)
+    plan = dataclasses.replace(plan, options=dataclasses.replace(plan.options, timing_source=source))
 
     def read():
         return validate_formal_database_commit(*pair[:2], plan, required_cells=(_cell(plan, "prefill"),))
 
-    if planned in (published, "auto"):
+    if planned in (published, None):
         assert read()["row_count"] == 2
         return
     assert _refused(read) == (
-        f"committed FPM measurement_policy {CLOCKS[published][1]!r} differs from the clock of the plan, which "
-        f"freezes {CLOCKS[planned][2]!r} (--fpm-timing-source)"
+        f"committed FPM measurement_policy {CLOCKS[published][0]!r} differs from the clock of the plan, which "
+        f"freezes {CLOCKS[planned][1]!r} (--fpm-timing-source)"
     )
+
+
+@pytest.mark.parametrize("clock", ["gpu", "host"])
+def test_the_identity_that_is_read_back_of_a_saved_plan_holds_its_clock(tmp_path, monkeypatch, clock):
+    plan, rows = _clocked_rows(tmp_path, clock, "prefill")
+    pair = _publish(tmp_path, plan, rows)
+    identity = saved_plan_identity(json.loads(json.dumps(plan.to_dict())))
+    assert identity.options.timing_source == plan.options.timing_source == CLOCKS[clock][1]
+
+    def read(plan):
+        return validate_formal_database_commit(*pair[:2], plan, required_cells=(_cell(plan, "prefill"),))
+
+    assert read(identity)["row_count"] == 2
+    other = CLOCKS["host" if clock == "gpu" else "gpu"][1]
+    with pytest.raises(ValueError, match="differs from the clock of the plan"):
+        read(dataclasses.replace(identity, options=dataclasses.replace(identity.options, timing_source=other)))
 
 
 # ---------------------------------------------------------------------------------------------------------------

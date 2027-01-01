@@ -27,7 +27,13 @@ from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDEN
 
 from . import sglang_native_fpm
 from .capabilities import GENERIC_RUNTIME_TEMPLATE_ID
-from .config import POINT_SOURCES
+from .config import (
+    POINT_SOURCE_AISIM_VLLM,
+    POINT_SOURCES,
+    TIMING_SOURCE_CUDA_EVENT,
+    TIMING_SOURCE_HOST,
+    TIMING_SOURCE_OPTION,
+)
 from .measurement_evidence import GLM_PRODUCER_PROTOCOL, extract_measurement_evidence
 from .native_artifact import (
     GLM_TIMING_BOUNDARY,
@@ -40,6 +46,8 @@ from .native_artifact import (
     validate_native_collection,
 )
 from .planner import FPMCell, FPMCollectionPlan, _cell_id, backend_identity_columns
+from .runtime.vllmbench_grid import steady_decode_tokens
+from .runtime.vllmbench_timing import supports_gpu_timing
 from .runtime_instrumentation import bind_backend_instrumentation
 
 if TYPE_CHECKING:
@@ -118,11 +126,6 @@ _CUDA_ROW_COLUMNS = ("timing_scope", "measurement_reduction", "source_sample_cou
 # The policies whose rows hold a GPU time, with the timing scope of each. A backend of the self-benchmark registry
 # publishes the time ``gpu_time`` under one of them, and no other time.
 _GPU_TIME_SCOPES = {VLLM_SELFBENCH_CUDA_POLICY: GPU_TIMING_SCOPE}
-# The clocks that a plan of AISim's vLLM producer can freeze (``options.timing_source``) and that name one policy
-# each, and the option that asks for one.
-TIMING_SOURCE_CUDA_EVENT = "cuda-event"
-TIMING_SOURCE_HOST = "host"
-TIMING_SOURCE_OPTION = "--fpm-timing-source"
 
 
 def _power_policy(backend: object) -> str | None:
@@ -339,6 +342,17 @@ def _rank_engines(plan: FPMCollectionPlan, raw_root: Path) -> list[tuple[dict[st
         }
         records.append(({"engine": facts, "dp": {"rank": rank}}, engine["argv"]))
     return records
+
+
+def dense_decode_unqualified(version: str | None, source: dict[str, Any]) -> bool:
+    """Whether ``_dense_synthetic_kv_eligible`` accepts no decode row of a dense model on this vLLM release, as far as
+    the version and config.json show. False too where the cache that the engine reports decides."""
+    architectures, model_type = source.get("architectures"), source.get("model_type")
+    if version == "0.35.0" and isinstance(architectures, list) and architectures and isinstance(model_type, str):
+        return not _full_attention_model_035(source, source.get(decoder_config_key(source)))
+    # From 0.35.0 on, the release that the GPU timing starts with too, vLLM reports its cache in another form, which
+    # the rule reads for a version text of exactly 0.35.0.
+    return supports_gpu_timing(version)
 
 
 def _dense_synthetic_kv_eligible(
@@ -1018,8 +1032,8 @@ def _mixed_clock_refusal(
     )
     published = names(existing, sidecar_policy)
     if len(names(incoming, SINGLE_SAMPLE_MEASUREMENT_POLICY)) > 1:
-        # The cells of one collection ended on different clocks: under the timing source auto each pod decides, and
-        # one of them found no GPU timing.
+        # A plan freezes one clock for its cells (config.py ``FPMCollectionOptions.resolve_timing_source``), so such
+        # rows come from options that the planner did not resolve.
         action = (
             "The cells of this collection ended on different clocks. Collect every cell on one clock: plan with "
             f"{TIMING_SOURCE_OPTION} cuda-event, under which a cell that cannot time on the GPU fails instead of "
@@ -1109,9 +1123,8 @@ def _validate_committed_clock(metadata: dict[str, Any], plan: FPMCollectionPlan)
     """Hold the policy of a committed pair against the clock that the plan of its cells freezes.
 
     A pair is read back without the results of its cells, whose request named the clock. A plan of AISim's vLLM
-    producer that freezes ``cuda-event`` publishes GPU-timed rows only, and one that freezes
-    ``host`` none; a pair holds one policy, so the sidecar answers for every cell. ``auto`` may end on either
-    clock, and a plan that names no clock is not held to one.
+    producer that freezes ``cuda-event`` publishes GPU-timed rows only, and one that freezes ``host`` none; a pair
+    holds one policy, so the sidecar answers for every cell. A plan that names no clock is not held to one.
     """
     planned = getattr(getattr(plan, "options", None), "timing_source", None)
     gpu_timed = metadata.get("measurement_policy") == VLLM_SELFBENCH_CUDA_POLICY
@@ -1429,6 +1442,9 @@ def validate_formal_database_commit(
                 (point["batch_size"], point.get("total_prefill_tokens", 0), point["total_kv_read_tokens"])
                 for point in explicit[cell.workload_kind]
             }
+            if cell.workload_kind == "decode" and cell.point_source == POINT_SOURCE_AISIM_VLLM:
+                # AISim's launcher publishes a decode point at the context that its step measures.
+                requested = {(batch, new, steady_decode_tokens(batch, total)) for batch, new, total in requested}
             if tgp_limits is not None and baselines and "dcp" in baselines[0]:
                 groups: dict[Any, set[tuple[Any, ...]]] = {}
                 for row in baselines:

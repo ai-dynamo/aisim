@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build an immutable cell matrix for Dynamo-native FPM self-benchmarks."""
+"""Build an immutable cell matrix for FPM self-benchmarks.
+
+A vLLM cell is produced by AISim's own launcher in a stock vLLM image (``vllm_producer`` ``aisim``) or by Dynamo's
+vLLM worker (``dynamo``); an SGLang cell by AISim's SGLang launcher. The producer is part of the identity of a
+cell and of the plan.
+"""
 
 from __future__ import annotations
 
@@ -31,10 +36,14 @@ from .capabilities import (
     resolve_model_capability,
 )
 from .config import (
+    DYNAMO_PRODUCER_NEEDS,
     FPM_MAX_PREFILL_ISL,
     PARALLEL_AXES,
     POINT_SOURCE_DYNAMO,
     POINT_SOURCES,
+    TIMING_SOURCE_OPTION,
+    USE_AISIM_PRODUCER,
+    USE_DYNAMO_PRODUCER,
     VLLM_AUTO_FIT_MAX_MODEL_LEN,
     FPMCollectionOptions,
     semantic_generator_overrides,
@@ -1167,6 +1176,80 @@ def _observed_k31_capability(
     return replace(capability, dtype=replace(capability.dtype, moe_quant_mode=modes.pop()))
 
 
+def _request_option_refusal(backend: str, options: FPMCollectionOptions) -> str | None:
+    """Why a plan outside the self-benchmark registry cannot take what ``options`` ask of the request, or None.
+
+    Some options set a field of the self-benchmark request and nothing else (config.py,
+    ``SELFBENCH_PLAN_FIELDS``). Only the cells of a backend of the registry are given a request, so another plan
+    that held such a field would promise what no cell of it reads.
+    """
+    from .selfbench_registry import BACKENDS, OUTSIDE_THE_CONTRACT
+
+    flags = options.selfbench_flags()
+    if not flags:
+        return None
+    # A name with a producer on either side is run through the request for one of them alone.
+    readers = [f"{name} with {USE_AISIM_PRODUCER}" if name in OUTSIDE_THE_CONTRACT else name for name in BACKENDS]
+    asked = f"--backend {backend}" + (f" and {USE_DYNAMO_PRODUCER}" if backend in BACKENDS else "")
+    return (
+        f"{', '.join(flags)} {'is' if len(flags) == 1 else 'are'} not supported with {asked}: only the cells of a "
+        f"backend that is run through the self-benchmark request ({', '.join(readers)}) read what "
+        f"{'it sets' if len(flags) == 1 else 'they set'}"
+    )
+
+
+def _gpus_per_node(system: str, system_spec: dict[str, Any] | None = None) -> int | None:
+    """The GPUs one node of ``system`` holds, or None for a system whose file does not say.
+
+    ``system_spec`` is the hardware that a plan with an FPM profile freezes. A plan without a profile freezes none,
+    and its cells are rendered from the hardware that the runner reads for them.
+
+    The Generator renders the node count of a cell from this number (src/aisim/generator/naive.py
+    ``_get_system_config`` reads ``node.num_gpus_per_node`` of the system file, and a worker with more GPUs stands on
+    several nodes). FPM deployment inputs cannot change it (entry.py admits the ``K8sConfig`` section only).
+    """
+    if system_spec is None:
+        from .runner import _profile_free_system_spec  # runner.py imports this module
+
+        system_spec = _profile_free_system_spec(system)
+    node = system_spec.get("node")
+    value = node.get("num_gpus_per_node") if isinstance(node, dict) else None
+    return value if type(value) is int and value > 0 else None
+
+
+def _require_one_node(
+    backend: str, system: str, cells: tuple[FPMCell, ...], system_spec: dict[str, Any] | None = None
+) -> None:
+    """Refuse a plan of the self-benchmark registry with a cell that the Generator spreads over several nodes.
+
+    The launcher of a cell builds one engine in its own process, and the gate starts it without etcd, which has no
+    form for several nodes (aisim/fpm_contract.py ``FpmLaunchSpec``). The render of such a cell is refused, which is
+    after the cells of one node before it in the plan were collected, so the plan is refused here, when it is made.
+    The check stands here because no check of a backend is told the system. A system whose file names no node size
+    is left to the render.
+    """
+    from .selfbench_registry import OUTSIDE_THE_CONTRACT
+
+    per_node = _gpus_per_node(system, system_spec)
+    if per_node is None:
+        return
+    counts = sorted({cell.topology.total_gpus for cell in cells if cell.topology.total_gpus > per_node})
+    if not counts:
+        return
+    # The other producer of a name on both sides of the registry serves such a cell.
+    two_producers = backend in OUTSIDE_THE_CONTRACT
+    raise ValueError(
+        f"a cell of more than one node ({', '.join(map(str, counts))} GPUs on {system}, whose nodes hold {per_node}) "
+        f"is not supported with {USE_AISIM_PRODUCER if two_producers else f'--backend {backend}'}: the launcher runs "
+        f"on one node; keep every cell on one node (--fpm-max-gpus {per_node}, or --fpm-gpu-counts)"
+        + (
+            f", or collect a cell of several nodes with {USE_DYNAMO_PRODUCER}. {DYNAMO_PRODUCER_NEEDS}"
+            if two_producers
+            else ""
+        )
+    )
+
+
 def build_collection_plan(
     *,
     backend: str,
@@ -1204,20 +1287,22 @@ def build_collection_plan(
         raise ValueError(
             f"FPM collection supports only these backends: {', '.join(selfbench_backend_names())}; got {backend!r}"
         )
+    if backend != "vllm":
+        # The command line refuses the two options for another backend (config.py ``from_args``). This covers
+        # options that were built another way.
+        for option, given in (
+            (USE_AISIM_PRODUCER, options.aisim_vllm_producer),
+            (TIMING_SOURCE_OPTION, options.timing_source is not None),
+        ):
+            if given:
+                raise ValueError(
+                    f"{option} is an option of the vLLM backend and is not supported with --backend {backend}"
+                )
     if selfbench is None:
-        # Some options set a field of the self-benchmark request and nothing else (config.py,
-        # ``SELFBENCH_PLAN_FIELDS``). Only the cells of a backend of the registry are given a request, so a
-        # plan of another backend that held such a field would promise what no cell of it reads. The refusal
-        # stands here, where the backend of the plan is known: the options are made before it is.
-        request_flags = options.selfbench_flags()
-        if request_flags:
-            from .selfbench_registry import BACKENDS
-
-            raise ValueError(
-                f"{', '.join(request_flags)} {'is' if len(request_flags) == 1 else 'are'} not supported with "
-                f"--backend {backend}: only the cells of a backend that is run through the self-benchmark request "
-                f"({', '.join(BACKENDS)}) read what {'it sets' if len(request_flags) == 1 else 'they set'}"
-            )
+        # The refusal stands here, where the backend of the plan is known: the options are made before it is.
+        refusal = _request_option_refusal(backend, options)
+        if refusal is not None:
+            raise ValueError(refusal)
     collector_config = dict(collector_config or {})
     if selfbench is not None:
         selfbench.check_plan_inputs(
@@ -1237,6 +1322,9 @@ def build_collection_plan(
         or runtime_backend_version != runtime_backend_version.strip()
     ):
         raise ValueError("runtime_backend_version must be a nonempty observed package version")
+    # The clock of a plan of AISim's vLLM producer follows from the version of the image, which its backend has held
+    # above. It is frozen before the backend is asked about the cells.
+    options = options.resolve_timing_source(runtime_backend_version)
     profile = load_fpm_profile(fpm_profile) if fpm_profile is not None else None
     if system_spec is not None and profile is None:
         raise ValueError("--fpm-system-spec requires --fpm-model-profile")
@@ -1289,7 +1377,10 @@ def build_collection_plan(
     )
     if capability.template_id == GENERIC_RUNTIME_TEMPLATE_ID:
         _require_real_prefix_seeding(capability, generator_overrides)
-    options = options.resolve_model_execution(capability.architecture)
+    if selfbench is None:
+        # The rule of the path outside the contract, whose advice is an option of that path. A backend of the
+        # registry says itself which models it takes (``Backend.check_plan``).
+        options = options.resolve_model_execution(capability.architecture)
     options = options.resolve_prefill_content(
         backend=backend, is_moe=capability.is_moe, generator_overrides=generator_config
     )
@@ -1563,6 +1654,9 @@ def build_collection_plan(
         if (topology, kv_cache_dtype) in runnable_dtype_pairs
         for policy in policies
     )
+    if selfbench is not None:
+        # Read for the cells that stay in the plan after memory admission, since only those launch.
+        _require_one_node(backend, system, cells, system_spec)
     if capability.architecture == GLM_ARCHITECTURE:
         # The producer refuses these limits, runtime versions and layouts when the engine starts. The limits and the
         # layouts are read for the topologies that keep cells after memory admission, and for their deployments, since

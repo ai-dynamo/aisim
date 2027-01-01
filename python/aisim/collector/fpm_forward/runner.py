@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Generator-driven Kubernetes execution for an immutable FPM plan."""
+"""Generator-driven execution for an immutable FPM plan, on Kubernetes or in a Slurm allocation.
+
+A vLLM cell runs AISim's vLLM launcher in a stock vLLM image or Dynamo's vLLM worker in a Dynamo image, as the
+plan's ``vllm_producer`` says; an SGLang cell runs AISim's SGLang launcher. All three run under the same gate
+(runtime/fpm_exec.sh).
+"""
 
 from __future__ import annotations
 
@@ -51,6 +56,7 @@ from aisim.fpm_contract import (
 
 from .config import (
     PREFILL_CONTENT_ENV,
+    USE_DYNAMO_PRODUCER,
     archive_generator_overrides,
     bind_generator_environment,
     resolve_archived_generator_overrides,
@@ -187,6 +193,10 @@ REMOTE_EXIT_MARKER = "__FPM_REMOTE_EXIT_CODE__="
 REMOTE_FILES_MARKER = "__FPM_REMOTE_FILES__="
 REMOTE_WORKDIR = "/tmp/fpm-bench"
 _MEMORY_OBSERVER_FILES = ("fpm_memory_observer.py", "fpm_memory_worker.py", "fpm_memory_scheduler.py")
+# The same for a cell of a backend of the self-benchmark registry. The scheduler observers subclass the scheduler that
+# they observe, and that of fpm_memory_scheduler.py is Dynamo's, which is in no other image. The launch of the cell
+# names the file with the observers of its own scheduler.
+_SELFBENCH_MEMORY_OBSERVER_FILES = ("fpm_memory_observer.py", "fpm_memory_worker.py")
 # The source-pinned runtime adapters under runtime/, by model architecture.
 _ADAPTER_DIRS = {"DeepseekV41ForCausalLM": "dsv41", GLM_ARCHITECTURE: "glm53flash"}
 # The name of each adapter in messages.
@@ -1720,6 +1730,11 @@ def _cell_generator_overrides(
         generated["params"]["agg"]["kv_cache_free_gpu_memory_fraction"] = gpu_memory_utilization
     policy = cell.backend_policy.generator_overrides
     merged = _deep_merge(_deep_merge(base, generated), policy)
+    if getattr(plan.options, "aisim_vllm_producer", False) and getattr(plan.options, "executor", None) == "slurm":
+        # The manifest of a Slurm cell is not applied, but it is kept with the launch. It names the image that the cell
+        # runs in (``_cell_runner``): without one it would name the Generator's default, a Dynamo vLLM image, for a
+        # cell that never runs in it.
+        merged["K8sConfig"]["k8s_image"] = plan.options.slurm_container_image
 
     # Pod-selection isolation rests on this label equaling the cell id; a
     # policy override that changed it would make the runner adopt (or miss)
@@ -2507,11 +2522,30 @@ def resume_legacy_profile_plan(
     return plan
 
 
+def _other_producer_hint(plan: FPMCollectionPlan) -> str:
+    """For the refusal of a checkpoint under a plan of AISim's vLLM producer: the usual cause, and the producer.
+
+    A command that resumes without the option takes the producer of the archived plan, and the default when that
+    plan cannot be read (config.py ``resolve_vllm_producer``). The checkpoint of a campaign that Dynamo's worker
+    collected then never matches a plan of AISim's launcher. Empty for every other plan, whose refusal keeps the
+    words it had.
+    """
+    from .selfbench_registry import OUTSIDE_THE_CONTRACT, plan_backend
+
+    if plan_backend(plan) is None or plan.backend not in OUTSIDE_THE_CONTRACT:
+        return ""
+    return (
+        ": an option or an input of the plan differs from those of the campaign. This plan is for the vLLM producer "
+        f"{plan.options.vllm_producer!r}; a campaign that Dynamo's vLLM worker collected is resumed with "
+        f"{USE_DYNAMO_PRODUCER}"
+    )
+
+
 def _load_checkpoint(path: Path, plan: FPMCollectionPlan, resume: bool) -> dict[str, Any]:
     if resume and path.exists():
         payload = json.loads(path.read_text())
         if payload.get("schema") != CHECKPOINT_SCHEMA or payload.get("plan_sha256") != plan.sha256:
-            raise ValueError("FPM checkpoint does not match the current frozen plan")
+            raise ValueError(f"FPM checkpoint does not match the current frozen plan{_other_producer_hint(plan)}")
         return payload
     return {"schema": CHECKPOINT_SCHEMA, "plan_sha256": plan.sha256, "cells": {}}
 
@@ -3521,7 +3555,9 @@ def _run_collection_impl(
                     *([] if selfbench is not None else [runtime_preflight]),
                     *[
                         runtime_exec.parent / filename
-                        for filename in _MEMORY_OBSERVER_FILES
+                        for filename in (
+                            _MEMORY_OBSERVER_FILES if selfbench is None else _SELFBENCH_MEMORY_OBSERVER_FILES
+                        )
                         if (
                             instrumentation is None
                             and (_observe_runtime_memory(plan, cell) or _observe_runtime_execution(plan, cell))

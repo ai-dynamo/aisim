@@ -1287,9 +1287,12 @@ def test_the_host_module_loads_with_the_registry_and_the_contract_alone():
         "config",
         "selfbench_api",
         "selfbench_entries",
+        "selfbench_flags",
         "selfbench_host",
         "selfbench_registry",
         "sglang_backend",
+        "types",
+        "vllm_backend",
     ]
 
 

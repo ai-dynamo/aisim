@@ -78,15 +78,13 @@ The sizes of a cell with data-parallel ranks (DEP)
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
-import math
-import re
-from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import selfbench_entries
+from . import selfbench_entries, selfbench_flags
 from .runtime import selfbench_contract, sglbench_rules
 from .selfbench_api import (
     ADAPTERS_WITHOUT_POWER,
@@ -294,22 +292,6 @@ def _refuse(refusal: str | None) -> None:
         raise ValueError(refusal)
 
 
-def _differing_keys(found: Any, expected: Mapping[str, Any]) -> list[str]:
-    """The keys in which ``found`` is not the mapping ``expected``, their values compared as JSON text.
-
-    The keys of ``expected`` come first, in its order, and then those that ``found`` alone has. A key that
-    one of the two lacks differs, and what is no mapping differs in every key of ``expected``.
-    """
-    if not isinstance(found, Mapping):
-        return list(expected)
-    differing = [
-        key
-        for key in expected
-        if key not in found or json.dumps(found[key], sort_keys=True) != json.dumps(expected[key], sort_keys=True)
-    ]
-    return differing + sorted(str(key) for key in found if key not in expected)
-
-
 def _restated_limit_differences(engine: Mapping[str, Any]) -> list[str]:
     """The limits that the ``engine`` block of a result states with two values, each as a text with both names.
 
@@ -334,21 +316,6 @@ def _restated_limit_differences(engine: Mapping[str, Any]) -> list[str]:
     return differences
 
 
-def _coordinates(points: Any) -> Counter:
-    """How often each coordinate (batch size, new tokens, cached tokens) is among ``points``.
-
-    ``points`` are the entries of one phase of a points file or the points of a result. A decode entry of a
-    points file names no new tokens, which a decode point of a result has as 0. What is no list of entries
-    counts as no point.
-    """
-    entries = points if isinstance(points, list) else []
-    return Counter(
-        (entry.get("batch_size"), entry.get("total_prefill_tokens", 0), entry.get("total_kv_read_tokens"))
-        for entry in entries
-        if isinstance(entry, dict)
-    )
-
-
 # The switches of the two adapters of Dynamo's vLLM worker that run without a power window, which a plan that
 # measures power refuses (``SglangBackend.check_deployment``).
 _ADAPTERS_WITHOUT_POWER = ADAPTERS_WITHOUT_POWER
@@ -359,22 +326,9 @@ def _refused(reason: str) -> ValueError:
     return ValueError(f"SGLang self-benchmark cell refused: {reason}")
 
 
-def _positive_int(flag: str, value: str) -> int:
-    if not re.fullmatch(r"[0-9]+", value) or int(value) < 1:
-        raise _refused(f"{flag} {value}: a positive integer is required")
-    return int(value)
-
-
-def _whole_number(flag: str, value: str) -> int:
-    if not re.fullmatch(r"[0-9]+", value):
-        raise _refused(f"{flag} {value}: a whole number of at least 0 is required")
-    return int(value)
-
-
-def _phases(flag: str, value: str) -> list[str]:
-    if value not in selfbench_contract.PHASES:
-        raise _refused(f"{flag} {value}: a cell measures prefill or decode")
-    return [value]
+_positive_int = functools.partial(selfbench_flags.positive_int, _refused)
+_whole_number = functools.partial(selfbench_flags.whole_number, _refused)
+_phases = functools.partial(selfbench_flags.phases, _refused)
 
 
 def _context_length(flag: str, value: str) -> int | None:
@@ -389,13 +343,6 @@ def _context_length(flag: str, value: str) -> int | None:
     if value == "-1":
         return None
     return _positive_int(flag, value)
-
-
-def _manifest_source(flag: str, value: str) -> str:
-    # The collector's list holds the points file exactly when the cell measures the points of one (runner.py
-    # ``_cell_generator_overrides``). The value of the flag is where the vLLM worker reads the file in the
-    # pod; the request of an SGLang cell carries the text of the file itself.
-    return selfbench_contract.POINTS_MANIFEST
 
 
 def _collector_timeout(flag: str, value: str) -> None:
@@ -445,7 +392,7 @@ _COLLECTOR_FLAGS: dict[str, _Row] = {
     _MODE_FLAG: _Row(field="workload.phases", value=_phases),
     "--benchmark-warmup-iterations": _Row(field="measurement.warmup_iterations", value=_whole_number),
     "--max-model-len": _Row(field="engine.limits.context_length", value=_context_length),
-    _POINTS_FILE_FLAG: _Row(field="workload.points.source", value=_manifest_source),
+    _POINTS_FILE_FLAG: _Row(field="workload.points.source", value=selfbench_flags.manifest_source),
     # A plan without graphs (--fpm-enforce-eager). The request says it with the word of the plan's options
     # (config.py ``graph_policy_word``), which is the same word, and ``render`` writes SGLang's own switch.
     "--enforce-eager": _Row(
@@ -1019,10 +966,9 @@ class SglangBackend:
         ``cli_args`` is ``params.agg.extra_cli_args`` of the overrides that runner.py
         ``_cell_generator_overrides`` returns for the cell as a vLLM cell: the flags of Dynamo's vLLM worker
         that the collector, and a backend policy of the cell, add to the command the Generator writes. The
-        list is read flag by flag against the closed table ``_COLLECTOR_FLAGS``. A flag may carry its value as
-        the next word or after ``=``. A flag without a row refuses the cell by its name, and so does a flag
-        that is given twice: the parsers that take such a list each read the last one, and this function
-        would have to guess the same.
+        list is read flag by flag against the closed table ``_COLLECTOR_FLAGS`` (selfbench_flags.py
+        ``read_words``): a flag without a row refuses the cell by its name, and so does a flag that is given
+        twice.
 
         Returns request fields by their dotted names, each with the value a request holds:
         ``workload.phases`` (the one phase of the cell) and ``workload.points.source`` always;
@@ -1032,32 +978,17 @@ class SglangBackend:
         holds no cap of the new-token axis gets that cap from its token budget (the note at
         ``_NEW_TOKEN_CAP_FLAG``). Raises ``ValueError`` with the refusal of the cell.
         """
-        tokens = [str(token) for token in cli_args]
-        given: dict[str, str | None] = {}
+        given: set[str] = set()
         values: dict[str, Any] = {}
-        position = 0
-        while position < len(tokens):
-            flag, joined, value = tokens[position].partition("=")
-            position += 1
-            row = _COLLECTOR_FLAGS.get(flag)
-            if row is None:
-                raise _refused(f"the vLLM flag {flag} has no SGLang translation")
-            if flag in given:
-                raise _refused(f"{flag} is given twice")
-            if not row.takes_value:
-                if joined:
-                    raise _refused(f"{flag} takes no value, got {value!r}")
-                given[flag] = None
-                if row.field is not None:
-                    values[row.field] = row.constant
-                continue
-            if not joined:
-                if position == len(tokens) or tokens[position].startswith("--"):
-                    raise _refused(f"{flag} has no value")
-                value = tokens[position]
-                position += 1
-            given[flag] = value
-            held = value if row.value is None else row.value(flag, value)
+        for flag, value in selfbench_flags.read_words(
+            _refused,
+            cli_args,
+            _COLLECTOR_FLAGS,
+            without_row=lambda flag: f"the vLLM flag {flag} has no SGLang translation",
+        ):
+            given.add(flag)
+            row = _COLLECTOR_FLAGS[flag]
+            held = row.constant if value is None else value if row.value is None else row.value(flag, value)
             if row.field is not None:
                 values[row.field] = held
 
@@ -1428,22 +1359,15 @@ class SglangBackend:
         - Nothing is held of the power blocks here. The contract validator holds that the step records of
           a result carry a power block exactly when its request asks for a power window, and the host
           combines the blocks of the ranks (selfbench_host.py ``validate_collection``).
-        - ``run.measured_seconds`` of every rank result is the sum over the points, in the order of the rows,
-          of the largest time any rank took for the point, as the pod writes it
-          (runtime/selfbench_artifact.py ``build_rank_result``). The contract validator holds the number only
-          to be at most the elapsed time. The tolerance is that of the same check on a rank artifact outside
-          the registry (native_artifact.py ``validate_native_collection``).
+        - ``run.measured_seconds`` of every rank result is the sum that the pod writes there
+          (``selfbench_host.hold_measured_seconds``).
         - The request of a plan whose model the planner takes for one with expert layers says that the model
           has them. The other direction is not held: ``check_plan`` admits a model that the planner plans as
           a dense one and in which SGLang finds expert layers, and its request says so.
         - The request of a plan that measures power asks for a power window. Every cell of such an SGLang
           plan measures one: the plan has a points file, so it has no smoke start. Without this a request
           file that lost its window would publish the latency of a run without graphs as rows without power.
-        - The points are those of the plan (``native_artifact.plan_points_source``): the generated grid, or
-          the points file by its digest. For a points file the measured coordinates are also counted against
-          those of the frozen file for the phase of the cell. A matching digest alone does not say which
-          points ran, and the order of the rows is that of the run, so the coordinates are counted and not
-          compared in order.
+        - The points are those of the plan (``selfbench_host.hold_points``).
         - The limits record of every rank result (``engine.native.limits``) holds the values that
           ``engine.limits`` and ``engine.graphs`` restate of it (runtime/sglbench_rules.py
           ``RESTATED_LIMITS``). The pod writes both from one record. The fact rules hold the request against
@@ -1474,53 +1398,13 @@ class SglangBackend:
             metric = result["protocol"]["timing"]["metric"]
             if metric != _PUBLISHED_METRIC:
                 raise ValueError(refusal("metric", rank=rank, found=metric, expected=_PUBLISHED_METRIC))
-        summed = 0.0
-        for index in range(len(results[0]["results"])):
-            summed += max(result["results"][index]["fpms"][0][_PUBLISHED_METRIC] for result in results)
-        for rank, result in enumerate(results):
-            measured = result["run"]["measured_seconds"]
-            if not math.isclose(measured, summed, rel_tol=1e-9, abs_tol=1e-12):
-                raise ValueError(refusal("measured_seconds", rank=rank, found=measured, expected=summed))
+        selfbench_host.hold_measured_seconds(results)
 
         if evidence.has_expert_layers is True and not request["target"]["model"]["has_expert_layers"]:
             raise ValueError(refusal("expert_layers", found=request["target"]["model"]["has_expert_layers"]))
         if evidence.measures_power is True and request["measurement"]["power_window_seconds"] is None:
             raise ValueError(refusal("no_power_window"))
-        points = request["workload"]["points"]
-        expected_points = evidence.points
-        if expected_points is not None:
-            if expected_points.source == selfbench_contract.POINTS_MANIFEST:
-                wanted = f"the points file with the digest {expected_points.sha256!r}"
-                matches = points["source"] == selfbench_contract.POINTS_MANIFEST and (
-                    points["sha256"] == expected_points.sha256
-                )
-            else:
-                wanted = "the generated grid"
-                matches = expected_points.source == points["source"] == selfbench_contract.POINTS_GENERATED
-            if not matches:
-                raise ValueError(
-                    refusal(
-                        "points_source",
-                        expected=wanted,
-                        found_source=points["source"],
-                        found_digest=points["sha256"],
-                    )
-                )
-            if expected_points.source == selfbench_contract.POINTS_MANIFEST:
-                frozen = expected_points.manifest
-                if not isinstance(frozen, dict):
-                    raise ValueError(refusal("points_manifest"))
-                wanted_points = _coordinates(frozen.get(cell.workload_kind))
-                found_points = _coordinates([row["point"] for row in results[0]["results"]])
-                if found_points != wanted_points:
-                    raise ValueError(
-                        refusal(
-                            "points_coordinates",
-                            phase=cell.workload_kind,
-                            missing=dict(wanted_points - found_points),
-                            unexpected=dict(found_points - wanted_points),
-                        )
-                    )
+        selfbench_host.hold_points(evidence, cell)
 
         for rank, result in enumerate(results):
             engine = result["engine"]
@@ -1533,14 +1417,14 @@ class SglangBackend:
                     refusal("prompt_above_context", rank=rank, found=record["max_req_input_len"], context=context)
                 )
             try:
-                manifest = points["manifest"]
+                manifest = request["workload"]["points"]["manifest"]
                 if manifest is not None:
                     manifest = sglbench_rules.sglbench_grid.parse_points_manifest(manifest)
                 given = sglbench_rules.grid_inputs(evidence.request, result["engine"]["native"]["limits"], manifest)
                 expected_inputs = sglbench_rules.grid(given)["inputs"]
             except (TypeError, ValueError) as error:
                 raise ValueError(refusal("grid_request_inputs", rank=rank, error=error)) from error
-            differing = _differing_keys(result["grid"]["inputs"], expected_inputs)
+            differing = selfbench_host.differing_keys(result["grid"]["inputs"], expected_inputs)
             if differing:
                 raise ValueError(refusal("grid_request", rank=rank, keys=", ".join(differing)))
 

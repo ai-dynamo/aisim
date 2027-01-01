@@ -24,9 +24,10 @@ from collections.abc import Mapping
 from .config import POINT_SOURCE_AISIM_VLLM
 from .selfbench_api import Backend
 from .sglang_backend import SglangBackend
+from .vllm_backend import VllmBackend
 
 # The engines whose cells are planned and run through the contract, by the name a plan gives its backend.
-BACKENDS: dict[str, Backend] = {"sglang": SglangBackend()}
+BACKENDS: dict[str, Backend] = {"sglang": SglangBackend(), "vllm": VllmBackend()}
 
 # The engines that have a self-benchmark and whose cells are planned and run outside the contract. A name that
 # is in ``BACKENDS`` as well has a producer on either side.
