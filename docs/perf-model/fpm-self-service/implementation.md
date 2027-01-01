@@ -69,11 +69,14 @@ pinned checkpoint, allocated GPUs, and matching engine/benchmark code. Kubernete
 needs `kubectl`, an existing namespace, model-cache PVC and deployment permissions.
 Slurm needs a caller-owned `sbatch`/`salloc` allocation, Pyxis/Enroot, shared storage
 and matching CPU/GPU resources. Neither path needs a prestarted HTTP server:
-AISim launches benchmark workers and Dynamo self-benchmark generates their
-measurements. Record the immutable image/model revisions and actual full runtime
+AISim launches benchmark workers and the vLLM self-benchmark generates their
+measurements. By default that is AISim's own launcher in a stock vLLM image;
+Dynamo's vLLM worker in a Dynamo image is the other
+[vLLM producer](#vllm-producers). Record the immutable image/model revisions and actual full runtime
 version, including custom-build suffixes, separately from any user-selected backend
-version label. The optional Dynamo version is collection provenance; it does not
-select templates, infer the backend version or qualify a runtime. See
+version label. The optional Dynamo version is provenance of a collection by
+Dynamo's worker; it does not select templates, infer the backend version or
+qualify a runtime. See
 [executor prerequisites](#choose-the-collection-executor)
 and [recovery and cleanup](#recovery-and-cleanup).
 
@@ -138,6 +141,8 @@ provides tested runtime pins and role-specific launch settings.
 Establish the intended serving role before reviewing runtime settings. For P/D disaggregation, create independently accepted `--worker-type prefill` and `--worker-type decode` configurations; their topology, graph settings, scheduler limits and memory budget may differ. For aggregated serving, use `--worker-type aggregated`: both probe launches receive the same accepted serving configuration, while actual per-batch graph execution may differ. Inspect runtime support before proposing modes; do not assume every model/backend supports prefill FULL graphs. See [serving roles](#serving-roles-and-cuda-graph-settings) for the CLI and multi-configuration format. Omitted roles in existing requests retain their historical shared-profile behavior and are not relabeled as independently measured P/D profiles.
 
 At stage 2 entry, reuse stage 1's checkpoint revision and target hardware, and inspect the intended runtime from supplied or available deployment metadata. Preserve an explicit `--framework-version` as the backend identity label, including a custom string such as `my-vllm-patch-3`. If omitted, leave the identity pending for automatic detection in the selected collection image; do not substitute a host package version or a Dynamo release mapping. Investigate the actual runtime build before proposing precision choices; a label alone does not establish its code, supported features or memory-adapter compatibility. Resolve any remaining checkpoint identity or interconnect gaps from available metadata before asking. A model label, config hash or example revision does not establish a checkpoint pin. An existing vLLM launch command or configuration is optional evidence: preserve explicit choices, but do not require one or begin with a questionnaire about every topology and dtype. Do not ask for total available GPUs, node allocation, GPUs per node or replica budgets during onboarding; those are choices for actual prediction or recommendation runs.
+
+Choose the [vLLM producer](#vllm-producers) together with the runtime image. A new request names AISim's own launcher, which runs in a stock vLLM image of release 0.33.0 or later. Select `--vllm-producer dynamo`, with a Dynamo vLLM runtime image whose worker has `--benchmark-mode`, when the campaign needs what only Dynamo's worker provides: measured power, a runtime probe, the GLM-5.3-Flash or DeepSeek-V4.1 adapter, Kimi K3.1, or a cell that spans several nodes. The producer is part of the request identity, so decide it before the profile review.
 
 Complete the [runtime investigation and options table](#investigate-runtime-constraints-and-precision-options) before asking for derivable precision or cache inputs. New config-based setup proposes `comm_quant_mode: half` with the current collector's identity source; this is not a claim that all NCCL tensors use FP16. The agent investigates and prepares supported inputs; the CLI does not import arbitrary launch arguments or automatically inspect a remote runtime.
 
@@ -221,9 +226,9 @@ smoke and pilot runs before full traffic. Save the agreed scope and existing
 execution authorization; no `onboard plan` is required for this route. For P/D,
 include the [launch and smoke checks](native-pd-setup.md#check-role-and-transfer-behavior-before-the-workload) in the plan.
 
-**Self-benchmarking.** Follow [Plan, preview, and explicitly execute](#plan-preview-and-explicitly-execute) using a new output directory. For directory output, read `onboarding.json` and use each emitted `aisim onboard plan` command to create that configuration's `collection/` directory. Inspect each `support-plan.json`, embedded/saved profile, generated prediction/recommendation configs and `commands.json`. Run `onboard collect-fpm` without `--execute` to print the collector command; this does not run the collector's own plan or check the target runtime. Inspect the read-only collector plan when its input environment is available and identify any missing prerequisites.
+**Self-benchmarking.** Follow [Plan, preview, and explicitly execute](#plan-preview-and-explicitly-execute) using a new output directory. For directory output, read `onboarding.json` and use each emitted `aisim onboard plan` command to create that configuration's `collection/` directory. Inspect each `support-plan.json`, embedded/saved profile, generated prediction/recommendation configs and `commands.json`. Run `onboard collect-fpm` without `--execute` to print the collector command; this does not run the collector's own plan or check the target runtime. For a request of AISim's launcher there is no command before an execution has read the vLLM version of the image: the preview then reports `pending_runtime_version`. Inspect the read-only collector plan when its input environment is available and identify any missing prerequisites.
 
-Explain each configuration's minimum collection GPUs, rank-local scheduler/resource envelope and [shared collection policy](#how-the-collection-grid-is-determined). AISim configures collection inputs and Dynamo generates the exact points; the plan does not derive a second grid from trace requests. In runtime graph mode, report the capture list and exact point count as unresolved until engine initialization. Each plan selects one parallel tuple and generates single-worker validation configs. Continue stages 5 and 6 separately for each configuration, preserving its data and result paths. Actual collection resources and placement must be checked in the collector environment before execution. The synthetic request count does not bound timing samples or collection duration.
+Explain each configuration's minimum collection GPUs, rank-local scheduler/resource envelope and [shared collection policy](#how-the-collection-grid-is-determined). AISim configures collection inputs and the self-benchmark generates the exact points; the plan does not derive a second grid from trace requests. In runtime graph mode, report the capture list and exact point count as unresolved until engine initialization. Each plan selects one parallel tuple and generates single-worker validation configs. Continue stages 5 and 6 separately for each configuration, preserving its data and result paths. Actual collection resources and placement must be checked in the collector environment before execution. The synthetic request count does not bound timing samples or collection duration.
 
 Prepare the per-configuration execution table in [Orchestrate independent collection campaigns](#orchestrate-independent-collection-campaigns), including the reason for any job dependency. Sharing GPU capacity does not make one configuration's data a prerequisite for another.
 
@@ -247,7 +252,7 @@ Continue to GBDT training in stage 6.
 
 **Self-benchmarking.** First inspect any existing timing data for a matching deployment. Reuse a verified matching formal pair when available; do not collect again merely to complete a stage or because historical native campaign artifacts are unavailable. For new or continuing collection, [check timing readiness](#check-timing-readiness-before-full-collection) against saved native artifacts for each configuration. Where evidence is missing, prepare a bounded smoke for each phase required by the selected role before a full grid; explicit aggregated and role-less historical requests require both prefill and decode. A completed runtime memory probe does not replace this timing check.
 
-For new collection, prepare the compatible pinned Dynamo/vLLM image, accessible checkpoint and GPU resources. Choose the existing collection executor at this stage: Kubernetes needs its namespace and deployment permissions; Slurm needs a caller-owned `sbatch`/`salloc` allocation with Pyxis and shared storage. Follow the [deployment options](#choose-the-collection-executor) below and the [environment prerequisites](#prepare-the-environment). An already-running HTTP server is not required: the AISim collector generates the runtime and launches benchmark workers through the selected executor. The engine initializes the model and cache, resolves its graph configuration, and Dynamo self-benchmark generates and times the admitted points. Use the agreed scope and existing execution authorization, reporting concrete missing prerequisites when blocked. Preview and execute with the same deployment options. `--execute --smoke` collects diagnostic evidence without a formal FPM pair; full execution requires matching usable timing evidence for every selected cell. Inspect effective precision, graph mode/capture sizes, cache allocation/padding and supported benchmark seeding during bring-up; preserve checkpoints, initialization logs and raw evidence.
+For new collection, prepare the pinned image of the request's [vLLM producer](#vllm-producers) (a stock vLLM image for AISim's launcher, the default, or a Dynamo vLLM runtime image whose worker has `--benchmark-mode`), accessible checkpoint and GPU resources. Choose the existing collection executor at this stage: Kubernetes needs its namespace and deployment permissions; Slurm needs a caller-owned `sbatch`/`salloc` allocation with Pyxis and shared storage. Follow the [deployment options](#choose-the-collection-executor) below and the [environment prerequisites](#prepare-the-environment). An already-running HTTP server is not required: the AISim collector generates the runtime and launches benchmark workers through the selected executor. The engine initializes the model and cache, resolves its graph configuration, and the self-benchmark generates and times the admitted points. Use the agreed scope and existing execution authorization, reporting concrete missing prerequisites when blocked. Preview and execute with the same deployment options. `--execute --smoke` collects diagnostic evidence without a formal FPM pair; full execution requires matching usable timing evidence for every selected cell. Inspect effective precision, graph mode/capture sizes, cache allocation/padding and supported benchmark seeding during bring-up; preserve checkpoints, initialization logs and raw evidence.
 
 Follow the [orchestration and recovery procedure](#orchestrate-independent-collection-campaigns) for every selected configuration. Track worker completion separately from publication and validation, and continue unrelated campaigns when one fails.
 
@@ -558,7 +563,7 @@ The backend identity and collection provenance have separate roles:
 | `identity.framework_version` / `--framework-version` | Optional dataset label. An explicit nonempty, path-safe custom string takes precedence over package-version detection and is preserved through profile, publication and queries. Omission leaves `null` until the collection container is probed. |
 | Profile deployment `backend_version` | The same selected label; it may be `null` in a pending collection profile, but a resolved version is required for publication and simulation. |
 | `identity.runtime_framework_version` | Actual package version observed in the selected collection image. When the request holds it, runtime adapter selection uses it, not the dataset label. `onboard probe-runtime --execute` saves it only for a request without a label and for a label that differs from the detected version. For a request without the field, `--execute` selects the bundled observer of the version that it detects in the target container, and a preview selects it by the label when a bundled observer exists for that label. |
-| Collection `--dynamo-version` | Optional Dynamo build/version provenance. It does not gate registration, select templates or infer/validate the backend version. |
+| Collection `--dynamo-version` | Optional Dynamo build/version provenance of a collection by Dynamo's worker. It does not gate registration, select templates or infer/validate the backend version. |
 
 For automatic identity detection, omit `--framework-version` from the setup
 command above. `onboard init` and `onboard plan` remain CPU-only and leave the
@@ -650,13 +655,16 @@ These settings define the runtime envelope used for profile sizing, collection a
 | `--gpu-memory-utilization` | Finite fraction of total GPU memory in `(0, 1]`, initially `0.90`. Used consistently for topology/resource admission, collection and generated prediction/recommendation/replay memory budgets. Saved as `collection.gpu_memory_utilization`; it does not establish fit or reserve GPUs. |
 | `--prefill-cudagraph-policy` | `runtime` for new initialization: leave prefill compilation settings to the pinned runtime and resolve actual captures at engine initialization. `explicit` selects a reviewed capture extension. Saved as `collection.prefill_cudagraph_policy`. |
 | `--max-prefill-cudagraph-size` | Positive prefill capture limit for `explicit` policy. Supplying a number selects `explicit` unless a contradictory `runtime` policy was also supplied. Choosing `explicit` without a number uses 2,048. Saved as `collection.max_prefill_cudagraph_size`; match the target serving configuration. |
-| `collection.measure_power` | Defaults to `true`, including when omitted from an older request. Set `false` explicitly to reuse an archived latency-only campaign or collect with an image that predates power windows. Readiness requires the request and archived campaign to agree. |
+| `--vllm-producer` | Who measures the vLLM cells, saved as `collection.vllm_producer`. A new request names `aisim`, AISim's own launcher in a stock vLLM image. `dynamo` is Dynamo's vLLM worker, in a Dynamo vLLM runtime image whose worker has `--benchmark-mode`. A request without the field was saved before the option existed and is collected by Dynamo's worker. See [vLLM producers](#vllm-producers). |
+| `--timing-source` | Clock of a collection by AISim's launcher, saved as `collection.timing_source`: `cuda-event`, `host` or `auto`. Omit it to take the clock from the vLLM version of the image. It requires `collection.vllm_producer: aisim`. |
+| `collection.measure_power` | With `collection.vllm_producer: aisim` it is `false`, and `true` is refused: that launcher measures no power. The saved request then holds no power key. Otherwise it defaults to `true`, including when omitted from an older request. Set `false` explicitly to reuse an archived latency-only campaign or collect with an image that predates power windows. Readiness requires the request and archived campaign to agree. |
 | `collection.warmup_iterations` | Native global warm-up count of the runtime probe and of collection. Without a value, the collector keeps its default of 5. `aisim onboard init --warmup-iterations N` sets it, and it is then part of the request identity. In a checkpointed session, set the checkpoint input `inputs.warmup_iterations` with `aisim onboard checkpoint --update`. Set the count before the runtime probe. A request from a probe import whose count differs from the count of that probe is refused with `runtime-affecting draft edits require a compatible fresh probe`, and a finalized request with `finalized runtime settings changed; a compatible fresh probe is required`. A request without a count compares as 5. Formal collection also refuses a count that differs from the accepted probe. GLM-5.3-Flash collection requires 0, because its producer runs its own warm-ups. |
 
 For example, add `--gpu-memory-utilization 0.92 --prefill-cudagraph-policy runtime` to review a different memory fraction while retaining engine-selected graphs, or `--max-prefill-cudagraph-size 2048` for the explicit extension. Runtime policy with a numeric capture size is rejected. Old saved requests that omit `collection.prefill_cudagraph_policy` retain the prior explicit policy and 2,048-token default; they are not reinterpreted as runtime-policy requests. An omitted legacy memory fraction retains the prior collector-argument omission and the existing 0.90 simulation budget. Review changes in a new request/collection directory.
 
 To reuse an archived latency-only campaign, explicitly set
-`collection.measure_power: false` in its onboarding request. An omitted field
+`collection.measure_power: false` in its onboarding request. In a request that does
+not name `collection.vllm_producer: aisim`, an omitted field
 means `true`, even for a request saved before power collection was introduced;
 readiness rejects that request against the latency-only campaign. The request
 does not record when the field was omitted, so AISim cannot infer a historical
@@ -679,12 +687,13 @@ For direct `collector --fpm` calls, pass `--fpm-enforce-eager`, or select
 `--fpm-prefill-cudagraph-policy runtime` without CUDA graph capture flags.
 
 The collector and runtime probe recognize `DeepseekV41ForCausalLM` from the
-resolved model config
-and automatically pass `--enforce-eager` to the worker. No extra onboarding flag
-is needed. Use the default `runtime` prefill policy, with graph mode omitted or
-`NONE` and no capture sizes. Explicit graph requests fail with a diagnostic;
-they are not silently overridden. This model-specific rule does not make `NONE`
-select eager execution for other models.
+resolved model config and automatically pass `--enforce-eager` to the worker,
+which is Dynamo's vLLM worker (`--vllm-producer dynamo`): AISim's launcher does
+not collect this model. No extra onboarding flag is needed for eager execution.
+Use the default `runtime` prefill policy, with graph mode omitted or `NONE` and
+no capture sizes. Explicit graph requests fail with a diagnostic; they are not
+silently overridden. This model-specific rule does not make `NONE` select eager
+execution for other models.
 The planner refuses a DeepSeek V4.1 collection whose checkpoint `config.json`
 has no `architectures` field, as it refuses such a GLM-5.3-Flash collection:
 the execution identity of both models comes from that field, and
@@ -883,6 +892,9 @@ To continue, record the deployment, the model config path and the precision in
 the [onboarding checkpoint](#save-the-launch-inputs-in-the-existing-checkpoint),
 then run `onboard probe-runtime` and `onboard import-observations` as described
 in [Resolve cache geometry with a runtime probe](#resolve-cache-geometry-with-a-runtime-probe).
+The probe runs Dynamo's vLLM worker whatever producer the request names, so it
+needs a Dynamo vLLM runtime image whose worker has `--benchmark-mode`, and a draft
+request that names a producer must name `collection.vllm_producer: dynamo`.
 
 `--suggest-parallel` still prints its shortlist, with each candidate's cache
 geometry reported under `pending_runtime` and no default selected. Automatic
@@ -1090,7 +1102,7 @@ aisim onboard init \
 
 The report includes hardware/config provenance, exact `cli_flags`, required GPUs, resolved fields and sources, `missing` inputs, [`pending_runtime`](#cache-geometry-pending-the-runtime-probe) cache geometry, rejected candidates and a nullable `default`. Without explicit runtime precision, the example can report `needs_inputs` candidates and no default; use those diagnostics to collect shared facts in a flat `--resource-overrides` file and rerun. The preview does not validate or write `--output`, even if that request path already exists. It cannot be combined with `--interactive`, profile options, explicit topology flags, `--output-dir` or `--parallel-configs`. To save a request, remove `--suggest-parallel`; use a fully assessed automatic default or select a candidate by adding its exact flags. To save several configurations, use directory output below. Rank-local byte overrides require an explicit choice. A candidate whose missing inputs are memory bounds can be selected in guided setup, which asks for them before final review. Guided setup cannot select a candidate whose cache geometry is [pending the runtime probe](#cache-geometry-pending-the-runtime-probe). `init` stops with the probe guidance instead.
 
-Dense decoders consider TP; MoE decoders consider pure TP, DEP and TEP. The shortlist contains at most two choices per family and six distinct tuples overall, preferring the smallest estimated fit and the next one. Widths are powers of two within the packaged node domain. A declared NVLink/NVSwitch fabric can use a packaged fast rack domain when its inter-node bandwidth matches or exceeds its intra-node bandwidth; a declared `none` interconnect permits only one GPU automatically. This is hardware architecture, not an available GPU allocation. Explicit topology choices may exceed the shortlist.
+Dense decoders consider TP; MoE decoders consider pure TP, DEP and TEP. The shortlist contains at most two choices per family and six distinct tuples overall, preferring the smallest estimated fit and the next one. Widths are powers of two within the packaged node domain. A declared NVLink/NVSwitch fabric can use a packaged fast rack domain when its inter-node bandwidth matches or exceeds its intra-node bandwidth; a declared `none` interconnect permits only one GPU automatically. A cell of AISim's launcher, the default [vLLM producer](#vllm-producers), runs on one node, so the shortlist of such a request stays within one node. This is hardware architecture, not an available GPU allocation. Explicit topology choices may exceed the shortlist.
 
 The memory precheck compares complete per-rank resource estimates against the selected `--gpu-memory-utilization` fraction of packaged GPU memory, initially 90%. Linear cache reserves one full runtime context plus one cached token per rank for planner headroom. Grouped cache uses the native per-request peak bound of the [cache budget](../memory.md#fpm-profile-cache-groups-and-byte-budgets) (`request_peak_cache_bytes`) at the selected context and scheduled-token bound. Grouped planning requires this checkout's compiled AISim extension. Neither path multiplies context by the maximum scheduler sequence count or assumes balanced attention-DP routing. Concurrent requests share the cache capacity left after non-cache resources. Missing precision, weights, cache, activations or reservations prevent a default; a known lower bound can reject an oversized candidate but cannot prove fit. Planning estimates for DEP/TEP communication storage, many quantized or custom decoder layouts, and large TP activation envelopes remain unresolved unless supplied. These optional byte estimates are not required to collect observed runtime memory. CUDA graph reservations and non-text components remain outside these estimates. Only known geometry constraints are checked; generated-plan admission and actual serving-runtime checks remain authoritative. The shortlist does not establish timing coverage, optimal performance or measured accuracy.
 
@@ -1215,7 +1227,7 @@ Saved `aisimulate-support-request/v1` requests are read as v2 while preserving t
 
 Some earlier v1 drafts also included `identity.gpu_count`, `identity.node_count`, `identity.gpus_per_node` and `search.max_candidates`; those obsolete fields remain rejected. Copy the request, remove them and review the retained topology/profile before regeneration. Plan summaries use `fpm.collection_gpus_required` and `search.candidates[].required_gpus`. The old `onboard init` allocation flags (`--gpu-count`, `--node-count`, `--gpus-per-node`, `--max-candidates`) are not accepted. Ordinary `predict` and `recommend` replica and GPU-budget APIs are unchanged.
 
-Before execution, prepare the real checkpoint and compatible pinned runtime image using the existing [environment prerequisites](#prepare-the-environment). The packaged collector generates the runtime, creates the benchmark workloads and launches Dynamo/vLLM workers. It needs GPU resources, deployment configuration, model/image access and the selected executor's prerequisites below; it does not require a prestarted serving process or HTTP endpoint. The command launches workers within that prepared environment rather than provisioning the cluster itself. `commands.json` publishes the guarded `aisim onboard collect-fpm --execute` command for collection, alongside a read-only collector planning command. Apply the selected deployment options to either command; the generated examples retain Kubernetes defaults.
+Before execution, prepare the real checkpoint and compatible pinned runtime image using the existing [environment prerequisites](#prepare-the-environment). The packaged collector generates the runtime, creates the benchmark workloads and launches the vLLM benchmark workers of the request's [producer](#vllm-producers). It needs GPU resources, deployment configuration, model/image access and the selected executor's prerequisites below; it does not require a prestarted serving process or HTTP endpoint. The command launches workers within that prepared environment rather than provisioning the cluster itself. `commands.json` publishes the guarded `aisim onboard collect-fpm --execute` command for collection, alongside a read-only collector planning command. The collector plans AISim's launcher for the vLLM version of an image, so a plan without that version holds the guided preview in the place of the planning command, and the resolved child plan holds the planning command. Apply the selected deployment options to either command; the generated examples retain Kubernetes defaults.
 
 For a source checkout installed with `uv sync`, activate its environment and expose the collector source package before running generated collector commands. From the repository root:
 
@@ -1295,7 +1307,7 @@ aisim onboard collect-fpm \
   --output-dir ./aisim-support --execute --smoke
 ```
 
-Guided smoke defaults to **all cells in this configuration's plan**: both phases for aggregated/legacy requests, or the selected prefill/decode phase for an independent role. Dynamo generates a bounded native sample grid; smoke does not reduce the reviewed context, scheduler, graph or memory settings. For GLM-5.3-Flash, the smoke measures two points of the planner's list for each collected phase instead. If the list holds a prefill of two hash blocks after one block of prefix, the prefill phase measures it too. An older smoke that omitted an explicit prefill capture configuration cannot qualify the formal launch: inspect its archived arguments, preserve the evidence and requalify with the matching settings in a new campaign. `--limit N` explicitly limits cells and may omit a required phase, leaving readiness incomplete. Smoke and formal collection use separate collector checkpoints and artifact directories, and smoke never publishes the formal data pair. Use the same executor/image/mount/transport options as the intended formal run; for an existing smoke, add `--resume` after inspecting its checkpoint.
+Guided smoke defaults to **all cells in this configuration's plan**: both phases for aggregated/legacy requests, or the selected prefill/decode phase for an independent role. The self-benchmark generates a bounded native sample grid; smoke does not reduce the reviewed context, scheduler, graph or memory settings. For GLM-5.3-Flash, the smoke measures two points of the planner's list for each collected phase instead. If the list holds a prefill of two hash blocks after one block of prefix, the prefill phase measures it too. An older smoke that omitted an explicit prefill capture configuration cannot qualify the formal launch: inspect its archived arguments, preserve the evidence and requalify with the matching settings in a new campaign. `--limit N` explicitly limits cells and may omit a required phase, leaving readiness incomplete. Smoke and formal collection use separate collector checkpoints and artifact directories, and smoke never publishes the formal data pair. Use the same executor/image/mount/transport options as the intended formal run; for an existing smoke, add `--resume` after inspecting its checkpoint.
 
 Execution saves `fpm-readiness.json` in the onboarding output directory and returns nonzero for an execution failure or incomplete/blocked readiness, including a limited smoke that omitted required cells. Inspect the per-cell status, blockers and next action, together with these evidence categories:
 
@@ -1311,19 +1323,19 @@ Execution saves `fpm-readiness.json` in the onboarding output directory and retu
 
 Zero-KV prefill can retain a native `real_prefix` path stamp while its formal seed regime is `n/a`; the stamp alone does not establish that cached tokens were read. Keep the native provenance and use the validated phase/token counts and formal regime when interpreting readiness.
 
-Dense decode can be synthetic by design only when the producer reports enabled warm-up with `warm_eligible: false` and `skip_reason: dense_model_content_insensitive`, and the pinned native evidence corroborates a dense full-attention model and its exact runtime/topology. The supported case is single-rank or attention TP with PP1, DP1, MoE TP1/EP1, and prefill and decode context parallelism both equal to 1. Initialized cache groups must be causal full attention, with no sliding window, attention chunking, convolution or recurrent state; a `FullAttentionSpec` type name alone is insufficient. Matching model and runtime identities and every expected native rank are required. Consistent qualifying points publish as `skip:dense_model_content_insensitive` under the explicit `dense_full_attention_v1` metadata policy. This retains their measured samples and raw provenance; it does not establish real KV content or serving accuracy. Other `fake_fallback` points remain ineligible for direct timing.
+Dense decode can be synthetic by design only when the producer reports enabled warm-up with `warm_eligible: false` and `skip_reason: dense_model_content_insensitive`, and the pinned native evidence corroborates a dense full-attention model and its exact runtime/topology. The supported case is single-rank or attention TP with PP1, DP1, MoE TP1/EP1, and prefill and decode context parallelism both equal to 1. Initialized cache groups must be causal full attention, with no sliding window, attention chunking, convolution or recurrent state; a `FullAttentionSpec` type name alone is insufficient. Matching model and runtime identities and every expected native rank are required. The engine's model is the launched model or checkpoint mount path. With `HF_HUB_OFFLINE` set, vLLM replaces a Hub ID with its cached snapshot directory; that directory counts as the launched model only when it is the snapshot of that Hub ID (`models--<org>--<name>/snapshots/<commit>`) at the 40-character revision that the request pins, so an offline collection needs `--model-revision` to be that commit. Consistent qualifying points publish as `skip:dense_model_content_insensitive` under the explicit `dense_full_attention_v1` metadata policy. This retains their measured samples and raw provenance; it does not establish real KV content or serving accuracy. Other `fake_fallback` points remain ineligible for direct timing.
 
 On vLLM 0.35.0 the dense timing check accepts a single `AttentionSpec` or a group of them in the RC6 `SimpleNamespace` wrapper. Each group must report `FullAttentionManager`, empty manager parameters and zero sliding-window reach. Full retention alone cannot establish full-attention compute. Windowed, chunked and noncausal attention remain ineligible for synthetic dense timings even when memory observations are usable.
 
-The 0.35.0 timing check requires a flat decoder configuration with a single causal LM architecture. AISim recognizes the full-attention defaults of `llama` with `LlamaForCausalLM` and `qwen3` with `Qwen3ForCausalLM`. Other models must explicitly declare `is_causal: true` and list `full_attention` for every hidden layer in `layer_types`. For example, omitting `layer_types` on Gemma2 can hide alternating sliding and full attention. A model with unresolved defaults keeps the `fake_fallback` classification. Preserve the original checkpoint metadata when collecting evidence.
+The 0.35.0 timing check requires a flat decoder configuration with a single causal LM architecture. AISim recognizes the full-attention defaults of `llama` with `LlamaForCausalLM` and `qwen3` with `Qwen3ForCausalLM`. Other models must explicitly declare `is_causal: true` and list `full_attention` for every hidden layer in `layer_types`. For example, omitting `layer_types` on Gemma2 can hide alternating sliding and full attention. A model with unresolved defaults keeps the `fake_fallback` classification. The check is bound to the version string `0.35.0`. On another release whose cache groups hold `AttentionSpec`, such as 0.36.0, or on a local build such as `0.35.0+cu130`, the decode rows of a dense model stay `fake_fallback` with either vLLM producer, and readiness blocks the full collection because no decode point is direct-eligible. With AISim's launcher `collect-fpm --execute` already refuses the smoke run of such a request. Preserve the original checkpoint metadata when collecting evidence.
 
-Dynamo can report this deliberate dense skip either with the historical `kvwarm_fake_fallback` point stamp or with an explicit per-point `kv_seed_regime: skip:dense_model_content_insensitive` and no fallback stamp. Both formats require the same engine evidence above. A configuration-level skip reason alone does not qualify an unstamped point. Worker-probe sidecars are separate provenance artifacts, not rank timing results, and do not replace the required engine snapshot.
+The producer can report this deliberate dense skip either with the historical `kvwarm_fake_fallback` point stamp or with an explicit per-point `kv_seed_regime: skip:dense_model_content_insensitive` and no fallback stamp. Both formats require the same engine evidence above. A configuration-level skip reason alone does not qualify an unstamped point. Worker-probe sidecars are separate provenance artifacts, not rank timing results, and do not replace the required engine snapshot.
 
 Readiness counts describe the current reaggregation of verified native artifacts. They do not relabel an existing formal pair. Historical publications without the dense classification marker retain their recorded regimes during verification, finalization and validation; any revised publication needs a fresh output tree while preserving the original pair.
 
 `ready_for_full_collection` permits the next collection step only for the verified sampled scope. For imported runtime profiles, `runtime_compatibility` separately reports whether the actual collection observations preserve accepted memory; requests without those observations retain the timing-only assessment. Readiness does not establish interpolation coverage, repeatability or workload accuracy. Full execution checks matching usable smoke or formal evidence for every current cell before launching new GPU work; it does not treat a completed memory probe, process exit or existing report file as sufficient. Continue the existing collection-quality, memory-finalization, replay and matched-serving steps afterward.
 
-If no usable decode exists, inspect the pinned runtime, exact warm-up flags, eligibility/skip reason and worker logs before deciding why. `fake_fallback` alone does not prove unsupported convolution: TP eligibility, prefix settings, capacity and transient execution failures can also matter. Preserve raw results and completed prefill. Record a deterministic capability failure as blocked and stop unchanged automatic retries. Unsupported convolution or other recurrent-state seeding needs a separate Dynamo/runtime implementation and bounded qualification of the resulting runtime; disabling required warm-up or relabeling synthetic state does not provide support. For GLM-5.3-Flash, the repository holds such a runtime adapter. Guided collection runs its producer, which seeds prefill and decode through vLLM's own scheduler. Continue independent configurations under their own checks.
+If no usable decode exists, inspect the pinned runtime, exact warm-up flags, eligibility/skip reason and worker logs before deciding why. `fake_fallback` alone does not prove unsupported convolution: TP eligibility, prefix settings, capacity and transient execution failures can also matter. Preserve raw results and completed prefill. Record a deterministic capability failure as blocked and stop unchanged automatic retries. Unsupported convolution or other recurrent-state seeding needs a separate producer/runtime implementation and bounded qualification of the resulting runtime; disabling required warm-up or relabeling synthetic state does not provide support. For GLM-5.3-Flash, the repository holds such a runtime adapter. Guided collection runs its producer, which seeds prefill and decode through vLLM's own scheduler. Continue independent configurations under their own checks.
 
 One coordinator saves the report path, command/exit status, blockers and next action in the existing session checkpoint, using per-configuration `artifacts` and `progress` plus `research` for the investigation. For a read-only assessment, retain its emitted JSON in the research record or a separately saved evidence file; do not register a nonexistent report. Reload the checkpoint revision first and follow the [writer coordination rule](#orchestrate-independent-collection-campaigns); this assessment does not save conversational progress automatically. When execution updates a report, refresh its registered artifact reference. Preserve superseded evidence and decisions rather than editing a report to declare readiness.
 
@@ -1335,12 +1347,12 @@ Set deployment options directly on `onboard collect-fpm`:
 
 | Option | Kubernetes (default) | Slurm (`--executor slurm`) |
 | --- | --- | --- |
-| `--image IMAGE` | Explicit worker image; required for the initial runtime-version preflight. | Required Pyxis image or accessible SquashFS image path. |
+| `--image IMAGE` | Explicit worker image; required for the initial runtime-version preflight, and for every execution of a request of AISim's launcher, because the Generator's default is a Dynamo image. | Required Pyxis image or accessible SquashFS image path. |
 | `--container-mount SRC[:DST[:FLAGS]]` | Rejected; use the model-cache PVC option. | Repeat for checkpoint, cache or other required mounts; spelling and order are preserved. |
 | `--cpus-per-task N` | Rejected. | Positive CPUs for each node's one-task worker/scheduler pool; new campaigns default to 16. |
 | `--cpu-bind cores\|none` | Rejected. | Slurm binding for that node task; new campaigns default to `cores`. `none` retains the allowed mask imposed by the allocation/container. |
 | `--namespace`, `--model-cache NAME[:MOUNT[:SUBPATH]]`, `--image-pull-secret` | Existing namespace, model PVC and registry-secret settings. A supplied mount is an absolute container path. | Rejected because they configure Kubernetes resources. |
-| `--dynamo-version VERSION` | Optional Dynamo build/version provenance; no release-matrix validation, template selection or backend-version inference. | Same provenance-only behavior. |
+| `--dynamo-version VERSION` | Optional Dynamo build/version provenance of a collection by Dynamo's worker; no release-matrix validation, template selection or backend-version inference. | Same provenance-only behavior. |
 | `--transport nvlink\|ib\|efa` | GPU networking transport. | GPU networking transport; it does not select the executor. |
 
 Prefer an immutable image digest or a pinned image file. With `--execute`, `onboard probe-runtime` detects the vLLM version in a container of the image for each configuration whose checkpoint holds no `runtime_framework_version`. Each phase that the probe starts then compares the vLLM version that its own container reports with the `runtime.version` of the instrumentation bundle. When they differ, the launch command of the phase stops with `FPM observed runtime changed: actual='<installed version>', expected='<bundle version>'. Resolve the collection runtime again in a new output directory.`, and the phase fails. So an image reference that gives another vLLM build at the launch than at the detection, for example a tag that moved, fails the probe after the detection passed. Give the probe an image reference with a digest, or an image file that does not change. Supply the same options when previewing, executing and resuming; deployment settings are part of the collector's frozen-plan identity, so changed settings require a new output directory. [Save these options in the session checkpoint](#preserve-collection-deployment-options). Arbitrary collector arguments and engine overrides are not accepted by this command.
@@ -1429,32 +1441,109 @@ If a probe/import fails at its checkpoint save because the revision changed, pre
 
 ### How self-benchmarking works
 
-Dynamo self-benchmarking modifies the engine scheduler's behavior to construct
+Self-benchmarking modifies the engine scheduler's behavior to construct
 controlled forward passes. It does not send an HTTP workload and wait for the
 normal serving scheduler to happen to form the desired batches. The model
 runner still executes the real model, kernels and collectives on the target GPUs.
 
-The source references below describe Dynamo at
+The benchmark scheduler of vLLM exists twice: in Dynamo's vLLM worker, and in
+AISim's own launcher, the default producer, whose scheduler
+([`vllmbench_scheduler.py`](../../../python/aisim/collector/fpm_forward/runtime/vllmbench_scheduler.py))
+was ported from it. They share the sampling rules, the state preparation and the
+measured steps described below. [vLLM producers](#vllm-producers) says what
+differs and how to choose one. The source references below describe Dynamo at
 [`e00a35f9`](https://github.com/ai-dynamo/dynamo/tree/e00a35f9836675e59fa4f614956a7aef610a2894).
-Use the implementation and defaults in the pinned collection image when
-reproducing a campaign; benchmark adapters and sampling policies can change.
+Use the implementation and defaults of the producer that collected a campaign
+when reproducing it: the collector revision for AISim's launcher, the pinned
+image for Dynamo's worker. Benchmark adapters and sampling policies can change.
 
 The rest of this section describes the vLLM self-benchmark. An SGLang
-self-benchmark has no Dynamo worker: the collector stages its own launcher
+self-benchmark has no Dynamo worker either: the collector stages its own launcher
 into a stock SGLang image, and the launcher builds SGLang's engine, plans the
 points from the limits and CUDA graph sizes that engine reports, and writes
-rank results of its own schema, `aisim.selfbench.result`. Planning, staging,
+rank results of the schema `aisim.selfbench.result`, as AISim's vLLM launcher
+does. Planning, staging,
 the in-pod gate and publication are shared with vLLM. The gate and the
-collector check an SGLang result as a result of that schema, and the
+collector check such a result as a result of that schema, and the
 collector also holds it against the request file of its cell. The guided
 `onboard` commands do not accept SGLang; see
 [SGLang cells](../../../python/aisim/collector/README.md#sglang-cells) and
 [Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector).
 
+#### vLLM producers
+
+One of two programs measures a vLLM cell:
+
+| | AISim's launcher (`aisim`, the default) | Dynamo's vLLM worker (`dynamo`) |
+| --- | --- | --- |
+| Image | A stock vLLM image of release 0.33.0 or later. No Dynamo, no etcd. The [Image row of the collector's table](../../../python/aisim/collector/README.md#vllm-producers) says which releases the launcher was run on and what it does on another one. | A Dynamo vLLM runtime image whose worker has `--benchmark-mode`, with etcd. |
+| Published latency | The GPU time of the step on vLLM 0.35.0 and later, the host-clock time of the step on an older release. | The host-clock time of the step. |
+| Power | Not measured. | Measured by default. |
+| Not available | A runtime probe or another instrumentation bundle; DeepSeek-V4.1, GLM-5.3-Flash, Kimi K3.1 and every other model with an FPM execution identity; a pinned MoE backend or EPLB; a cell on several nodes. | The GPU step time. |
+
+**To choose**, pass `--vllm-producer aisim` or `--vllm-producer dynamo` to
+`onboard init`, or set `collection.vllm_producer` in the request before planning.
+A direct collector call takes `--fpm-vllm-producer`. The producer is part of the
+frozen plan, so another producer is a new campaign in a new directory. A request
+of AISim's launcher that needs something of its last row above is refused, where
+possible already by `onboard init`, and the message names the way to Dynamo's
+worker and what it needs.
+
+- **Version.** AISim's launcher needs the vLLM version of the image in the plan.
+  `onboard init` and `onboard plan` work without it, and the preview then reports
+  `pending_runtime_version` in the place of a collector command. The preview of a
+  profile request whose data label is a release already holds its other inputs to
+  the collector, as if the image ran that release.
+  `onboard collect-fpm --execute --image IMAGE` reads the version from the image
+  and continues in a resolved child plan that holds it. An image older than 0.33.0
+  and an input that the collector refuses are refused there, and nothing is bound
+  to the image: correct it and start again in the same directory.
+- **Clock.** The collector derives it from that version: `cuda-event`, vLLM's GPU
+  iteration timing, for 0.35.0 and later, and `host` below.
+  `onboard init --timing-source` (`collection.timing_source`, collector
+  `--fpm-timing-source`) names it instead. `cuda-event` is refused on an older
+  release. A plan holds one clock for all its cells, and a cell that loses GPU
+  timing fails; it never continues on the host clock.
+- **Table.** GPU-timed rows carry the policy `vllm_selfbench_ar_model_step_cuda_v1`
+  and host-clock rows `dynamo_native_single_sample_v1`. One table holds one of the
+  two, and each configuration from one producer. The collector refuses a
+  publication that would mix them, names the ways on and leaves the table as it
+  was.
+- **Time.** A cell of AISim's launcher has 11,400 seconds from the start of the
+  launcher, the build of the engine included. A cell that runs out of time, fails
+  or is stopped publishes no row and is collected again from its first point.
+- **Saved requests.** A request without `collection.vllm_producer` was saved before
+  the option existed. Dynamo's worker collects it, as it was planned, and its plan
+  directory still verifies. `onboard collect-fpm` adds the producer to the
+  collector command by itself. Add `--fpm-vllm-producer dynamo` when you run the
+  recorded planning command of such a request by hand, because the collector's own
+  default is AISim's launcher.
+- **Decode rows.** A full collection needs decode rows that direct timing takes.
+  Where the plan shows that a cell gives none, `collect-fpm --execute` refuses the
+  start, before it binds the directory to the image: a dense model on 0.36.0, on a
+  local build of 0.35.0, or on 0.35.0 with a configuration that the
+  [readiness check](#check-timing-readiness-before-full-collection) does not
+  accept, and a model with expert layers on one GPU. The message names the images
+  or the topology that work.
+- **Text dataset.** Every cell of a model with expert layers, and the decode cells
+  of one with recurrent state, build their prompts from a public text dataset. Such
+  a pod needs access to the internet, or the dataset through `--extra-env`:
+  `DYN_BENCH_KV_WARMUP_DATASET` for a file, `DYN_BENCH_KV_WARMUP_CACHE_DIR` for its
+  folder. Give the entry from the first `--execute` on, because that execution
+  freezes the deployment. Without the dataset a cell fails with
+  `dataset_unavailable` before its engine is built.
+
+The two producers do not start the same engine in every case: on a volume, and on
+a system without hardware facts, only a cell of AISim's launcher gets the vLLM
+arguments that AISim holds for its model. The
+[collector README](../../../python/aisim/collector/README.md#vllm-producers) has
+this, the exit codes, the settings of a cell and what happens to each `DYN_*` name.
+
 #### Scheduler and request construction
 
-With benchmark mode enabled, vLLM's
-[`InstrumentedScheduler.schedule()`](https://github.com/ai-dynamo/dynamo/blob/e00a35f9836675e59fa4f614956a7aef610a2894/components/src/dynamo/vllm/instrumented_scheduler.py#L1830)
+With benchmark mode enabled, the benchmark scheduler
+([`InstrumentedScheduler.schedule()`](https://github.com/ai-dynamo/dynamo/blob/e00a35f9836675e59fa4f614956a7aef610a2894/components/src/dynamo/vllm/instrumented_scheduler.py#L1830)
+in Dynamo's worker, `VllmBenchScheduler.schedule()` in AISim's launcher)
 enters a benchmark state machine. It injects requests, prepares their KV cache
 or recurrent state, and controls the scheduled token counts. Prefill requests
 still pass through the parent scheduler; decode benchmarking can construct a
@@ -1503,9 +1592,11 @@ prefill point with `B=4`, `N=1024` and `K=8192` represents four requests with
 256 new tokens and 2048 cached tokens each. Attention-DP ranks coordinate their
 points; the consumer must use the published rank/workload aggregation.
 
-The nested loops are implemented in
+In Dynamo's worker the nested loops are implemented in
 [`_bench_generate_prefill_grid()`](https://github.com/ai-dynamo/dynamo/blob/e00a35f9836675e59fa4f614956a7aef610a2894/components/src/dynamo/vllm/instrumented_scheduler.py#L2947)
-and [`_bench_generate_decode_grid()`](https://github.com/ai-dynamo/dynamo/blob/e00a35f9836675e59fa4f614956a7aef610a2894/components/src/dynamo/vllm/instrumented_scheduler.py#L3521).
+and [`_bench_generate_decode_grid()`](https://github.com/ai-dynamo/dynamo/blob/e00a35f9836675e59fa4f614956a7aef610a2894/components/src/dynamo/vllm/instrumented_scheduler.py#L3521),
+and in AISim's launcher in
+[`vllmbench_grid.py`](../../../python/aisim/collector/fpm_forward/runtime/vllmbench_grid.py).
 These are separate prefill and decode tests; `agg` runs both phases, rather than
 creating mixed prefill/decode batches. They are not a sweep over HTTP concurrency,
 request output length or end-to-end request latency.
@@ -1531,11 +1622,14 @@ The loops sample their axes rather than visiting every integer combination:
 The runtime controls include `prefill_max_new_token_samples`,
 `prefix_max_batch_size_samples`, `prefill_max_kv_read_token_samples`,
 `decode_max_batch_size_samples` and `decode_max_kv_read_token_samples`.
-The deployed image and collector overrides determine their effective values.
-An explicit `--benchmark-points-file` can supply points instead of the default
-grid; nonuniform prefill batches use explicit per-request rows or partitions
-and the runtime's imbalance option. Do not infer their collection or consumer
-support from completion of a balanced sweep.
+These are names of Dynamo's worker, where the deployed image and collector
+overrides determine their effective values. AISim's launcher has the same caps in
+the request of a cell, under `workload.points.caps`. An explicit points file
+(`--fpm-benchmark-points-file`) can supply points instead of the default grid.
+With Dynamo's worker, nonuniform prefill batches use explicit per-request rows
+or partitions and the runtime's imbalance option; AISim's launcher splits the
+tokens of a point evenly. Do not infer their collection or consumer support from
+completion of a balanced sweep.
 
 #### Timing and retained samples
 
@@ -1547,14 +1641,26 @@ samples together with its repeat count. See the
 Those adjacent steady samples do not replace the independent collection-quality
 repetitions described in [collection validation](#stage-5-collection-quality).
 
-The native FPM records iteration **wall time**, not a CUDA-kernel-only duration.
-The scheduler records the prefill schedule-to-output interval; steady decode
-uses consecutive output-arrival times to avoid attributing the preceding admission
-step's remaining GPU work to the steady step. Attention-DP synchronization aligns the benchmark point;
+Both vLLM producers record the iteration **wall time** on the host clock, not a
+CUDA-kernel-only duration. The scheduler records the prefill schedule-to-output
+interval; steady decode uses consecutive output-arrival times to avoid
+attributing the preceding admission step's remaining GPU work to the steady
+step. Attention-DP synchronization aligns the benchmark point;
 the initial rendezvous wait is outside the timed interval, although launch skew
 can remain. The collector verifies the retained per-rank samples and uses their
 maximum as the synchronized iteration duration. Preserve this timing boundary,
 rank reduction and state-preparation provenance when comparing measurements.
+
+On vLLM 0.35.0 and later, AISim's launcher also records the **GPU time** of every
+measured step: vLLM's own CUDA-event interval of the model step. It holds the
+forward pass and sampling with the gaps in which the host submits the step, and no
+scheduling and no hand-over between the processes. The collector then publishes
+the largest GPU time over the ranks as the latency of the row, and the wall time
+stays in the result files. A decode point
+takes the same step or the same upper median on either clock. The two clocks time
+different intervals; [whole-forward FPM](../methods/whole-forward.md#native-cuda-measured-rows)
+says which. Do not compare rows of the two policies point by point, and do not
+relabel one as the other.
 
 ### How the collection grid is determined
 
@@ -1566,21 +1672,21 @@ every cache or recurrent state consumed by a measurement. Include the intended
 batch/context range and graph boundaries in the plan. A rectangular min/max
 range does not prove that every interior query can be interpolated.
 
-AISim and Dynamo jointly determine what is collected. For formal collection, their responsibilities are:
+AISim's collection inputs and the [vLLM producer](#vllm-producers) jointly determine what is collected. For formal collection, their responsibilities are:
 
 | Part of collection policy | Responsibility |
 | --- | --- |
 | Worker deployment | The AISim collector generates the runtime and launches benchmark workers through Kubernetes or an existing Slurm/Pyxis allocation. |
 | Runtime bounds | AISim forwards the reviewed per-request context, scheduled-token and sequence bounds, and configured GPU memory fraction, to prefill and decode workers. |
 | Runtime capture policy | With `runtime`, AISim emits no prefill compilation override or capture-derived new-token sample cap. Capture sizes and the corresponding new-token axis/counts remain unresolved before engine initialization; the scheduler-derived KV-read sample cap remains bounded. |
-| Explicit capture policy | With `explicit`, AISim constructs the capture-size list and overrides the prefill engine's compilation configuration. It derives prefill new-token and KV-read sample caps from captures and runtime bounds. These caps are inputs to Dynamo, not an exact point list. |
-| Remaining sampling defaults | The collector inherits formal prefill batch-sample and decode-sample caps from the deployed Dynamo image. Inspect that image's defaults; a scheduler sequence bound does not request every prefill batch up to the bound. |
+| Explicit capture policy | With `explicit`, AISim constructs the capture-size list and overrides the prefill engine's compilation configuration. It derives prefill new-token and KV-read sample caps from captures and runtime bounds. These caps are inputs to the producer, not an exact point list. |
+| Remaining sampling defaults | For AISim's launcher the request of a cell holds the formal prefill batch-sample and decode-sample caps. For Dynamo's worker the collector inherits them from the deployed Dynamo image; inspect that image's defaults. A scheduler sequence bound does not request every prefill batch up to the bound. |
 | Engine initialization | vLLM loads the model and allocates cache/workspaces, then resolves supported graph mode and capture sizes for the selected runtime configuration. Inspect effective values in initialization logs and raw runtime artifacts. |
-| Exact points and timings | Dynamo self-benchmark combines those inputs with the initialized engine's capture sizes, KV capacity and feasibility checks to generate, admit and time the actual points. For GLM-5.3-Flash, the planner generates the list at plan time, and the producer admits and times each point. |
+| Exact points and timings | The self-benchmark combines those inputs with the initialized engine's capture sizes, KV capacity and feasibility checks to generate, admit and time the actual points. For GLM-5.3-Flash, the planner generates the list at plan time, and the producer admits and times each point. |
 
-An explicit prefill compilation override changes the engine being measured, so its capture configuration must match the serving target. Runtime policy also requires checking the actual resolved mode and captures: the same requested settings can resolve differently across model/runtime versions or scheduler bounds. The deployed image's inherited sampling defaults can change the collected set. Inspect the generated configuration, initialized engine and image behavior; runtime bounds alone do not describe the full sampling policy.
+An explicit prefill compilation override changes the engine being measured, so its capture configuration must match the serving target. Runtime policy also requires checking the actual resolved mode and captures: the same requested settings can resolve differently across model/runtime versions or scheduler bounds. The producer's sampling defaults can change the collected set. Inspect the generated configuration, initialized engine and image behavior; runtime bounds alone do not describe the full sampling policy.
 
-The onboarding `support-plan.json` records the reviewed bounds and policy in `fpm.runtime_limits` and summarizes grid generation in `fpm.sampling`. For runtime policy, the collector plan's `point_generation.prefill_sampling` records `cudagraph_policy: runtime` and leaves capture sizes, capture counts and capture-dependent new-token fields null. Explicit policy expands the selected capture list and sample caps. Except for GLM-5.3-Flash collection, the exact point count remains runtime-determined in either mode. The `point_generation` owner remains Dynamo because Dynamo generates the actual runtime points; that ownership does not mean all collection policy comes from Dynamo. For GLM-5.3-Flash, the planner generates the list from the same limits and freezes it into the plan. Its `point_generation.source` is `generated_glm53flash_grid`, so the count is fixed at plan time. See [the GLM-5.3-Flash FPM page](../../glm53flash-fpm.md).
+The onboarding `support-plan.json` records the reviewed bounds and policy in `fpm.runtime_limits` and summarizes grid generation in `fpm.sampling`. For runtime policy, the collector plan's `point_generation.prefill_sampling` records `cudagraph_policy: runtime` and leaves capture sizes, capture counts and capture-dependent new-token fields null. Explicit policy expands the selected capture list and sample caps. Except for GLM-5.3-Flash collection, the exact point count remains runtime-determined in either mode. The `point_generation` owner names the scheduler that admits the actual runtime points: `collector.fpm_forward.runtime.vllmbench_scheduler.VllmBenchScheduler` in a plan of AISim's launcher and `dynamo.vllm.instrumented_scheduler.InstrumentedScheduler` in a plan of Dynamo's worker. That ownership does not mean all collection policy comes from the producer. For GLM-5.3-Flash, the planner generates the list from the same limits and freezes it into the plan. Its `point_generation.source` is `generated_glm53flash_grid`, so the count is fixed at plan time. See [the GLM-5.3-Flash FPM page](../../glm53flash-fpm.md).
 
 The onboarding command supplies `--fpm-max-model-len`, `--fpm-max-num-batched-tokens`, `--fpm-max-num-seqs` and the selected `--fpm-prefill-cudagraph-policy`; new requests also supply `--fpm-gpu-memory-utilization`. A supplied numeric capture limit is forwarded as `--fpm-max-prefill-cudagraph-size`; explicit policy without one retains the collector's 2,048-token default. `--fpm-max-prefill-isl` is a total new-token budget, not a per-request context limit. DEP does not multiply these rank-local settings by GPU count. Onboarding does not build a separate trace-derived grid or promise a sample count or collection duration.
 
@@ -1588,7 +1694,7 @@ Native artifact completion and skip checks account for the generated grid. A com
 
 Direct collector callers can set the same shared runtime flags. Omitting `--fpm-prefill-cudagraph-policy` retains the standalone collector's explicit 2,048-token capture default; select `runtime` deliberately to defer captures. Runtime policy with a numeric capture size is rejected. Omitting `--fpm-gpu-memory-utilization` preserves the existing runtime/default behavior; an explicit value must be finite and in `(0, 1]`. With a supplied FPM profile, omitted scheduler/context limits use that profile's bounds; without one, an omitted context retains the existing vLLM `-1` auto-fit behavior. Explicit limits must be positive and cannot exceed the supplied profile or contradict the prefill sampling bounds. Inspect the generated command and collector plan before committing GPU time. Successful formal collection publishes the FPM Parquet file and metadata pair into the plan's local systems data directory; diagnostic success alone does not provide that pair. Validate the worker's actual FPM query shapes afterward, including summed queries for DEP.
 
-`--fpm-measure-power` (on by default; `--no-fpm-measure-power` disables it) asks Dynamo to measure each point's GPU power. After the unchanged latency sample, the point repeats in synchronized iterations for at least two seconds (`--benchmark-power-window-s 2.0`, the minimum set by NVML counter calibration), and NVML energy counters are read at the window's group-barrier edges. The setting is part of the frozen plan, so enabling or disabling it starts a new campaign. Smoke runs share that plan but never run the window. It requires a Dynamo image whose self-benchmark accepts `--benchmark-power-window-s`. Every pod of a power-measuring plan, smoke pods included, checks the image before model loading and fails on an older one. Guided onboarding sets the option from the request field `collection.measure_power` (default `true`); set it to `false` before the smoke run to collect latency only on an older image. Deployment environment entries cannot set `DYN_BENCHMARK_POWER_WINDOW_S`, and the collector refuses to publish power-window artifacts under a plan without the option. The DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed adapters stay on their pinned pre-power runtime and never receive the flag. The collector also refuses to publish a GLM-5.3-Flash producer cell that wrote power-window artifacts, because no measurement policy describes the rows of such a cell. A power-window run writes rank artifacts with schema 3. The collector publishes its rows with `measurement_policy: dynamo_native_single_sample_power_window_v1` and a nullable `power_w` (mean W per GPU over the window), as a schema-8 pair. A point keeps its latency but publishes `power_w: null` when any rank reports the window unavailable, or when a decode window fails the latency-stability gate.
+Of the two [vLLM producers](#vllm-producers) only Dynamo's worker measures power; with AISim's launcher the option is off and refused. SGLang power is an opt-in of [its own launcher](../../../python/aisim/collector/README.md#sglang-cells). With `--fpm-vllm-producer dynamo`, `--fpm-measure-power` (on by default; `--no-fpm-measure-power` disables it) asks Dynamo to measure each point's GPU power. After the unchanged latency sample, the point repeats in synchronized iterations for at least two seconds (`--benchmark-power-window-s 2.0`, the minimum set by NVML counter calibration), and NVML energy counters are read at the window's group-barrier edges. The setting is part of the frozen plan, so enabling or disabling it starts a new campaign. Smoke runs share that plan but never run the window. It requires a Dynamo image whose self-benchmark accepts `--benchmark-power-window-s`. Every pod of a power-measuring plan, smoke pods included, checks the image before model loading and fails on an older one. Guided onboarding sets the option from the request field `collection.measure_power` (default `true` for Dynamo's worker); set it to `false` before the smoke run to collect latency only on an older image. Deployment environment entries cannot set `DYN_BENCHMARK_POWER_WINDOW_S`, and the collector refuses to publish power-window artifacts under a plan without the option. The DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed adapters stay on their pinned pre-power runtime and never receive the flag. The collector also refuses to publish a GLM-5.3-Flash producer cell that wrote power-window artifacts, because no measurement policy describes the rows of such a cell. A power-window run writes rank artifacts with schema 3. The collector publishes its rows with `measurement_policy: dynamo_native_single_sample_power_window_v1` and a nullable `power_w` (mean W per GPU over the window), as a schema-8 pair. A point keeps its latency but publishes `power_w: null` when any rank reports the window unavailable, or when a decode window fails the latency-stability gate.
 
 The power block records each window step's wall time (`step_wall_times_s`), and the decode gate uses those measured latencies. On every rank, the median of the window's first five step latencies is compared with the median of its last five. Power is kept only when they differ by at most 10% of the first median; exactly 10% passes. The window must have at least 10 steps, one timing per window iteration, and every timing must be a finite positive number. Otherwise the point keeps its latency with `power_w: null`, and the cell's power summary log counts the reason: `latency_drift`, `latency_evidence_insufficient` or `latency_evidence_invalid`. The window's KV growth (`kv_drift_tokens`) stays in the artifact as a diagnostic and does not gate power. The pod preflight also rejects, before model loading, an image that accepts the power-window flag but does not record these step timings (one built from a Dynamo revision before this gate). A schema-3 power block without `step_wall_times_s` still fails validation. Prefill power is not gated: its repeats are identical requests that add no resident KV. Latency stability is a practical proxy, not a direct measurement of power stability. A power change at constant latency, or an excursion that recovers before the window's last five steps, is not detected.
 
@@ -1603,7 +1709,7 @@ Cap-aware Replay qualification is tracked in
 The onboarding `--fpm-measure-power` option still collects the ordinary power window.
 See [cap-aware schema-8 profiles](../methods/whole-forward.md#cap-aware-vllm-profiles).
 
-New collection campaigns request KV preparation in both phases by default: `DYN_BENCH_PREFILL_REAL_SEED=on` for cached prefill and `DYN_BENCH_KV_WARMUP=on` for decode. Cached prefill computes the required prefix before timing the forward pass; prefill with no existing KV has no prefix to seed. Requested prefill seeding requires a compatible runtime and is checked before model loading. Explicit deployment environment overrides remain explicit, subject to the existing collection protocol checks. For a [cache layout that `config.json` cannot describe](#cache-geometry-pending-the-runtime-probe), planning refuses an override that sets `DYN_BENCH_PREFILL_REAL_SEED` to `off`, `0` or `false`. Publication then requires the native `real_prefix` regime for every cached prefill of these layouts. Decode rows keep the existing classification and its approved skip reasons. GLM-5.3-Flash rows carry an execution identity, so their cached prefill and their decode require `real_kv`. The native artifacts of the GLM-5.3-Flash producer keep the `real_prefix` stamp for cached prefill. These defaults are part of the collection identity; preserve old campaigns and use a fresh campaign when changing the policy.
+New collection campaigns request KV preparation in both phases by default: `DYN_BENCH_PREFILL_REAL_SEED=on` for cached prefill and `DYN_BENCH_KV_WARMUP=on` for decode. Cached prefill computes the required prefix before timing the forward pass; prefill with no existing KV has no prefix to seed. Requested prefill seeding requires a compatible runtime and is checked before model loading. Explicit deployment environment overrides remain explicit, subject to the existing collection protocol checks. AISim's launcher reads no such variable: the collector takes an entry under either name into the request of the cell. For a [cache layout that `config.json` cannot describe](#cache-geometry-pending-the-runtime-probe), planning refuses an override that sets `DYN_BENCH_PREFILL_REAL_SEED` to `off`, `0` or `false`, and `--fpm-state synthetic`. Publication then requires the native `real_prefix` regime for every cached prefill of these layouts. Decode rows keep the existing classification and its approved skip reasons. GLM-5.3-Flash rows carry an execution identity, so their cached prefill and their decode require `real_kv`. The native artifacts of the GLM-5.3-Flash producer keep the `real_prefix` stamp for cached prefill. These defaults are part of the collection identity; preserve old campaigns and use a fresh campaign when changing the policy.
 
 Decode warm-up still depends on the deployed runtime's eligibility and available cache capacity. An enabled switch does not prove real KV was used for every point: inspect raw `kv_seed_regime`, warm-up eligibility, skip reasons and fallback evidence. The current formal table labels ordinary prefill seeding `n/a` for a cell without an execution identity. Retain the raw artifacts to distinguish `real_prefix` from `fake_prefix`. No successful collection establishes prediction accuracy by itself.
 
@@ -1611,7 +1717,7 @@ Benchmark prefix seeding and replay cache reuse have different purposes. The col
 
 ## Resolve cache geometry with a runtime probe
 
-Use `onboard probe-runtime` when the selected runtime's block sizes, physical page costs, padding or capacity remain unresolved. It launches the existing collector before a complete simulation profile exists. A profile, timing table, guessed geometry or an already-running server is not a prerequisite. Select the model/runtime, hardware, joint precision, explicit worker topology, context, scheduler limits, memory fraction and capture policy first. The probe bounds native benchmark sampling while preserving those reviewed runtime settings; normal model initialization and graph warm-up still run.
+Use `onboard probe-runtime` when the selected runtime's block sizes, physical page costs, padding or capacity remain unresolved. It launches the existing collector before a complete simulation profile exists. The probe always runs Dynamo's vLLM worker, because the scheduler class of its instrumentation bundle is a subclass of Dynamo's vLLM scheduler. It needs a Dynamo vLLM runtime image whose worker has `--benchmark-mode`, and the collection of a profile that holds an accepted probe runs with the same worker. `onboard init` writes `collection.vllm_producer: dynamo` for such a profile and refuses `--vllm-producer aisim`. A draft request that names `collection.vllm_producer: aisim`, as a default `onboard init` writes it, is refused by `onboard probe-runtime` and `onboard import-observations` before anything is launched (`cannot be probed`): set `collection.vllm_producer: dynamo` in the draft, then run the command again, an import into a fresh `--output-dir`. A profile, timing table, guessed geometry or an already-running server is not a prerequisite. Select the model/runtime, hardware, joint precision, explicit worker topology, context, scheduler limits, memory fraction and capture policy first. The probe bounds native benchmark sampling while preserving those reviewed runtime settings; normal model initialization and graph warm-up still run.
 
 Both probe preview/execution and `onboard import-observations` automatically update the session checkpoint after their work. Follow the [campaign writer rule](#orchestrate-independent-collection-campaigns): serialize each full invocation with all other writers of that checkpoint, defer coordinator saves while it runs, then reload its current revision. Separate output directories alone do not prevent conflicting saves. Keep produced evidence if a save fails and reconcile the checkpoint before compatible resume or import.
 
@@ -2032,7 +2138,7 @@ service or regression-training command is needed for measured FPM interpolation.
 
 Fresh config-based onboarding does not ask for activation, runtime, communication or aggregate non-KV memory bytes. Optional derived values appear as planning estimates in the preview and provenance. They do not complete the saved memory profile. Supplying all four non-KV byte overrides explicitly retains the complete declared-profile route; a partial override remains recorded but does not establish simulation readiness. Existing complete profiles remain supported.
 
-Collection observes initialized worker cache allocation and scheduler pool capacity without an extra GPU run. For pending profiles on audited vLLM 0.27.0, 0.32.0, 0.33.0 or 0.35.0, or on an accepted patch release of 0.32 or 0.33, both phases use synchronous scheduling because the current prefill benchmark requires it. Review this fixed collection policy in stage 2; it is not an assertion about vLLM serving defaults.
+A collection of either [vLLM producer](#vllm-producers) observes initialized worker cache allocation and scheduler pool capacity without an extra GPU run. The vLLM version of the image (`identity.runtime_framework_version`, collector `--fpm-runtime-backend-version`) selects the observers. AISim's launcher starts on vLLM 0.33.0 or later, so it observes memory on 0.33.0, its accepted patch releases and 0.35.0. On a release that the observers are not audited for, such as 0.34.0, a request of that producer collects timings only: `onboard plan` prints a note with the ways out, and `onboard finalize` answers with the same note. For pending profiles on audited vLLM 0.27.0, 0.32.0, 0.33.0 or 0.35.0, or on an accepted patch release of 0.32 or 0.33, both phases use synchronous scheduling because the current prefill benchmark requires it. Review this fixed collection policy in stage 2; it is not an assertion about vLLM serving defaults. vLLM serves with async scheduling by default, and the synchronous decode timings of such a campaign are not those of an async engine. With declared memory the decode cells keep async scheduling.
 
 On **vLLM 0.35.0** (Dynamo 1.8.0 RC6), automatic finalization requires local full-history KV retention. Each group must use `FullAttentionManager` with `AttentionSpec` layers of equal page size and dtype. A layer may compute windowed attention if vLLM retains its full history. For an extensible cache, the worker reads compact views after vLLM commits the final block count across ranks. Only committed blocks that the scheduler reports as free contribute to usable capacity. Sliding-window retention, state groups, noncompact extensible views and 0.35.x patch releases remain outside this path.
 
@@ -2222,13 +2328,15 @@ aisim onboard validate-collection \
   --resume --execute
 ```
 
-Each full-grid repetition launches a fresh engine through the existing executor with the source collection options and separate raw artifacts, attempt IDs and runtime run IDs. Dynamo still determines and admits the native points. Repetitions preserve the source seed, warm-up, KV preparation, runtime/graph settings and allocation policy; changing those settings requires a fresh source campaign. Global warm-up and KV preparation remain outside measured forward time. The per-launch estimate remains the maximum across ranks, followed by a median across independent launches. The derived aggregate is separate evidence and never overwrites the formal table.
+When the campaign ran with `--extra-env`, give this command the values of those entries in its environment: the archive holds all but the public collection controls [by name and digest](#save-the-launch-inputs-in-the-existing-checkpoint). [Example G](examples.md#g4-inspect-the-published-pair) has such a command.
+
+Each full-grid repetition launches a fresh engine through the existing executor with the source collection options and separate raw artifacts, attempt IDs and runtime run IDs. The producer still determines and admits the native points. Repetitions preserve the source seed, warm-up, KV preparation, runtime/graph settings and allocation policy; changing those settings requires a fresh source campaign. Global warm-up and KV preparation remain outside measured forward time. The per-launch estimate remains the maximum across ranks, followed by a median across independent launches. The derived aggregate is separate evidence and never overwrites the formal table.
 
 Comparability is checked before numeric stability: inspect the per-rank injected-prompt hashes, runtime pins, expected graph/capture and KV regimes, preparation settings and native sweep history. Compare the same DP rank across launches; different ranks may legitimately use different prompts. Missing or mismatched evidence is reported explicitly. Prompt hashes do not observe sampled continuation tokens, KV/recurrent-state tensors or prove execution-history equivalence. A valid slow measurement remains part of its population; latency alone is not a reason to declare it incomparable.
 
 Fresh assessments freeze `observation_evidence_version: 2` separately from the validation-policy version. Requested scheduling records distinguish an explicit generated flag, a runtime default and an unreported launch. An omitted async-scheduling flag does not imply either effective Boolean value. Inspect initialized native scheduler and worker observations; missing scheduling remains unestablished, contradictory observations reject, and synchronous/asynchronous runs cannot be pooled as comparable.
 
-Evidence v2 also checks the producer's per-sample graph mode and token padding, process-local forward indices and timing intervals, and the warm-up/preparation ledger before comparing dispatch, timing basis and recorded preparation. Missing producer execution evidence leaves fresh comparability unestablished and cannot qualify the source table; matching requested graphs or stable latencies do not replace it. A GLM-5.3-Flash cell refuses such an artifact instead, because its producer always writes this evidence. Absolute timestamps and latency differences are not equality criteria. These observations describe scheduler wall time, not CUDA-event GPU execution time, GC activity or CPU stall causes. They do not establish the complete graph descriptor, capture-versus-replay, attention kernel, equal KV tensors, equivalent graph/kernel/cache warming, or decode real-KV chain warm-up history. Retain those limits and all valid slow samples.
+Evidence v2 also checks the producer's per-sample graph mode and token padding, process-local forward indices and timing intervals, and the warm-up/preparation ledger before comparing dispatch, timing basis and recorded preparation. Missing producer execution evidence leaves fresh comparability unestablished and cannot qualify the source table; matching requested graphs or stable latencies do not replace it. A GLM-5.3-Flash cell refuses such an artifact instead, because its producer always writes this evidence. Absolute timestamps and latency differences are not equality criteria. For host-clock rows these observations describe scheduler wall time, not CUDA-event GPU execution time; in either case they name no GC activity or CPU stall causes. Repeatability compares the published latency: for a GPU-timed source collection of AISim's vLLM launcher that is the GPU time of each launch, and a launch on the other clock is refused as a sample. On a release that the execution observers are not audited for, such as 0.34.0, the execution evidence stays `incomplete`, so the comparison cannot qualify the source table. They do not establish the complete graph descriptor, capture-versus-replay, attention kernel, equal KV tensors, equivalent graph/kernel/cache warming, or decode real-KV chain warm-up history. Retain those limits and all valid slow samples.
 
 Exclude a workload prediction comparison from the onboarding review scope for DP imbalance only when actual per-rank workload evidence, including expert-load evidence where relevant, establishes imbalanced work in that comparison. DP topology or rank latency spread alone is insufficient. Record the excluded comparison, supporting evidence and resulting qualification scope in the checkpoint and review, preserving all raw samples. The CLI has no imbalance-exclusion feature; this review decision leaves measurement gates active, retains valid slow samples in their populations and does not relax CV thresholds or automatically qualify failed or incomplete results.
 

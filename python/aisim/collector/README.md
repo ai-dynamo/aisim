@@ -192,8 +192,11 @@ in [the September 17 campaign](trtllm/gym-profiles-20260917.md).
 
 Use the dedicated `python3 -m collector.fpm_forward` entry point for
 whole-forward campaigns. `--backend` selects the engine: `vllm`, the default of
-this entry point, runs Dynamo's vLLM worker as described here, and `sglang` runs
-SGLang's own engine as described under [SGLang cells](#sglang-cells). The
+this entry point, runs vLLM's engine as described here, and `sglang` runs
+SGLang's own engine as described under [SGLang cells](#sglang-cells). A vLLM
+cell is measured by AISim's own launcher in a stock vLLM image. With
+`--fpm-vllm-producer dynamo` Dynamo's vLLM worker measures it in a Dynamo image;
+[vLLM producers](#vllm-producers) compares the two. The
 compatibility route
 `python3 collector/collect.py --ops fpm_forward` remains supported and must be
 selected alone; it has no default engine and refuses a command without
@@ -202,11 +205,11 @@ selected alone; it has no default engine and refuses a command without
 design from the model's AIC attention cases, asks Generator for three rendered
 artifacts per cell — a keepalive Pod, LeaderWorkerSet, or Grove PodCliqueSet
 manifest plus `fpm_env.sh` and a thin engine-launch `run.sh` — stages them with
-its own in-pod runtime `fpm_exec.sh` (etcd lifecycle, result gate and checker,
-completion barrier, exit-code policy), and publishes the formal table only
-after every frozen cell passes.
-For multinode runs, select the installed controller with
-`--fpm-orchestrator lws|grove`. Start with `--plan-only` or a one-cell
+its own in-pod runtime `fpm_exec.sh` (etcd lifecycle for Dynamo's worker, result
+gate and checker, completion barrier, exit-code policy), and publishes the formal
+table only after every frozen cell passes.
+A cell of several nodes needs Dynamo's vLLM worker; select the installed
+controller with `--fpm-orchestrator lws|grove`. Start with `--plan-only` or a one-cell
 `--smoke --limit 1` run. `--smoke` without `--limit` runs the first cell of
 each phase that the plan collects, and `--smoke --limit N` runs the first
 `N` cells of the plan.
@@ -216,6 +219,10 @@ python3 -m collector.fpm_forward \
   --model-path nvidia/GLM-5.2-NVFP4 \
   --gpu b200_sxm \
   --fpm-max-gpus 8 \
+  --fpm-runtime-backend-version 0.35.0 \
+  --fpm-backend-version 0.35.0 \
+  --generator-set K8sConfig.k8s_image=vllm/vllm-openai:v0.35.0 \
+  --fpm-database-root <systems data root> \
   --plan-only
 ```
 
@@ -224,8 +231,9 @@ identity label. It may be a custom string such as `my-vllm-patch-3` and need not
 match the installed vLLM package version. The collector retains the actual
 container version separately in `collector-provenance.json` under
 `runtime.backend_version`; runtime capability, benchmark-schema, topology and
-precision checks still apply. An optional Dynamo version is provenance only and
-does not select FPM templates or resolve the backend version. See the
+precision checks still apply. An optional Dynamo version is provenance of a
+campaign of Dynamo's worker only and does not select FPM templates or resolve the
+backend version. See the
 [onboarding version contract](../../../docs/perf-model/fpm-self-service/implementation.md#plan-preview-and-explicitly-execute)
 for guided setup, omitted-version detection inside the target image, and
 publication identity.
@@ -257,12 +265,13 @@ or source revisions still fail the checkpoint check. Keep the original archived
 The low-level entry point also accepts `--fpm-backend-version LABEL` for dataset
 identity and `--fpm-runtime-backend-version VERSION` for an independently observed
 package-version pin. Guided onboarding supplies that pin after its image
-preflight. The low-level collector does not launch this separate CPU preflight:
-without an observed pin it can collect timings and record actual package
-provenance, but it cannot select audited version-specific memory/execution hooks.
-Supply the observed pin or accepted runtime instrumentation when those hooks are
-required. The op-level collector's runtime manifest and version-routing rules
-below are unchanged.
+preflight. The low-level collector does not launch this separate CPU preflight.
+AISim's vLLM launcher and SGLang need the pin: a plan without it is refused. With
+Dynamo's vLLM worker the collector can collect timings without it and record
+actual package provenance, but it cannot select audited version-specific
+memory/execution hooks. Supply the observed pin or accepted runtime
+instrumentation when those hooks are required. The op-level collector's runtime
+manifest and version-routing rules below are unchanged.
 
 Generation-time admission may omit a topology only when a concrete AIC
 size-vs-capacity estimate proves its configured token envelope cannot fit.
@@ -290,13 +299,15 @@ registered model cases do not change this. With one of these options, the
 collector gives the layout the `native_runtime` capability. Precision then comes
 from the checkpoint, and the runtime measures every cell.
 
-Generator and Collector share the accepted Dynamo-native benchmark result
-schema versions (2, and 3 with a power window) through the rendered
-`fpm_env.sh`; the staged `fpm_exec.sh` checks each rank result's schema version
-and completion in-pod without a Collector-side text patch. It does not inspect
-the power block: the pod preflight rejects an image that does not record window
-step timings, and the Collector's native artifact reader rejects a schema-3
-power block without `step_wall_times_s`. `--fpm-measure-power` (default on, except with
+Generator and Collector share the accepted benchmark result schema versions
+through the rendered `fpm_env.sh`: 4 for a cell of AISim's launchers, and 2, or 3
+with a power window, for a cell of Dynamo's vLLM worker. The staged
+`fpm_exec.sh` checks each rank result's schema version and completion in-pod
+without a Collector-side text patch. It does not inspect the power block of a
+Dynamo cell: the pod preflight rejects an image that does not record window step
+timings, and the Collector's native artifact reader rejects a schema-3
+power block without `step_wall_times_s`. `--fpm-measure-power` (on by default with
+`--fpm-vllm-producer dynamo`, refused with AISim's vLLM launcher, opt-in with
 `--backend sglang`; never run by `--smoke`) requests the per-point power window and publishes `power_w`; see the
 [onboarding guide](../../../docs/perf-model/fpm-self-service/implementation.md#how-the-collection-grid-is-determined)
 for its requirements and publication rules. Formal
@@ -310,12 +321,12 @@ result whose request asks for the window), even if every
 an approved `skip:<reason>`, `legacy`, or `n/a`; non-benign warm-up skips
 remain `fake_fallback` rather than acceptable evidence. For a cache layout that
 `config.json` cannot describe, a cached prefill needs real prefix seeding.
-Planning refuses `DYN_BENCH_PREFILL_REAL_SEED` set to `off`, `0` or `false`, and
-publication refuses a cached prefill without the native `real_prefix` regime.
-Decode rows keep the classification above. Republishing the same
-attempt is idempotent. If a cell already exists under a different attempt or
-runtime identity, first publisher wins: that entire cell is skipped while
-non-overlapping cells in the same publication still land.
+Planning refuses `DYN_BENCH_PREFILL_REAL_SEED` set to `off`, `0` or `false` and
+`--fpm-state synthetic`, and publication refuses a cached prefill without the
+native `real_prefix` regime. Decode rows keep the classification above.
+Republishing the same attempt is idempotent. If a cell already exists under a
+different attempt or runtime identity, first publisher wins: that entire cell is
+skipped while non-overlapping cells in the same publication still land.
 
 The library writer accepts vLLM settled-TGP measurements from a dedicated
 campaign and writes the `dynamo_native_settled_tgp_window_v1` policy with
@@ -343,7 +354,8 @@ them to a clean destination.
 
 To resume a campaign created before power collection was introduced, pass
 `--no-fpm-measure-power` along with its original arguments and `--resume`.
-The default now enables power, which changes the frozen plan and produces
+Dynamo's vLLM worker collected such a campaign, and with that worker the default
+now enables power, which changes the frozen plan and produces
 `FPM checkpoint does not match the current frozen plan` for that archived
 campaign. Keep power enabled only in a new campaign; do not edit the old
 plan or checkpoint to bypass the mismatch.
@@ -352,28 +364,265 @@ plan or checkpoint to bypass the mismatch.
 attempt ID, timestamps, final status, and partial phase timings for failed
 attempts; a no-op resume writes no historical attempts.
 
+### vLLM producers
+
+Two programs can measure a vLLM cell. A new campaign takes AISim's own
+launcher, in a stock vLLM image, without Dynamo and without etcd:
+
+```bash
+python3 -m collector.fpm_forward \
+  --model-path Qwen/Qwen3-0.6B \
+  --gpu h200_sxm \
+  --fpm-max-gpus 1 \
+  --fpm-runtime-backend-version 0.35.0 \
+  --fpm-backend-version 0.35.0 \
+  --generator-set K8sConfig.k8s_image=vllm/vllm-openai:v0.35.0 \
+  --fpm-database-root <systems data root> \
+  --plan-only
+```
+
+Read the plan, then run the command with `--smoke` in the place of
+`--plan-only`, and without either for the formal collection. Such a plan needs:
+
+| Option | Why |
+|---|---|
+| `--fpm-runtime-backend-version` | The vLLM version of the image, 0.33.0 or later, as `vllm.__version__` gives it (for example `0.35.0`, or `0.35.0+cu130` for a local build). The plan takes its clock from it, and the pod refuses an image with another version before the engine starts. A plan without it is refused. |
+| An image | On Kubernetes `K8sConfig.k8s_image`, through `--generator-config` or `--generator-set`; on Slurm `--fpm-slurm-container-image`. The Generator's default is a Dynamo image, so a Kubernetes cell without an image of its own is refused when it is rendered. |
+| `--fpm-backend-version` | The data label: the table directory and the version of every row. Without it precision is checked against the newest curated vLLM version, and the rows carry the release of the pod. One label takes cells of several releases; `runtime_backend_version` of each row names the release that ran. Give a new image a new label if their rows are to stay apart. |
+| `--fpm-database-root` | A systems data root of your own. Publication into the packaged data tree refuses a data label that has no measured data there. |
+
+What differs between the two producers:
+
+| | `--fpm-vllm-producer aisim` (default) | `--fpm-vllm-producer dynamo` |
+|---|---|---|
+| What a cell starts | `runtime/vllmbench_launcher.py` with the request file of the cell. It builds vLLM's engine and runs the benchmark as vLLM's scheduler class. No Dynamo, no etcd. | `python3 -m dynamo.vllm --benchmark-mode`, with etcd. |
+| Image | A stock vLLM image of release 0.33.0 or later. It was run on 0.33.0, 0.34.0, 0.35.0 and 0.36.0 (`TESTED_RELEASES` in `runtime/vllmbench_rules.py`). On any other release from 0.33.0 on, the launcher prints `is not a tested release` and goes on, and the readiness and repeatability reports of the cell carry a warning. Not every release gives decode rows that direct timing takes; the decode contexts below say which. | A Dynamo vLLM runtime image whose worker has `--benchmark-mode`. The preflight of the pod refuses an image without it before the model is loaded. |
+| `latency_ms` of a row | vLLM 0.35.0 and later: the GPU time of the step. Older releases: the host-clock time of the step. | The host-clock time of the step. |
+| Power | Not measured. `--fpm-measure-power` is refused. | Measured by default. |
+| Models that planning refuses | DeepSeek-V4.1, GLM-5.3-Flash, Kimi K3.1 and every other model with an FPM execution identity. Collect them with Dynamo's worker. | Those that no vLLM collection serves. |
+| Layouts | One node. TP, and for a model with expert layers pure TP, TEP and DEP. | The same layouts, on one node or several. |
+| Options of this producer only | `--fpm-timing-source`, `--fpm-content`, `--fpm-content-seed`, `--fpm-state`, `--fpm-time-budget`, `--fpm-engine-option` | `--fpm-measure-power`, `--fpm-runtime-instrumentation`, `--fpm-runtime-launch`, `--fpm-runtime-configuration`, `--fpm-moe-backend`, `--fpm-enable-eplb`, `--fpm-decoder-replay`, `--fpm-attention-backend` for Kimi K3.1 and `--fpm-enforce-eager` for DeepSeek-V4.1 |
+| Result files | Schema `aisim.selfbench.result`, version 4 | Result version 2, or 3 with a power window |
+
+**To choose the other producer**, give `--fpm-vllm-producer dynamo` and a Dynamo
+image. The producer is part of the frozen plan and of every cell id, so
+another producer is a new campaign. `--resume` without the option keeps the
+producer of the archived plan. A plan from before the option names none and is
+one of Dynamo's worker. When the archived plan of a checkpoint cannot be read,
+the collector plans the default producer and logs a warning; a checkpoint that
+does not match is then refused, and the refusal says to name the producer with
+`--fpm-vllm-producer`. The option is for `--backend vllm` only.
+
+**The clock.** `--fpm-timing-source` takes three words. A plan always holds
+`cuda-event` or `host`, and all its cells run on that clock:
+
+| Word | Effect |
+|---|---|
+| `auto` (default) | `cuda-event` when `--fpm-runtime-backend-version` is 0.35.0 or later, else `host`. A pre-release of 0.35.0 counts as older. The data label is not read. |
+| `cuda-event` | vLLM's own GPU iteration timing. Refused for an older release when the plan is made. |
+| `host` | The time between two events of vLLM's engine process, as Dynamo's worker records it. Takes every release. |
+
+A cell never changes its clock. A `cuda-event` cell fails when vLLM gives no GPU
+time for its engine or loses it during the run, on any attention-DP rank. The
+reason is then `vllm:gpu_timing_unavailable`, `vllm:gpu_timing_invalid`, or a
+refusal that names `measurement.clock`. To collect such a cell on the host clock,
+plan again with `--fpm-timing-source host`.
+
+**The published rows** have metadata schema 7 and no `power_w`. A row holds the
+time of the slowest attention-DP rank:
+
+| Clock | `measurement_policy` | More columns |
+|---|---|---|
+| `cuda-event` | `vllm_selfbench_ar_model_step_cuda_v1` | `timing_scope` (`model_step_cuda`), `measurement_reduction` (`single_sample` or `actual_upper_median`) and `source_sample_count` |
+| `host` | `dynamo_native_single_sample_v1`, the policy of a latency-only Dynamo cell | none |
+
+[Whole-forward FPM](../../../docs/perf-model/methods/whole-forward.md#native-cuda-measured-rows)
+says what each clock times and how the estimator reads the rows. One table holds one
+measurement policy, and each configuration from one producer. The
+collector refuses a publication that would mix two clocks, or that brings a
+configuration which the other producer has already published, and leaves the
+table as it was. The refusal names the ways on: collect on the clock of the
+table, publish into another tree (`--resume` with another `--fpm-database-root`),
+or collect again under another `--fpm-backend-version`.
+
+Decode contexts are made as Dynamo's worker makes them, and the
+`kv_seed_regime` of a row says how. Direct timing leaves `fake_fallback` rows out:
+
+- **A dense model** gets fabricated contexts. Its rows are
+  `skip:dense_model_content_insensitive` where the collector can verify that every
+  layer attends to the whole context: by the cache that the engine reports on a
+  release before 0.35.0, and on the version `0.35.0` for llama, qwen3 and a
+  `config.json` with `is_causal: true` and a `layer_types` entry `full_attention`
+  for every layer. Everywhere else, such as on 0.36.0 or on a local build like
+  `0.35.0+cu130`, they are `fake_fallback`.
+- **A model with expert layers on more than one GPU** gets computed contexts
+  (`real_kv`). A point whose warm-up does not fit the KV cache is published as
+  `fake_fallback`, and a cell for which no context was computed at all fails.
+- **A model with expert layers on one GPU** runs without prefix caching. When all
+  its layers keep the whole context, its contexts are fabricated and its rows are
+  `fake_fallback`. Measure decode on two or more GPUs.
+
+Where that is known beforehand for all decode rows of a cell, planning logs a
+warning that says so, and guided onboarding does not start the collection.
+
+The cells of a model with expert layers, and the decode cells of one with
+recurrent state, send text from a public dataset, which the launcher downloads in
+the pod. For a pod without access to the internet give the file or its folder by
+the entries `DYN_BENCH_KV_WARMUP_DATASET` and `DYN_BENCH_KV_WARMUP_CACHE_DIR`, as
+[MoE cells](#moe-cells) describes.
+
+**What a cell runs.** The collector writes the whole task of a cell into
+`request.json` of the cell folder (schema `aisim.selfbench.request`, version 1):
+phase, points or caps, limits, content, state, clock and time budget. Beside it
+`launch.json` records vLLM's arguments. The pod gets the gate `fpm_exec.sh` and
+every `selfbench_*.py` and `vllmbench_*.py` file of `runtime/`. The order of the
+run, its stop signals, its result files and its exit code are those of the
+SGLang cells (`runtime/selfbench_driver.py`). The gate runs:
+
+```text
+python3 vllmbench_preflight.py --request request.json
+python3 vllmbench_launcher.py --request request.json -- <vLLM arguments>
+```
+
+1. The preflight fails before the model is loaded when the image lacks a module
+   or a vLLM name that the benchmark uses.
+2. The launcher checks the request, the release and vLLM's own config, and builds
+   the engine with worker processes (`--distributed-executor-backend mp`).
+   Another executor is refused.
+3. The engine plans the points and then holds: it runs no step until the launcher
+   has checked its limits, its layout, its CUDA graphs, its clock and the plan
+   against the request.
+4. The engine warms up, measures point after point and reports each one. When the
+   engine has ended, the launcher writes `benchmark.json`, one more such file for
+   every further attention-DP rank, and `benchmark_merged.json`. Every file holds
+   the request that it answers and, under `engine`, what vLLM and its workers
+   resolved. The collector copies them to `raw/` of the cell folder.
+
+The launcher has no other option, so a run by hand needs a request file as well.
+Start from the `request.json` and the `engine_argv` of `launch.json` of a rendered
+cell. `run.output_path` of the request says where the results go.
+
+**How a run ends.** The launcher prints its outcome on a line that starts with
+`[vllmbench]` and exits with:
+
+| Code | Meaning |
+|---|---|
+| 0 | Complete. |
+| 64 | Refused before the first point: the request, the release, a variable of the pod, vLLM's own refusal, an engine that resolved another value than the request asks for, or a phase without a point that fits the engine. |
+| 65 | Failed or stopped. |
+| 66 | The time budget ended the run. The files have the status `partial` and hold the points measured so far, none when the engine build took the whole budget. |
+| 70 | An internal error of the launcher, with a traceback. |
+
+A cell passes only with complete result files.
+
+- **A failure** ends the run at once: no point is skipped. The rank files have
+  the status `failed`, `error.reason` and `error.detail`, and the points
+  measured so far; there is no merged file. A dataset or a tokenizer that a run
+  needs and cannot use fails it, with `dataset_unavailable`,
+  `dataset_digest_mismatch`, `dataset_empty`, `tokenizer_unavailable` or
+  `content_too_shallow`.
+- **A stop** (SIGTERM or SIGINT) fails the run with the reason `stopped`, also
+  while the engine shuts down after its last point.
+- **The time budget** is 11,400 seconds from the start of the launcher, so it
+  includes the build of the engine. `--fpm-time-budget` sets another one. After it
+  no further point starts. The gate of the pod waits 1,200 seconds longer than the
+  budget, and the collector another hour, and never less than four hours.
+  On Slurm the allocation needs that much time.
+- **Resume.** A cell that did not pass publishes no row.
+  `--resume --resume-retry-failed` collects it again from its first point; passed
+  cells are kept.
+
+The engine reports each measured point while it runs, to
+`vllmbench-reports/<run id>/rank<n>.jsonl` beside the result files. These files
+outlive a launcher that was killed. They are for diagnosis: no reader takes them
+for a result.
+
+**Settings of a cell.** Each option is part of the plan and of its hash:
+
+| Option | For a vLLM cell |
+|---|---|
+| `--fpm-content` | `auto` (default): dataset text for a model with expert layers, seeded token ids for a dense one. `seeded_token_ids` is refused for a plan with decode cells of a model with expert layers. |
+| `--fpm-content-seed` | The seed of every prompt, `0` by default. |
+| `--fpm-state` | How a cached prefix and a decode context come to exist. Without the option, prefixes are computed, and contexts are computed where the step depends on them. `auto` differs for prefixes alone: they are fabricated, except for a model with recurrent state on one rank. `synthetic` fabricates both, as the entries `DYN_BENCH_PREFILL_REAL_SEED=off` and `DYN_BENCH_KV_WARMUP=off` do one by one; its decode rows are published as `fake_fallback`, which direct timing leaves out. It is refused where a decode cell needs computed contexts and for a cache that `config.json` does not describe. For such a cache `auto` is refused too in a plan with prefill cells. `real` is refused for a plan with decode cells of a dense model, and for one with decode cells on one GPU of a model with expert layers, when every layer of it keeps the whole context. Leave the option out in each of these cases. |
+| `--fpm-time-budget` | Seconds, see above. |
+| `--fpm-engine-option repeat_threshold_tokens=N` | A fabricated decode point with at least `N` cached tokens is measured over three steady steps, as a computed one is, and not over one. `1000000` by default. |
+| `--fpm-engine-option gc_freeze_interval_seconds=N` | How often Python's garbage collection is frozen again under the policy `freeze`; `60` by default. Needs the entry `DYN_FPM_GC_POLICY=freeze`. |
+
+**`DYN_*` names.** The launcher reads none of the 37 `DYN_*` names of
+`RETIRED_ENV_NAMES` in `runtime/selfbench_contract.py`. An entry of
+`K8sConfig.extra_env` under one of them is taken into the request, refused when
+the plan is made, or has no effect and is named on stderr. The refusal says what
+to do instead:
+
+| What happens | Names |
+|---|---|
+| Taken into the request | Caps of a generated grid, each in the formal cells of its phase: `DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES` (with `--fpm-graph-policy engine` only; under the default policy the collector sets this cap), `DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES`, `DYN_DECODE_MAX_KV_READ_TOKEN_SAMPLES`, `DYN_DECODE_MAX_BATCH_SIZE_SAMPLES`, `DYN_BENCHMARK_MAX_BATCH_SIZE`. Content: `DYN_BENCH_CONTENT_SEED`, `DYN_BENCH_PREFILL_CONTENT` (`random` or `sharegpt_chain`; any other word is refused), and the text dataset `DYN_BENCH_KV_WARMUP_DATASET`, `DYN_BENCH_KV_WARMUP_SHA256`, `DYN_BENCH_KV_WARMUP_CACHE_DIR`. State: `DYN_BENCH_PREFILL_REAL_SEED`, `DYN_BENCH_KV_WARMUP`. Others: `DYN_BENCH_GIANT_KV_REPEATS` (the steady steps of a repeated decode point), `DYN_FPM_GC_POLICY`, `DYN_FPM_WORKER_ID` (the label of the run). |
+| Refused | `DYN_BENCHMARK_POINTS_FILE`, the five `DYN_BENCHMARK_*_GRANULARITY` names, `DYN_FPM_BENCHMARK_OUTPUT_PATH`, `DYN_BENCHMARK_POWER_WINDOW_S`, `DYN_BENCH_POOL_TAG`, `DYN_BENCH_GIANT_KV_THRESHOLD`, `DYN_FPM_GC_FREEZE_INTERVAL_S`; and, with a value that switches them on, `DYN_BENCHMARK_COLLECT_IMBALANCED`, `DYN_FPM_BENCH_COLLECT_IMBALANCED`, `DYN_BENCHMARK_RANDOMIZE_KDA_STATE`, `DYN_BENCHMARK_HYBRID_LIVE_STATE` |
+| No effect, reported | `DYN_BENCHMARK_MODE`, `DYN_BENCHMARK_WARMUP_ITERATIONS`, `DYN_BENCHMARK_OUTPUT_PATH`, `DYN_BENCHMARK_TIMEOUT`, `DYN_BENCHMARK_TIMING_SOURCE`, `DYN_FORWARDPASS_METRIC_PORT`, `DYN_PREFILL_MAX_KV_READ_TOKEN_SAMPLES`. So is a name of the first row in a cell that has no use for it, for example a prefill cap in a decode cell. |
+
+A name in the pod spec (`K8sConfig.worker_extra_pod_spec`) refuses the plan, and
+so do `args` and `command` of its `mainContainer`: the collector writes the whole
+command. On Slurm a cell inherits the environment of the collector. There the plan
+is refused while that environment holds one of 28 of the names; unset the name and
+give the setting by its option or entry. The other nine are only reported:
+`DYN_BENCHMARK_MODE`, `DYN_BENCHMARK_WARMUP_ITERATIONS`,
+`DYN_BENCHMARK_OUTPUT_PATH`, `DYN_FPM_BENCHMARK_OUTPUT_PATH`,
+`DYN_BENCHMARK_TIMEOUT`, `DYN_BENCHMARK_TIMING_SOURCE`,
+`DYN_FORWARDPASS_METRIC_PORT`, `DYN_BENCH_PREFILL_REAL_SEED` and
+`DYN_BENCH_KV_WARMUP`.
+
+**Refused when the plan is made**, each with a message that gives the reason:
+power; an instrumentation bundle; eager execution and disabled graphs; decoder
+replay; a pinned MoE or attention backend; EPLB and wide EP; a release below
+0.33.0; a cell with more GPUs than one node holds; speculative decoding. A points
+file is refused when a phase of the plan has no point in it, when a prefill point
+asks for a split of its own (`partition`, or `rows` that are not the balanced
+split), or when two decode points of it are measured at one coordinate. An entry of `K8sConfig.extra_env`
+that changes how vLLM computes a step (`VLLM_BATCH_INVARIANT`) refuses the cell
+when it is rendered.
+
+**The two producers do not always start the same engine.** The Generator holds
+vLLM arguments for a few models, such as `--trust-remote-code` and
+`--block-size 256` for DeepSeek-V4. A cell of AISim's launcher gets them by the
+name of the model. A cell of Dynamo's worker goes without them when its
+checkpoint lies on a volume (`--model-cache NAME:MOUNT:SUBPATH`), and on a
+system for which the Generator has no hardware facts, such as `a100_sxm`. Do not
+compare the two producers on such a cell.
+
+**Readiness and repeats.** `aisim onboard collect-fpm --check-readiness` checks a
+campaign of the guided route. `--readiness-source-campaign` reads SGLang campaigns
+only. `--repeatability-source-campaign` repeats the cells of a formal campaign of
+either vLLM producer and compares the time that the rows publish, which is the GPU
+time for a campaign on `cuda-event`. The workers of a cell record what they
+resolved only on a release that the execution observers were audited for
+(`EXECUTION_SUPPORTED_VERSIONS` in `runtime/fpm_memory_observer.py`). On another
+release, such as 0.34.0, the execution evidence of the cell stays `incomplete`, so
+no repeat qualifies the table.
+
 ### Prompt content
 
-`DYN_BENCH_PREFILL_CONTENT` selects prompts for Dynamo's standard vLLM
-benchmark and the SGLang launcher. Seeded random token IDs can distribute
+`DYN_BENCH_PREFILL_CONTENT` selects prompts for the self-benchmark of both
+[vLLM producers](#vllm-producers) and for the SGLang launcher. For AISim's two
+launchers `--fpm-content` is the same setting. Seeded random token IDs can distribute
 tokens across experts differently from text. Dedicated producers supply
 their own prompts. GLM-5.3-Flash uses a fixed seeded token stream, and
 DeepSeek V4.1 uses a fixed text corpus.
 
-| Value | [Dynamo vLLM self-benchmark][dynamo-bench-content] | SGLang |
-|---|---|---|
-| Unset | Dataset text chains for MoE models. Seeded token IDs for dense models. | Dataset text chains for MoE models. Seeded token IDs for dense models. |
-| Empty string | Seeded token IDs. | Same as unset. |
-| `random` | Seeded token IDs for any model. | Seeded token IDs for dense models. Rejected for MoE models. |
-| `sharegpt` | A window of token IDs from the dataset. | Rejected. |
-| `sharegpt_chain` | Dataset text chains for any model. | Dataset text chains for any model. |
+| Value | [Dynamo vLLM self-benchmark][dynamo-bench-content] | AISim's vLLM launcher | SGLang |
+|---|---|---|---|
+| Unset | Dataset text chains for MoE models. Seeded token IDs for dense models. | Same as Dynamo's. | Dataset text chains for MoE models. Seeded token IDs for dense models. |
+| Empty string | Seeded token IDs. | Same as unset. | Same as unset. |
+| `random` | Seeded token IDs for any model. | Seeded token IDs, except in the decode cells of a model that may need computed contexts (experts, or a recurrent state): there the entry has no effect. | Seeded token IDs for dense models. Rejected for MoE models. |
+| `sharegpt` | A window of token IDs from the dataset. | Rejected. | Rejected. |
+| `sharegpt_chain` | Dataset text chains for any model. | Dataset text chains for any model. | Dataset text chains for any model. |
 
-The collector records the vLLM MoE default as `default_prefill_content` in
-the plan options. This field changes the plan hash. Explicit deployment
-values take precedence and are already part of the plan identity. If you
-rebuild an older vLLM MoE plan without an explicit setting, the new hash
-prevents `--resume` from using its checkpoint. Collect in a fresh directory.
-Repeatability runs that load the original plan keep its prompt settings.
+For a plan of Dynamo's worker the collector records the MoE default as
+`default_prefill_content` in the plan options. This field changes the plan hash.
+Explicit deployment values take precedence and are already part of the plan
+identity. If you rebuild an older MoE plan of that worker without an explicit
+setting, the new hash prevents `--resume` from using its checkpoint. Collect in
+a fresh directory. Repeatability runs that load the original plan keep its
+prompt settings.
 
 [dynamo-bench-content]: https://github.com/ai-dynamo/dynamo/blob/b20fe6fe94021b854597965c7305931175e8f482/components/src/dynamo/vllm/instrumented_scheduler.py
 
@@ -391,8 +640,8 @@ launcher is started with that file and SGLang's arguments, builds SGLang's
 engine in its own process, plans the points from the limits and CUDA graph
 sizes that engine reports, and writes a rank file for each attention-DP rank
 and a merged file. These are results of the schema `aisim.selfbench.result`,
-version 4, which is not the result schema of the vLLM producer, and each
-holds the request it answers under `request`. The staged `fpm_exec.sh` reads
+version 4, which AISim's vLLM launcher writes as well and Dynamo's vLLM worker
+does not, and each holds the request it answers under `request`. The staged `fpm_exec.sh` reads
 the version from `fpm_env.sh` and checks the files of a version-4 cell with
 `selfbench_contract.py check-results`. Validation holds the rank files and
 the merged file against `request.json` and against `launch.json`, the record
@@ -492,8 +741,9 @@ option is part of the plan and of its hash, also where it gives the default.
 | `--fpm-engine-option KEY=VALUE` | `engine.options.sglang.KEY`. `VALUE` is read as JSON where it is JSON and as plain text otherwise. An SGLang cell takes the key `local_control_broadcast` only ([DEP cells](#dep-cells)). |
 
 These five options are refused for a backend that is not run through the
-request (`--fpm-time-budget is not supported with --backend vllm: only the
-cells of a backend that is run through the self-benchmark request (sglang)
+request (`--fpm-time-budget is not supported with --backend vllm and
+--fpm-vllm-producer dynamo: only the cells of a backend that is run through
+the self-benchmark request (sglang, vllm with --fpm-vllm-producer aisim)
 read what it sets`).
 
 Five settings have a second spelling, for every backend. The two spellings
@@ -682,9 +932,10 @@ a volume; a cell runs with what the collector sets for each, which
 python/aisim/collector/README.md gives under "SGLang cells".`
 The rule is for these two keys of `mainContainer` alone; what any other
 key of the pod spec does is not changed by it. A `--generator-config`
-file that also serves a vLLM campaign, whose cells take `args` and take a
-`command` that starts with `python3 -m dynamo.vllm`, cannot hold them for
-an SGLang plan. No vLLM plan is refused for them.
+file that also serves a campaign of Dynamo's vLLM worker, whose cells take `args`
+and take a `command` that starts with `python3 -m dynamo.vllm`, cannot hold them
+for an SGLang plan or for a plan of AISim's vLLM launcher. No plan of Dynamo's
+worker is refused for them.
 
 The key is refused for being there and not for what its list asks for, so
 the refusal is the same for every list. It names four of the settings for
@@ -854,11 +1105,12 @@ reads two things of it again: the files it left, and the entries of
   or changed it ends the run with the same `archived environment` text,
   and no pod is started.
 
-An SGLang cell runs on one node. Planning does not know how many GPUs a node
-holds, so a plan whose `--fpm-max-gpus` exceeds one node is admitted and each
-of its multi-node cells is refused when it is rendered, before a pod is
-scheduled. Such a campaign stays incomplete and publishes only with
-`--fpm-publish-partial`. The plan itself is refused, when it is made, for a
+An SGLang cell runs on one node. A plan with a cell of more GPUs than a node of
+the system holds is refused when it is made (`a cell of more than one node (16
+GPUs on h200_sxm, whose nodes hold 8) is not supported with --backend sglang`),
+and the message names the largest `--fpm-max-gpus`. Where the system file names
+no node size, the cell is refused when it is rendered, before a pod is
+scheduled. The plan is refused as well for a
 KV-cache dtype that SGLang does not take (`int8`), and for a literal entry
 of `K8sConfig.extra_env` that switches `DYN_BENCH_KV_WARMUP` or
 `DYN_BENCH_PREFILL_REAL_SEED` off (the launcher stages real cached state
@@ -984,11 +1236,11 @@ serving deployment, and the last two apply to DEP cells only
   launcher accepts two SGLang releases, and neither is the collector's operator
   pin (`0.5.21` in `framework_manifest.yaml`). The formal FPM path does not
   consult that pin for any backend.
-- Power (`sglang_backend.py`, `SglangBackend.check_plan_inputs`). A vLLM plan
-  measures the GPU power of each point by default. An SGLang plan measures
-  it only with `--fpm-measure-power`, for two points of a dense model at
-  TP 2 and DP 1 on SGLang 0.5.23 without CUDA graphs; outside that scope
-  the option is refused.
+- Power (`sglang_backend.py`, `SglangBackend.check_plan_inputs`). A plan of
+  Dynamo's vLLM worker measures the GPU power of each point by default. An
+  SGLang plan measures it only with `--fpm-measure-power`, for two points of
+  a dense model at TP 2 and DP 1 on SGLang 0.5.23 without CUDA graphs;
+  outside that scope the option is refused.
 - KV cache of a `bfloat16` cell (`runtime/sglbench_rules.py`,
   `KV_ARGUMENTS`; `sglang_backend.py`, `SglangBackend.render`). A cell
   whose KV-cache dtype is `bfloat16` passes `--kv-cache-dtype auto`, as the
@@ -1440,9 +1692,9 @@ architectures named below are refused, each at the step the list gives:
   cells are rendered; that a cell of the plan passes was not checked.
   The engine arguments that the Generator's facts hold for DeepSeek V4
   reach a vLLM cell when the model path of the plan matches
-  `deepseek-ai/DeepSeek-V4-*` or `sgl-project/DeepSeek-V4-*` and the
-  weights are not read from a path in a volume
-  (`--model-cache NAME:MOUNT:SUBPATH`). The message of a MiniMax-M3 name
+  `deepseek-ai/DeepSeek-V4-*` or `sgl-project/DeepSeek-V4-*`. A cell of
+  Dynamo's vLLM worker also gets none where the weights are read from a path in a
+  volume (`--model-cache NAME:MOUNT:SUBPATH`). The message of a MiniMax-M3 name
   has no such sentence: under `MiniMaxM3SparseForCausalLM` and
   `MiniMaxM3VLForConditionalGeneration` the vLLM plan is that of a generic
   MoE model and not of MiniMax-M3. The five are names of DeepSeek V4 and
@@ -2552,14 +2804,14 @@ were typed in.
 
 ### Prefill batch sizes
 
-A prefill cell of either backend collects few batch sizes
+A prefill cell of vLLM and of SGLang collects few batch sizes
 ([How individual points are selected](../../../docs/perf-model/fpm-self-service/implementation.md#how-individual-points-are-selected)).
 For each new-token count the self-benchmark takes the powers of two up to the
 largest batch that fits, adds that largest batch, and keeps the first N, three
 by default. The largest collected prefill batch is then 4. Dynamo's vLLM
-self-benchmark and the SGLang launcher share this rule and its default.
-Dynamo's flag for N is `--prefix-max-batch-size-samples`. The SGLang
-launcher has no flag for it: it reads N from the request of the cell, as
+self-benchmark and AISim's two launchers share this rule and its default.
+Dynamo's flag for N is `--prefix-max-batch-size-samples`. AISim's launchers
+have no flag for it: they read N from the request of the cell, as
 `workload.points.caps.prefill_batch_size_samples`.
 
 You need this section when a simulation fails with
@@ -2584,18 +2836,20 @@ K8sConfig:
       value: "5"
 ```
 
-A formal prefill cell takes the entry as the cap. A vLLM cell reads it as a
-variable: the collector gives the value to the process of the cell, and the
-files of the cell hold only the name of the entry and the SHA-256 of its
-value, in `generator-request.json`. An SGLang cell reads no such variable:
-the value stands in `request.json` of its cell folder, as
-`workload.points.caps.prefill_batch_size_samples`. In every other SGLang
-cell, a decode cell or a cell of a `--smoke` run, the entry has no effect,
+A formal prefill cell takes the entry as the cap. A cell of Dynamo's vLLM worker
+reads it as a variable: the collector gives the value to the process of the
+cell, and the files of the cell hold only the name of the entry and the SHA-256
+of its value, in `generator-request.json`. A cell of AISim's launchers, vLLM or
+SGLang, reads no such variable: the value stands in `request.json` of its cell
+folder, as
+`workload.points.caps.prefill_batch_size_samples`. In every other cell of these
+launchers, a decode cell or a cell of a `--smoke` run, the entry has no effect,
 and the plan names it on stderr, in the line that begins
+`fpm_forward: no effect on a vLLM cell:` or
 `fpm_forward: no effect on an SGLang cell:`. A campaign with
 `--fpm-benchmark-points-file` ignores it: its points come from the
-manifest. In an SGLang plan the entry then has no effect as well, and a
-bad value refuses the plan all the same (below). The largest collected
+manifest. In a plan of AISim's launchers the entry then has no effect as well,
+and a bad value refuses the plan all the same (below). The largest collected
 batch is `2^(cap - 1)`, up to the engine's sequence limit:
 
 | Cap | Largest collected batch | Reached for requests of at most |
@@ -2632,41 +2886,42 @@ What to know before using it:
   enough. The `direct` method refuses a batch that was not collected.
 - A `--smoke` run does not exercise the cap: the collector passes
   `--prefix-max-batch-size-samples 1` to a smoke prefill cell, and the flag
-  wins over the variable. The command of an SGLang cell carries no such
-  flag: the request of a smoke prefill cell holds that cap of 1, and the
+  wins over the variable. The command of a cell of AISim's launchers carries no
+  such flag: the request of a smoke prefill cell holds that cap of 1, and the
   line on stderr names the entry.
-- The cap is recorded in the benchmark result file. A vLLM result holds it
-  as `config.prefix_max_batch_size_samples`. An SGLang result has no such
-  key: the cap stands in `request.json` of the cell folder, as
-  `workload.points.caps.prefill_batch_size_samples`, and every result file
-  of the cell repeats the request under `request`. No `run.sh` holds the
-  entry, and the checkpoint and the published rows do not carry the cap.
+- The cap is recorded in the benchmark result file. A result of Dynamo's vLLM
+  worker holds it as `config.prefix_max_batch_size_samples`. A result of
+  AISim's launchers has no such key: the cap stands in `request.json` of the
+  cell folder, as `workload.points.caps.prefill_batch_size_samples`, and
+  every result file of the cell repeats the request under `request`. No
+  `run.sh` holds the entry, and the checkpoint and the published rows do not
+  carry the cap.
 - `--fpm-max-prefill-batch-size` is a different setting. It narrows the
   sequence limit of the prefill cell's engine, and no batch above that limit
   can be collected.
-- A bad value (empty, not an integer, or below 1) refuses an SGLang plan
-  when it is made: `K8sConfig.extra_env sets
+- A bad value (empty, not an integer, or below 1) refuses a plan of AISim's
+  launchers when it is made: `K8sConfig.extra_env sets
   DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES: its value is not an integer. Give a
   whole number of at least 1, or remove it.` For a value below 1 the text
-  holds `sample caps: prefix_max_batch_size_samples must be >= 1` in the
+  holds `sample caps: prefix_max_batch_size_samples must be >= 1`, for a vLLM
+  plan `sample caps: prefill_batch_size_samples must be >= 1`, in the
   place of `its value is not an integer`. A `--smoke` plan of the prefill
   phase alone does not read the value. A bad value of an entry given as a
   reference ([SGLang cells](#sglang-cells)) refuses each cell that reads
   it before its Pod is scheduled, with the same text after
   `cell <cell id>: `.
-- For an SGLang plan the entry belongs in `K8sConfig.extra_env`. The name
-  in the pod spec refuses the plan, and so does, on Slurm, the name in the
+- For a plan of AISim's launchers the entry belongs in `K8sConfig.extra_env`. The
+  name in the pod spec refuses the plan, and so does, on Slurm, the name in the
   environment of the collector unless an entry gives the cap
-  ([SGLang cells](#sglang-cells)).
+  ([vLLM producers](#vllm-producers), [SGLang cells](#sglang-cells)).
 
 A cap of 5 has been collected once: one SGLang campaign on Kubernetes, with
 one model on one GPU. The request of an SGLang cell as the carrier of the
 cap has run in the unit tests only. No other cap has been run; the other
 rows of the table come from the launcher's grid code, and above 5 the cell
-may seed more prefix tokens than the KV cache holds. Dynamo's vLLM
-self-benchmark declares the same variable for its flag, so by the code the
-entry applies to a formal vLLM prefill cell as well, but no vLLM cell and no
-Slurm campaign has been run with it.
+may seed more prefix tokens than the KV cache holds. By the code the entry
+applies to a formal prefill cell of either vLLM producer as well, but no vLLM
+cell and no Slurm campaign has been run with it.
 
 ### Two campaigns in one namespace
 
@@ -2681,20 +2936,22 @@ Two campaigns that share a cell, for example one model collected at two
 backend versions, must therefore not run in one namespace at the same time:
 the second deletes the first one's Pod in the middle of its run. Run them one
 after the other, in separate namespaces, or with different GPU counts. This
-holds for both backends.
+holds for vLLM and for SGLang. The two [vLLM producers](#vllm-producers) give one
+configuration two ids, so their campaigns do not meet in this way.
 
 ### A shared model-cache volume
 
 Generator's `run.sh` sets `HF_HOME` to the model's path inside the model-cache
 volume, unless `K8sConfig.k8s_hf_home` names another path. Where it can write,
 it creates `flashinfer-cubins` under `HF_HOME` and `fpm_datasets` beside it, so
-that vLLM pods reuse downloaded kernels and the KV warm-up dataset. On a
-read-only volume it uses scratch directories in the pod.
-The `run.sh` of an SGLang cell creates `flashinfer-cubins` only, and the
-launcher chooses the dataset folder: the folder that the request of the
-cell names; without one, `fpm_datasets` beside `HF_HOME` where it can make
-and write that folder; otherwise a fresh folder `fpm_datasets.<random>`
-under `TMPDIR`, or under `/tmp` where `TMPDIR` is not set.
+that pods of Dynamo's vLLM worker reuse downloaded kernels and the KV warm-up
+dataset. On a read-only volume it uses scratch directories in the pod.
+The `run.sh` of a cell of AISim's launchers, vLLM or SGLang, creates
+`flashinfer-cubins` only, and the launcher chooses the dataset folder: the
+folder that the request of the cell names; without one, `fpm_datasets` beside
+`HF_HOME` where it can make and write that folder; otherwise a fresh folder
+`fpm_datasets.<random>` under `TMPDIR`, or under `/tmp` where `TMPDIR` is not
+set.
 
 On a writable volume that other users share, set `K8sConfig.k8s_hf_home` to a
 path outside the volume, for example `/tmp/hf-home`. An SGLang cell loads the

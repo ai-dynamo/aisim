@@ -47,7 +47,9 @@ the loop around it: [the stage loop](../SKILL.md#the-stage-loop).
    against the experiment. A runtime probe
    (`aisim onboard probe-runtime`, `aisim onboard import-observations`) follows the guide's
    [writer coordination rule](../../../../docs/perf-model/fpm-self-service/implementation.md#orchestrate-independent-collection-campaigns)
-   for the checkpoint.
+   for the checkpoint. It runs Dynamo's vLLM worker, so a configuration that needs one is set up
+   with `aisim onboard init --vllm-producer dynamo`
+   ([vLLM producers](../../../../docs/perf-model/fpm-self-service/implementation.md#vllm-producers)).
 6. **Validate and finalize** with `aisim onboard validate-collection`, then
    `aisim onboard finalize` with that report as `--collection-report`. Record each
    configuration's collection-quality status from the finalized profile as a Finding: it is a

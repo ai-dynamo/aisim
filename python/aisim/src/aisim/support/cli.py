@@ -20,7 +20,9 @@ from typing import Any, get_args
 import yaml
 from pydantic import ValidationError
 
+from aisim import fpm_contract
 from aisim.config.common import load_yaml
+from aisim.fpm_contract import FPM_DYNAMO_PRODUCER_IMAGE
 
 from .config_profile import (
     CHECKED_GEOMETRY,
@@ -37,12 +39,16 @@ from .config_profile import (
 )
 from .fpm import run_fpm
 from .plan import (
+    LAUNCHER_MEMORY_VERSIONS,
     MEMORY_OBSERVATION_VERSIONS,
     audited_memory_release,
     create_plan,
+    launcher_memory_note,
+    memory_text_version,
     prefix_caching_note,
     request_id,
 )
+from .producer import LAUNCHER_IMAGE, bound_model_refusal, collection_summary, launcher_refusal, node_refusal
 from .schema import (
     AGENTX_REFERENCE_CONTEXT,
     CUDAGRAPH_MODES,
@@ -101,7 +107,8 @@ def add_support_parser(subparsers: Any) -> None:
             "topologies; other routes default to TP1. AISim launches benchmark workers when collection is "
             "executed; no separately launched HTTP server is required. An existing vLLM launch configuration is "
             "optional evidence for reviewing settings, not a required input or automatically imported file. "
-            "AISim sets runtime limits and optional capture overrides; Dynamo self-benchmark combines them "
+            "AISim sets runtime limits and optional capture overrides; the vLLM self-benchmark (AISim's launcher "
+            "by default, Dynamo's worker with --vllm-producer dynamo) combines them "
             "with image sampling defaults and runtime "
             "feasibility checks to generate the exact grid. A complete grid does not establish query coverage. "
             "Synthetic workload and SLA options customize optional validation examples only. "
@@ -229,6 +236,21 @@ def add_support_parser(subparsers: Any) -> None:
         type=int,
         help="Global warm-up iterations of the collector (collector default: 5). A GLM-5.3-Flash collection needs 0.",
     )
+    init.add_argument(
+        "--vllm-producer",
+        choices=("aisim", "dynamo"),
+        help="Producer of the vLLM cells. aisim (new setup default): AISim's own launcher in a stock vLLM image, "
+        "no Dynamo and no etcd; it measures no power, runs no runtime probe and collects on one node. dynamo: "
+        "Dynamo's vLLM worker, needed for power, runtime probes, workers of several nodes, the GLM-5.3-Flash and "
+        f"DeepSeek-V4.1 adapters and Kimi K3.1; it needs {FPM_DYNAMO_PRODUCER_IMAGE}. A profile that holds an "
+        "accepted runtime probe keeps dynamo.",
+    )
+    init.add_argument(
+        "--timing-source",
+        choices=("auto", "cuda-event", "host"),
+        help="Clock of an aisim collection. Omitted or auto: derived from the vLLM version of the image, cuda-event "
+        "(GPU time) for vLLM 0.35.0 and later, host below.",
+    )
     init.add_argument("--ttft-ms", type=float, help="Synthetic validation TTFT target in ms (default: 1000).")
     init.add_argument("--tpot-ms", type=float, help="Synthetic validation TPOT target in ms (default: 100).")
     init.add_argument(
@@ -313,7 +335,10 @@ def add_deployment_arguments(parser: Any, *, default_executor: str | None = "kub
         ),
     )
     deployment.add_argument(
-        "--image", help="Collector container image; required for Slurm. Prefer an immutable digest."
+        "--image",
+        help="Collector container image; required for Slurm. Prefer an immutable digest. A request of AISim's launcher "
+        f"(collection.vllm_producer: aisim) takes {LAUNCHER_IMAGE}. Dynamo's vLLM worker and a runtime probe take "
+        f"{FPM_DYNAMO_PRODUCER_IMAGE}.",
     )
     deployment.add_argument(
         "--container-mount",
@@ -343,6 +368,15 @@ def _values(args: argparse.Namespace, model: Any) -> dict[str, Any]:
     return {name: getattr(args, name) for name in model.model_fields if getattr(args, name, None) is not None}
 
 
+def _require_launcher_support(request: SupportRequest) -> SupportRequest:
+    """The request, unless AISim's launcher cannot collect it. An interactive setup can then change the producer."""
+    refusal = launcher_refusal(request)
+    if refusal is not None:
+        # A worker that is too wide for one node can also get another topology, so setup then asks what to change.
+        raise ProfileRequestError(None if refusal == node_refusal(request) else "vllm_producer", refusal)
+    return request
+
+
 def _request_from_args(args: argparse.Namespace) -> SupportRequest:
     collection = _values(args, CollectionSpec)
     collection.setdefault(
@@ -357,7 +391,26 @@ def _request_from_args(args: argparse.Namespace) -> SupportRequest:
         **({"worker_type": args.worker_type} if getattr(args, "worker_type", None) is not None else {}),
         **({"fpm_profile": load_yaml(args.fpm_profile)} if getattr(args, "fpm_profile", None) else {}),
     }
+    # A new request names its producer, so that the collector command the plan records says by itself what it
+    # runs. It is that of a new campaign unless the command line names one.
+    named = "vllm_producer" in collection
+    if not named:
+        collection["vllm_producer"] = fpm_contract.FPM_DEFAULT_VLLM_PRODUCER
     request = SupportRequest.model_validate(payload)
+    if not named and collection["vllm_producer"] == "aisim":
+        from .runtime import runtime_probe_manifest
+
+        # A profile that holds an accepted runtime probe was probed with Dynamo's worker and an instrumentation
+        # bundle, and its collection is held against that probe. Such a request keeps Dynamo's worker, and one that
+        # names AISim's launcher is refused below (producer.py ``launcher_refusal``).
+        if runtime_probe_manifest(request) is not None:
+            if "timing_source" in collection:
+                raise ValueError(
+                    "--timing-source cannot be used with a profile that holds an accepted runtime probe: such a "
+                    "request keeps Dynamo's vLLM worker, which times on the host clock"
+                )
+            collection["vllm_producer"] = "dynamo"
+            request = SupportRequest.model_validate(payload)
     if getattr(args, "context_length", None) is None and not getattr(args, "fpm_profile", None):
         raise ValueError("--context-length is required when no model config or FPM profile provides a context limit")
     deployment = request.profile_deployment()
@@ -371,7 +424,7 @@ def _request_from_args(args: argparse.Namespace) -> SupportRequest:
             raise ValueError("gpu_memory_utilization must match the observed runtime memory")
     else:
         collection.setdefault("gpu_memory_utilization", 0.9)
-    return SupportRequest.model_validate(payload)
+    return _require_launcher_support(SupportRequest.model_validate(payload))
 
 
 def _request_target(path: str | Path, *, overwrite: bool) -> Path:
@@ -447,6 +500,8 @@ _CORRECTION_PROMPTS = {
     ),
     "max_cudagraph_capture_size": ("CUDA graph capture limit for this role", int),
     "warmup_iterations": ("Collector warm-up iterations", int),
+    "vllm_producer": ("Producer of the vLLM cells (aisim/dynamo)", str),
+    "timing_source": ("Clock of an aisim collection (auto/cuda-event/host)", str),
     "framework": ("Runtime (vllm)", str),
     "tokenizer_revision": ("Pinned tokenizer revision", str),
     "chat_template_revision": ("Pinned chat-template revision", str),
@@ -534,6 +589,8 @@ def _validate_guided_request(args: argparse.Namespace) -> SupportRequest:
     while True:
         try:
             return _request_from_args(args)
+        except ProfileRequestError as exc:
+            _correct_option(args, exc)
         except ValidationError as exc:
             if not exc.errors(include_url=False)[0]["loc"] and (
                 args.system_spec is not None or args.system_device_name is not None
@@ -671,10 +728,13 @@ def _review_config_profile(
         if request.collection.warmup_iterations is not None:
             print(f"  Collector warm-up iterations: {request.collection.warmup_iterations}")
         print("  AISim launches and manages benchmark workers when collection is executed.")
-        print("  vLLM loads the model and allocates caches; Dynamo self-benchmark generates and measures the grid.")
+        print(f"  {collection_summary(request)}")
+        benchmark = "AISim's vLLM self-benchmark" if request.collection.producer == "aisim" else "Dynamo self-benchmark"
+        print(f"  vLLM loads the model and allocates caches; {benchmark} generates and measures the grid.")
         print("  AISim supplies runtime limits and collection policies; no HTTP server is needed beforehand.")
         print(
-            "  Dynamo combines them with image sampling defaults and runtime feasibility checks to generate the grid."
+            "  The self-benchmark combines them with image sampling defaults and runtime feasibility checks to "
+            "generate the grid."
         )
         if any(
             getattr(request.collection, name) is not None
@@ -703,12 +763,23 @@ def _review_config_profile(
         print("  max_num_tokens/max_batch_size are per-rank scheduler limits. Estimates require runtime verification.")
         memory = request.profile_deployment().resources
         print(f"  Memory source: {memory.memory_source}.")
-        if not memory.memory_ready:
+        memory_note = launcher_memory_note(request)
+        if memory_note is not None:
+            print(f"  {memory_note}")
+        elif not memory.memory_ready:
             print("  No activation or non-KV byte estimate is required.")
             print("  Displayed byte estimates are planning evidence. Finalize the collected memory before simulation.")
-            version = request.identity.framework_version
+            version = memory_text_version(request)
             release = audited_memory_release(version)
-            if release is not None:
+            supported = ", ".join(
+                LAUNCHER_MEMORY_VERSIONS if request.collection.producer == "aisim" else MEMORY_OBSERVATION_VERSIONS
+            )
+            if version is None:
+                print(
+                    f"  Memory is observed if the image runs vLLM {supported}; on another version the collection "
+                    "holds timings only."
+                )
+            elif release is not None:
                 if release == version:
                     print(f"  Memory is observed during initialized vLLM {version} collection.")
                 else:
@@ -722,8 +793,7 @@ def _review_config_profile(
                 )
             else:
                 print(
-                    f"  Memory observation currently supports vLLM {', '.join(MEMORY_OBSERVATION_VERSIONS)}; "
-                    "this version can collect timings only."
+                    f"  Memory observation currently supports vLLM {supported}; this version can collect timings only."
                 )
         for name, value in draft.resolved.items():
             print(f"  {name}: {value} (source: {draft.sources[name]})")
@@ -846,7 +916,9 @@ def _review_config_profile(
                 )
             if updated.profile is None:
                 raise ValueError("model config did not produce a complete FPM profile")
-            validated = SupportRequest.model_validate({**edited_request.model_dump(), "fpm_profile": updated.profile})
+            validated = _require_launcher_support(
+                SupportRequest.model_validate({**edited_request.model_dump(), "fpm_profile": updated.profile})
+            )
         except ValueError as exc:
             print(f"Edit rejected: {exc}. Previous profile values retained.")
             continue
@@ -982,6 +1054,11 @@ def _probe_guidance(draft: ProfileDraft, shortlist: str | None = None, *, starti
         "moe_quant_mode, fmha_quant_mode, comm_quant_mode and kv_cache_dtype) in the onboarding checkpoint "
         "(onboard checkpoint), then run onboard probe-runtime --checkpoint PATH --output-dir DIR "
         f"(guide: {_PROBE_GUIDE})."
+    )
+    lines.append(
+        "The probe runs Dynamo's vLLM worker whatever producer the request names: it needs "
+        f"{FPM_DYNAMO_PRODUCER_IMAGE}, and a draft request that names a producer must name "
+        "collection.vllm_producer: dynamo."
     )
     if shortlist is not None:
         lines.append(
@@ -1123,6 +1200,11 @@ def _complete_config_request(
     while True:
         try:
             draft = derive_profile(config, request, overrides)
+            if request.collection.producer == "aisim" and request.system_spec is None and not draft.pending_runtime:
+                # Said before the missing facts are asked for: they would be read from an image that is of no use.
+                refusal = bound_model_refusal(draft.resolved.get("architecture"))
+                if refusal is not None:
+                    raise ProfileRequestError("vllm_producer", refusal)
         except (ProfileRequestError, ValidationError) as exc:
             if not args.interactive:
                 raise
@@ -1155,8 +1237,10 @@ def _complete_config_request(
         if draft.profile is None:
             raise ValueError("model config did not produce a complete FPM profile")
         try:
-            completed = SupportRequest.model_validate({**request.model_dump(), "fpm_profile": draft.profile})
-        except ValidationError as exc:
+            completed = _require_launcher_support(
+                SupportRequest.model_validate({**request.model_dump(), "fpm_profile": draft.profile})
+            )
+        except (ProfileRequestError, ValidationError) as exc:
             if not args.interactive:
                 raise
             _correct_option(args, exc)
@@ -1259,6 +1343,9 @@ def _config_requests(args: argparse.Namespace) -> list[SupportRequest]:
         candidate_args.worker_type = candidate.worker_type
         for name in CollectionSpec.model_fields:
             setattr(candidate_args, name, getattr(candidate.collection, name))
+        if candidate.collection.producer == "aisim":
+            # The launcher measures no power, which is not a choice that outlives a change of the producer.
+            candidate_args.measure_power = None
         for name, value in _topology_values(candidate).items():
             setattr(candidate_args, name, value)
         overrides = deepcopy(shared)
@@ -1412,6 +1499,7 @@ def _init(args: argparse.Namespace) -> int:
     if request.collection.warmup_iterations is not None:
         print(f"Collector warm-up iterations: {request.collection.warmup_iterations}")
     print(f"Collection GPUs required: {request.worker_gpus} for one selected worker; availability is unchecked.")
+    print(collection_summary(request))
     if args.model_config:
         print(
             f"Request saved with FPM metadata; memory source: {request.profile_deployment().resources.memory_source}. "
@@ -1437,9 +1525,9 @@ def _plan(args: argparse.Namespace) -> int:
     request = SupportRequest.from_yaml(args.config)
     root = Path(args.output_dir).expanduser().resolve()
     plan = create_plan(request, root, overwrite=args.overwrite)
-    note = prefix_caching_note(request)
-    if note is not None:
-        print(note, file=sys.stderr)
+    for note in (prefix_caching_note(request), launcher_memory_note(request)):
+        if note is not None:
+            print(note, file=sys.stderr)
     _print(
         {
             "request_id": plan["request_id"],

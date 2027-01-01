@@ -375,7 +375,7 @@ def test_engine_options_are_one_mapping_whatever_the_order_they_are_given_in():
     assert made == _made("--fpm-engine-option", "a=two", "--fpm-engine-option", "b=1")
     assert made != _made("--fpm-engine-option", "a=two")
     # A caller may give one entry as text, or a list of them.
-    one = FPMCollectionOptions.from_args(argparse.Namespace(fpm_max_gpus=2, fpm_engine_option="a=two"))
+    one = FPMCollectionOptions.from_args(argparse.Namespace(backend="vllm", fpm_max_gpus=2, fpm_engine_option="a=two"))
     assert one == _made("--fpm-engine-option", "a=two")
 
 
@@ -567,16 +567,22 @@ def test_the_cli_plans_with_the_options_under_the_names_of_the_request(tmp_path,
 @pytest.mark.parametrize(
     ("option", "value"), [*zip(ACCEPTED[::2], ACCEPTED[1::2], strict=True), ("--fpm-content-seed", "")]
 )
-def test_a_vllm_plan_refuses_each_option_that_sets_a_field_of_the_request(tmp_path, option, value):
-    assert list(BACKENDS) == ["sglang"]
+def test_a_plan_of_dynamos_worker_refuses_each_option_that_sets_a_field_of_the_request(
+    tmp_path, monkeypatch, option, value
+):
+    # A STUB stands for the backend of the name's other producer, which is run through the request. A plan of
+    # Dynamo's worker does not reach it.
+    monkeypatch.setitem(BACKENDS, "vllm", object())
+    assert list(BACKENDS) == ["sglang", "vllm"]
     inputs = _plan_inputs(tmp_path, backend="vllm", options=_sglang_options(option, value))
 
     with pytest.raises(ValueError) as refused:
         build_collection_plan(**inputs)
 
     assert str(refused.value) == (
-        f"{option} is not supported with --backend vllm: only the cells of a backend that is run through the "
-        "self-benchmark request (sglang) read what it sets"
+        f"{option} is not supported with --backend vllm and --fpm-vllm-producer dynamo: only the cells of a backend "
+        "that is run through the self-benchmark request (sglang, vllm with --fpm-vllm-producer aisim) read what it "
+        "sets"
     )
 
 

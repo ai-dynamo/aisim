@@ -49,7 +49,7 @@ from aisim.fpm_contract import FPM_CELL_LABEL
 
 from . import test_fpm_profile_collection
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 hardware_profile = test_fpm_profile_collection.hardware_profile
 
 

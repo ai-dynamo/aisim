@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Generator-driven Kubernetes execution for an immutable FPM plan."""
+"""Generator-driven execution for an immutable FPM plan, on Kubernetes or in a Slurm allocation.
+
+A vLLM cell runs AISim's vLLM launcher in a stock vLLM image or Dynamo's vLLM worker in a Dynamo image, as the
+plan's ``vllm_producer`` says; an SGLang cell runs AISim's SGLang launcher. All three run under the same gate
+(runtime/fpm_exec.sh).
+"""
 
 from __future__ import annotations
 
@@ -51,6 +56,7 @@ from aisim.fpm_contract import (
 
 from .config import (
     PREFILL_CONTENT_ENV,
+    USE_DYNAMO_PRODUCER,
     archive_generator_overrides,
     bind_generator_environment,
     resolve_archived_generator_overrides,
@@ -187,6 +193,10 @@ REMOTE_EXIT_MARKER = "__FPM_REMOTE_EXIT_CODE__="
 REMOTE_FILES_MARKER = "__FPM_REMOTE_FILES__="
 REMOTE_WORKDIR = "/tmp/fpm-bench"
 _MEMORY_OBSERVER_FILES = ("fpm_memory_observer.py", "fpm_memory_worker.py", "fpm_memory_scheduler.py")
+# The same for a cell of a backend of the self-benchmark registry. The scheduler observers subclass the scheduler that
+# they observe, and that of fpm_memory_scheduler.py is Dynamo's, which is in no other image. The launch of the cell
+# names the file with the observers of its own scheduler.
+_SELFBENCH_MEMORY_OBSERVER_FILES = ("fpm_memory_observer.py", "fpm_memory_worker.py")
 # The source-pinned runtime adapters under runtime/, by model architecture.
 _ADAPTER_DIRS = {"DeepseekV41ForCausalLM": "dsv41", GLM_ARCHITECTURE: "glm53flash"}
 # The name of each adapter in messages.
@@ -1609,6 +1619,11 @@ def _cell_generator_overrides(
             # Use the prefill collection requirement for both phases when
             # deriving one serving memory profile. Existing declared profiles
             # retain their established phase-specific scheduling policies.
+            # Deviation note: vLLM serves with async scheduling by default, so the decode rows of such a
+            # collection read long, on every system and for either vLLM producer. Medians of AISim's launcher on an
+            # RTX 6000 Ada: about 0.6 ms a step on the GPU clock, and 1.1 to 1.3 ms on the host clock, the only clock
+            # of Dynamo's worker (benchmarks/evidence/fpm_vllmbench_memory_observation_20261228).
+            # To retire it, finalization has to accept an async decode cell (runtime_memory.py, _validate_config).
             model_args.append("--no-async-scheduling")
         model_args.extend(
             [
@@ -1720,6 +1735,11 @@ def _cell_generator_overrides(
         generated["params"]["agg"]["kv_cache_free_gpu_memory_fraction"] = gpu_memory_utilization
     policy = cell.backend_policy.generator_overrides
     merged = _deep_merge(_deep_merge(base, generated), policy)
+    if getattr(plan.options, "aisim_vllm_producer", False) and getattr(plan.options, "executor", None) == "slurm":
+        # The manifest of a Slurm cell is not applied, but it is kept with the launch. It names the image that the cell
+        # runs in (``_cell_runner``): without one it would name the Generator's default, a Dynamo vLLM image, for a
+        # cell that never runs in it.
+        merged["K8sConfig"]["k8s_image"] = plan.options.slurm_container_image
 
     # Pod-selection isolation rests on this label equaling the cell id; a
     # policy override that changed it would make the runner adopt (or miss)
@@ -1994,11 +2014,11 @@ def _configured_sampling_metadata(
     bundle=_UNRESOLVED_BUNDLE,
     request_values: dict[str, Any] | None = None,
 ) -> dict[str, int | str | None]:
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
     # A cell of a backend of the self-benchmark registry records what its request holds. Every other plan, and a
     # plan that names no backend, records the settings of Dynamo's vLLM worker below.
-    selfbench = selfbench_backend(getattr(plan, "backend", None))
+    selfbench = plan_backend(plan)
     if selfbench is not None:
         return _selfbench_sampling_metadata(selfbench, plan, cell, smoke=smoke, request_values=request_values)
     points = _cell_points(plan, cell, smoke=smoke)
@@ -2170,9 +2190,9 @@ def _render_cell(
     worker_environment: dict[str, str] | None = None,
     system_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
-    if selfbench_backend(getattr(plan, "backend", None)) is not None:
+    if plan_backend(plan) is not None:
         # This function renders the worker of Dynamo's vLLM. The folder of a cell of a backend of the
         # self-benchmark registry is written from the request of the cell (selfbench_host.py ``render_cell``),
         # which the cell loop calls for such a plan.
@@ -2321,9 +2341,9 @@ def _runtime_collection_summary(
     backend of the self-benchmark registry. A caller that names no backend and hands over no such plan
     validates a vLLM collection.
     """
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
-    registry = plan is not None and selfbench_backend(getattr(plan, "backend", None)) is not None
+    registry = plan is not None and plan_backend(plan) is not None
     if backend is _BACKEND_OF_THE_PLAN:
         backend = plan.backend if registry else "vllm"
     if registry:
@@ -2507,11 +2527,30 @@ def resume_legacy_profile_plan(
     return plan
 
 
+def _other_producer_hint(plan: FPMCollectionPlan) -> str:
+    """For the refusal of a checkpoint under a plan of AISim's vLLM producer: the usual cause, and the producer.
+
+    A command that resumes without the option takes the producer of the archived plan, and the default when that
+    plan cannot be read (config.py ``resolve_vllm_producer``). The checkpoint of a campaign that Dynamo's worker
+    collected then never matches a plan of AISim's launcher. Empty for every other plan, whose refusal keeps the
+    words it had.
+    """
+    from .selfbench_registry import OUTSIDE_THE_CONTRACT, plan_backend
+
+    if plan_backend(plan) is None or plan.backend not in OUTSIDE_THE_CONTRACT:
+        return ""
+    return (
+        ": an option or an input of the plan differs from those of the campaign. This plan is for the vLLM producer "
+        f"{plan.options.vllm_producer!r}; a campaign that Dynamo's vLLM worker collected is resumed with "
+        f"{USE_DYNAMO_PRODUCER}"
+    )
+
+
 def _load_checkpoint(path: Path, plan: FPMCollectionPlan, resume: bool) -> dict[str, Any]:
     if resume and path.exists():
         payload = json.loads(path.read_text())
         if payload.get("schema") != CHECKPOINT_SCHEMA or payload.get("plan_sha256") != plan.sha256:
-            raise ValueError("FPM checkpoint does not match the current frozen plan")
+            raise ValueError(f"FPM checkpoint does not match the current frozen plan{_other_producer_hint(plan)}")
         return payload
     return {"schema": CHECKPOINT_SCHEMA, "plan_sha256": plan.sha256, "cells": {}}
 
@@ -3066,12 +3105,12 @@ def _run_collection_impl(
     runtime_exec = Path(__file__).resolve().parent / "runtime" / "fpm_exec.sh"
     runtime_preflight = Path(__file__).resolve().parent / "runtime" / "preflight.py"
     from . import selfbench_host
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import plan_backend
 
     # A cell of a backend of the self-benchmark registry runs under the same gate, which then starts the preflight
     # of the backend and no etcd. preflight.py checks a Dynamo vLLM image and is not staged for it. The files of the
     # backend are named by the launch of each cell (selfbench_host.py ``staged_files``).
-    selfbench = selfbench_backend(getattr(plan, "backend", None))
+    selfbench = plan_backend(plan)
     adapter = _ADAPTER_DIRS.get(getattr(getattr(plan, "capability", None), "architecture", None))
     target_cells = _target_cells(plan, smoke=smoke, cell_limit=cell_limit)
 
@@ -3228,7 +3267,7 @@ def _run_collection_impl(
                     raise
             metadata = {
                 "total_gpus": cell.topology.total_gpus,
-                "point_source": "dynamo_native_self_benchmark",
+                "point_source": cell.point_source,
                 "global_warmup_iterations": plan.options.warmup_iterations,
                 **_configured_sampling_metadata(
                     plan, cell, smoke=smoke, bundle=instrumentation, request_values=request_values
@@ -3365,7 +3404,7 @@ def _run_collection_impl(
             "started_at": started_at,
             "attempt_id": attempt_id,
             "total_gpus": cell.topology.total_gpus,
-            "point_source": "dynamo_native_self_benchmark",
+            "point_source": cell.point_source,
             "global_warmup_iterations": plan.options.warmup_iterations,
         }
         checkpoint["cells"][cell.cell_id] = base_record
@@ -3521,7 +3560,9 @@ def _run_collection_impl(
                     *([] if selfbench is not None else [runtime_preflight]),
                     *[
                         runtime_exec.parent / filename
-                        for filename in _MEMORY_OBSERVER_FILES
+                        for filename in (
+                            _MEMORY_OBSERVER_FILES if selfbench is None else _SELFBENCH_MEMORY_OBSERVER_FILES
+                        )
                         if (
                             instrumentation is None
                             and (_observe_runtime_memory(plan, cell) or _observe_runtime_execution(plan, cell))

@@ -570,6 +570,17 @@ that a test executed or passed.
 - **Optional real-PyTorch collection:** DeepSeek V4 MegaMoE workload, helper MoE
   distribution, and SGLang MoE EP routing tensor suites. Run these in a Collector
   environment with real PyTorch; a collection skip is recorded, not a pass.
+- **Optional real-vLLM collection:** the scheduler and worker suites of AISim's
+  vLLM self-benchmark (`test_fpm_vllmbench_scheduler*.py` and
+  `test_fpm_vllmbench_worker.py`) import vLLM, which AISim's CI does not install,
+  so CI skips them. Run them from `python/aisim` with the interpreter of a vLLM
+  environment and `--noconftest`. A few tests of the launcher, the preflight and
+  the engine block skip one by one for the same reason. With
+  `AISIM_REQUIRE_REAL_VLLM=1` a missing vLLM fails these tests instead of skipping
+  them.
+- **Manual GPU suite:** `tests/e2e/collector/test_fpm_vllmbench_gpu.py` starts the
+  vLLM self-benchmark launcher on a GPU. It runs only with
+  `AISIM_VLLMBENCH_GPU_TEST=1`, vLLM, CUDA and a local model.
 - **Runtime fixture/dependency skips:** inspect the shard's reasons, including
   any integration fixture or optional downstream dependency that is absent.
 

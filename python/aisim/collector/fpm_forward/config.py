@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Typed options for Dynamo-native FPM self-benchmark campaigns."""
+"""Typed options for FPM self-benchmark campaigns.
+
+A vLLM cell has one of two producers (``FPMCollectionOptions.vllm_producer``): AISim's own launcher in a stock vLLM
+image, or Dynamo's vLLM worker in a Dynamo image. An SGLang cell always starts AISim's SGLang launcher.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +13,7 @@ import argparse
 import copy
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -17,6 +22,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 FPM_FORWARD_OP = "fpm_forward"
 FPM_WARMUP_ITERATIONS = 5
@@ -30,6 +37,125 @@ VLLM_AUTO_FIT_MAX_MODEL_LEN = -1
 # SlurmConfig default. This is an editable starting point, not per-rank pinning.
 FPM_SLURM_CPUS_PER_TASK = 16
 FPM_SLURM_CPU_BIND = "cores"
+
+# The producer of a vLLM cell. "aisim" starts runtime/vllmbench_launcher.py in a stock vLLM image, without a Dynamo
+# worker and without etcd, and its cells run through the self-benchmark contract. "dynamo" starts Dynamo's vLLM
+# worker (python3 -m dynamo.vllm --benchmark-mode) in a Dynamo image; it is the only producer of plans that were
+# written before the option existed. The names are those of aisim.fpm_contract, which onboarding reads as well (a
+# test compares them); they stand here again because this module loads without the package. Which of the two a new
+# campaign takes is decided there alone (``default_vllm_producer``).
+VLLM_PRODUCER_AISIM = "aisim"
+VLLM_PRODUCER_DYNAMO = "dynamo"
+VLLM_PRODUCERS = (VLLM_PRODUCER_AISIM, VLLM_PRODUCER_DYNAMO)
+VLLM_PRODUCER_OPTION = "--fpm-vllm-producer"
+# How a text names each producer to the operator who has to choose it.
+USE_AISIM_PRODUCER = f"{VLLM_PRODUCER_OPTION} {VLLM_PRODUCER_AISIM}"
+USE_DYNAMO_PRODUCER = f"{VLLM_PRODUCER_OPTION} {VLLM_PRODUCER_DYNAMO}"
+# What the Dynamo producer needs. Every text that sends its reader to it says so: the producer starts Dynamo's
+# vLLM worker with --benchmark-mode, so an image whose worker has no such flag runs no cell of it.
+DYNAMO_PRODUCER_IMAGE = "a Dynamo vLLM runtime image whose worker has --benchmark-mode"
+DYNAMO_PRODUCER_NEEDS = f"{USE_DYNAMO_PRODUCER} needs {DYNAMO_PRODUCER_IMAGE}"
+
+# Who produces the points of a cell. The name is part of every cell id and of the plan hash, so two producers of
+# one configuration never share a cell. A plan of SGLang and of TRT-LLM holds the first one: there it names no
+# producer, and nothing reads it (selfbench_registry.py ``producer_backend``).
+POINT_SOURCE_DYNAMO = "dynamo_native_self_benchmark"
+POINT_SOURCE_AISIM_VLLM = "aisim_vllm_self_benchmark"
+POINT_SOURCES = (POINT_SOURCE_DYNAMO, POINT_SOURCE_AISIM_VLLM)
+
+# The clock of a plan of AISim's vLLM producer, by the words of runtime/vllmbench_timing.py (a test compares the
+# two lists). One plan publishes on one clock, so a plan freezes one of the last two
+# (``FPMCollectionOptions.resolve_timing_source``).
+TIMING_SOURCE_AUTO = "auto"
+TIMING_SOURCE_CUDA_EVENT = "cuda-event"
+TIMING_SOURCE_HOST = "host"
+TIMING_SOURCES = (TIMING_SOURCE_AUTO, TIMING_SOURCE_CUDA_EVENT, TIMING_SOURCE_HOST)
+TIMING_SOURCE_OPTION = "--fpm-timing-source"
+
+
+def default_vllm_producer() -> str:
+    """The producer of a new vLLM campaign whose command names none, read when it is asked for."""
+    from aisim import fpm_contract
+
+    return fpm_contract.FPM_DEFAULT_VLLM_PRODUCER
+
+
+def derived_timing_source(vllm_version: str | None) -> str:
+    """The clock of a plan that names none, from the observed vLLM version of its image.
+
+    ``cuda-event`` for a release with vLLM's GPU iteration timing (0.35.0 and later), where a cell that cannot be
+    timed on the GPU fails instead of falling back, and ``host`` for every other version.
+    """
+    from .runtime import vllmbench_timing
+
+    return TIMING_SOURCE_CUDA_EVENT if vllmbench_timing.supports_gpu_timing(vllm_version) else TIMING_SOURCE_HOST
+
+
+def _checkpoint_path(checkpoint_dir: str | Path, smoke: bool) -> Path:
+    return Path(checkpoint_dir).expanduser() / ("fpm_forward_smoke.json" if smoke else "fpm_forward.json")
+
+
+def _archived_plan_options(
+    checkpoint_path: Path, artifact_root: str | Path | None, *, smoke: bool, wanted: str
+) -> dict[str, Any]:
+    """The options of the plan a checkpoint was written for.
+
+    Raises for an archived plan that is not there, does not verify or carries another hash than the checkpoint.
+    ``wanted`` says what the caller reads in the options, for the text of the error.
+    """
+    from .runtime_memory import validate_saved_plan
+
+    if not artifact_root:
+        raise ValueError(f"{wanted} requires the artifact root of the campaign")
+    digest = json.loads(checkpoint_path.read_text()).get("plan_sha256")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise ValueError(f"{wanted} requires a valid archived checkpoint plan hash")
+    campaign = Path(artifact_root).expanduser() / digest[:16]
+    if smoke:
+        campaign /= "smoke"
+    saved = json.loads((campaign / "collection-plan.json").read_text())
+    validate_saved_plan(saved)
+    if saved["sha256"] != digest:
+        raise ValueError(f"archived {wanted} does not match the checkpoint")
+    return saved["options"]
+
+
+def resolve_vllm_producer(
+    requested: str | None,
+    *,
+    resume: bool = False,
+    checkpoint_dir: str | Path | None = None,
+    artifact_root: str | Path | None = None,
+    smoke: bool = False,
+) -> str:
+    """The producer of a vLLM plan: the one that is asked for, else the one of the campaign that is resumed.
+
+    A campaign keeps its producer on resume. Its archived plan names it; a plan without the key was written
+    before the option existed, or for Dynamo's worker since, and is a Dynamo-producer plan either way. Only a
+    plan with no campaign to resume takes the default.
+
+    A checkpoint whose archived plan cannot be read does not say who produced its campaign. The default is then
+    planned, with a warning that says so: the runner refuses the checkpoint when the plan is not the one it was
+    written for (runner.py ``_load_checkpoint``), and the option names the producer of such a campaign.
+    """
+    if requested is not None:
+        return requested
+    if resume and checkpoint_dir and _checkpoint_path(checkpoint_dir, smoke).exists():
+        try:
+            return _archived_plan_options(
+                _checkpoint_path(checkpoint_dir, smoke), artifact_root, smoke=smoke, wanted="vLLM producer"
+            ).get("vllm_producer", VLLM_PRODUCER_DYNAMO)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            logger.warning(
+                "--resume: the plan archived for the checkpoint %s cannot be read under the artifact root %s, or "
+                "does not verify, so the vLLM producer of its campaign is unknown. Planning for the default "
+                "producer %r; give %s to name the producer of the campaign.",
+                _checkpoint_path(checkpoint_dir, smoke),
+                artifact_root,
+                default_vllm_producer(),
+                VLLM_PRODUCER_OPTION,
+            )
+    return default_vllm_producer()
 
 
 def resolve_slurm_cpu_policy(
@@ -47,24 +173,9 @@ def resolve_slurm_cpu_policy(
     rejects new workers for it, while compatible post-processing remains usable.
     """
     if (cpus_per_task is None or cpu_bind is None) and resume and checkpoint_dir and artifact_root:
-        checkpoint_path = Path(checkpoint_dir).expanduser() / (
-            "fpm_forward_smoke.json" if smoke else "fpm_forward.json"
-        )
+        checkpoint_path = _checkpoint_path(checkpoint_dir, smoke)
         if checkpoint_path.exists():
-            from .runtime_memory import validate_saved_plan
-
-            checkpoint = json.loads(checkpoint_path.read_text())
-            digest = checkpoint.get("plan_sha256")
-            if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-                raise ValueError("Slurm CPU policy requires a valid archived checkpoint plan hash")
-            campaign = Path(artifact_root).expanduser() / digest[:16]
-            if smoke:
-                campaign /= "smoke"
-            saved = json.loads((campaign / "collection-plan.json").read_text())
-            validate_saved_plan(saved)
-            if saved["sha256"] != digest:
-                raise ValueError("archived Slurm CPU policy does not match the checkpoint")
-            options = saved["options"]
+            options = _archived_plan_options(checkpoint_path, artifact_root, smoke=smoke, wanted="Slurm CPU policy")
             return (
                 options.get("slurm_cpus_per_task") if cpus_per_task is None else cpus_per_task,
                 options.get("slurm_cpu_bind") if cpu_bind is None else cpu_bind,
@@ -796,6 +907,16 @@ class FPMCollectionOptions:
     # backend of the self-benchmark registry whose plans measure power only
     # when asked, the option must be given (from_args).
     measure_power: bool = False
+    # The producer of a vLLM cell (VLLM_PRODUCERS). The default preserves legacy saved-plan identity: a plan
+    # without the key is a Dynamo-producer plan. A fresh CLI plan of the vLLM backend takes the producer of
+    # ``resolve_vllm_producer`` (from_args). A plan of another backend keeps the default, which then says
+    # nothing.
+    vllm_producer: str = VLLM_PRODUCER_DYNAMO
+    # The clock of an AISim-producer plan (TIMING_SOURCES). None and "auto" on the command line mean "derive it";
+    # the planner freezes one of the two clocks here (``resolve_timing_source``), so a saved plan always names its
+    # clock. None for every other plan: Dynamo's worker times on the host clock, and a backend with one producer
+    # says itself which clock its cells have.
+    timing_source: str | None = None
     benchmark_points_json: str | None = None
     benchmark_points_sha256: str | None = None
     # Names the generator of a list that the planner froze. None for a user point file, which keeps its meaning.
@@ -829,10 +950,50 @@ class FPMCollectionOptions:
             return self
         return replace(self, enforce_eager=True)
 
+    @property
+    def aisim_vllm_producer(self) -> bool:
+        """Whether a vLLM plan with these options starts AISim's launcher. Says nothing about another backend."""
+        return self.vllm_producer == VLLM_PRODUCER_AISIM
+
+    @property
+    def point_source(self) -> str:
+        """The point source of the cells of a plan with these options, one of ``POINT_SOURCES``."""
+        return POINT_SOURCE_AISIM_VLLM if self.aisim_vllm_producer else POINT_SOURCE_DYNAMO
+
+    def resolve_timing_source(self, vllm_version: str | None) -> FPMCollectionOptions:
+        """These options with the clock that a plan of AISim's vLLM producer freezes, ``cuda-event`` or ``host``.
+
+        ``vllm_version`` is the observed package version of the image; the data label of a plan is no vLLM
+        version and is not asked. A clock that the command names is held against it: the pod would refuse the
+        GPU clock on a release without GPU iteration timing by the same rule (runtime/vllmbench_timing.py), for
+        every cell and after each was scheduled. Nothing else of a plan bears on the clock: the conditions under
+        which vLLM of such a release does not time a step are settings that the launcher fixes, and it looks at
+        them in the pod.
+        """
+        if not self.aisim_vllm_producer:
+            return self
+        derived = derived_timing_source(vllm_version)
+        if self.timing_source in (None, TIMING_SOURCE_AUTO):
+            return replace(self, timing_source=derived)
+        if self.timing_source == TIMING_SOURCE_CUDA_EVENT and derived != TIMING_SOURCE_CUDA_EVENT:
+            from .runtime import vllmbench_timing
+
+            first = ".".join(map(str, vllmbench_timing.MIN_GPU_TIMING_VERSION))
+            raise ValueError(
+                f"{TIMING_SOURCE_OPTION} {TIMING_SOURCE_CUDA_EVENT} is not supported on vLLM {vllm_version}: vLLM's "
+                f"GPU iteration timing starts with release {first}, so every cell of the plan would fail in its pod; "
+                f"leave {TIMING_SOURCE_OPTION} out, or give {TIMING_SOURCE_OPTION} {TIMING_SOURCE_HOST}"
+            )
+        return self
+
     def resolve_prefill_content(
         self, *, backend: str, is_moe: bool, generator_overrides: dict[str, Any]
     ) -> FPMCollectionOptions:
-        if backend != "vllm" or not is_moe:
+        from .selfbench_registry import producer_backend
+
+        # The default is a variable of Dynamo's vLLM worker. A cell that runs from a request has the content of
+        # its prompts in the request.
+        if backend != "vllm" or not is_moe or producer_backend(backend, self.point_source) is not None:
             return self
         k8s = generator_overrides.get("K8sConfig", {})
         extra_env = k8s.get("extra_env") or []
@@ -846,6 +1007,16 @@ class FPMCollectionOptions:
         collection_phases(self.worker_type)
         if self.default_prefill_content not in (None, TEXT_PREFILL_CONTENT):
             raise ValueError(f"unsupported default prefill content {self.default_prefill_content!r}")
+        if self.vllm_producer not in VLLM_PRODUCERS:
+            raise ValueError(f"{VLLM_PRODUCER_OPTION} must be one of {', '.join(VLLM_PRODUCERS)}")
+        if self.timing_source is not None:
+            if self.timing_source not in TIMING_SOURCES:
+                raise ValueError(f"{TIMING_SOURCE_OPTION} must be one of {', '.join(TIMING_SOURCES)}")
+            if not self.aisim_vllm_producer:
+                raise ValueError(
+                    f"{TIMING_SOURCE_OPTION} selects the clock of AISim's vLLM producer and requires "
+                    f"{USE_AISIM_PRODUCER}; Dynamo's vLLM worker times on the host clock"
+                )
         graph_fields = (self.cudagraph_mode, self.cudagraph_capture_sizes, self.max_cudagraph_capture_size)
         if any(value is not None for value in graph_fields) and self.worker_type is None:
             raise ValueError("CUDA graph settings require an explicit --fpm-worker-type")
@@ -1154,13 +1325,39 @@ class FPMCollectionOptions:
             if getattr(args, "smoke", False):
                 raise ValueError("--fpm-benchmark-points-file cannot be combined with --smoke")
             points_json, points_sha256 = _freeze_benchmark_points(points_path)
+        # The producer comes first: it says which backend of the self-benchmark registry the plan has, if any.
+        backend = getattr(args, "backend", None)
+        vllm_producer = getattr(args, "fpm_vllm_producer", None)
+        timing_source = getattr(args, "fpm_timing_source", None)
+        if backend not in (None, "vllm"):
+            # A plan of another backend keeps the defaults of the two fields, so its saved form does not change.
+            for option, given in ((VLLM_PRODUCER_OPTION, vllm_producer), (TIMING_SOURCE_OPTION, timing_source)):
+                if given is not None:
+                    raise ValueError(
+                        f"{option} is an option of the vLLM backend and is not supported with --backend {backend}"
+                    )
+            vllm_producer = VLLM_PRODUCER_DYNAMO
+        elif backend is None and vllm_producer is None:
+            # Options that are built without a backend name no producer and keep the defaults of the fields.
+            vllm_producer = VLLM_PRODUCER_DYNAMO
+        else:
+            vllm_producer = resolve_vllm_producer(
+                vllm_producer,
+                resume=bool(getattr(args, "resume", False)),
+                checkpoint_dir=getattr(args, "checkpoint_dir", None),
+                artifact_root=getattr(args, "fpm_artifact_root", None) or "fpm_forward_artifacts",
+                smoke=bool(getattr(args, "smoke", False)),
+            )
+
         measure_power = getattr(args, "fpm_measure_power", None)
         # On unless it is switched off, except for a backend of the self-benchmark registry whose plans measure
         # power only when asked (selfbench_api.py, ``Backend.power_by_default``). The backend decides which of
         # its plans may ask when the plan is made (``check_plan_inputs``, ``check_plan``).
-        from .selfbench_registry import selfbench_backend
+        from .selfbench_registry import producer_backend
 
-        selfbench = selfbench_backend(getattr(args, "backend", None))
+        selfbench = producer_backend(
+            backend, POINT_SOURCE_AISIM_VLLM if vllm_producer == VLLM_PRODUCER_AISIM else POINT_SOURCE_DYNAMO
+        )
         if selfbench is not None and not selfbench.power_by_default:
             measure_power = measure_power is True
         else:
@@ -1219,6 +1416,8 @@ class FPMCollectionOptions:
                 decoder_replay=bool(getattr(args, "fpm_decoder_replay", False)),
                 enforce_eager=enforce_eager,
                 measure_power=measure_power,
+                vllm_producer=vllm_producer,
+                timing_source=timing_source,
                 executor=executor,
                 slurm_container_image=image,
                 slurm_container_mounts=mounts,
@@ -1265,9 +1464,15 @@ class FPMCollectionOptions:
             "max_decode_batch_size": self.max_decode_batch_size,
             "warmup_repeats": 0,
             "measurement_repeats": FPM_MEASUREMENT_REPEATS,
-            "point_source": "dynamo_native_self_benchmark",
+            "point_source": self.point_source,
             "prefill_sampling": self.prefill_sampling.to_dict(),
         }
+        # The saved form of a plan of Dynamo's worker and of a plan of another backend holds neither key, as
+        # before the producer option existed.
+        if self.aisim_vllm_producer:
+            result["vllm_producer"] = self.vllm_producer
+            if self.timing_source is not None:
+                result["timing_source"] = self.timing_source
         # Preserve the existing frozen-plan representation when the new shared
         # runtime limits are absent.
         if self.worker_type is not None:
@@ -1373,7 +1578,34 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Freeze eager execution in the plan. vLLM uses worker --enforce-eager to disable CUDA graphs "
-            "and torch.compile. SGLang uses --disable-cuda-graph for opt-in power collection."
+            "and torch.compile. SGLang uses --disable-cuda-graph for opt-in power collection. "
+            f"vLLM: DeepSeek-V4.1 only, with {USE_DYNAMO_PRODUCER}."
+        ),
+    )
+    # collect.py builds this parser for an operator collection as well, in images without the aisim package. So the
+    # text holds the word of the default and does not ask ``default_vllm_producer`` (a test compares the two).
+    group.add_argument(
+        VLLM_PRODUCER_OPTION,
+        choices=VLLM_PRODUCERS,
+        default=None,
+        help=(
+            "Producer of a vLLM cell, included in the frozen plan. aisim starts AISim's own launcher in a stock vLLM "
+            "image, without a Dynamo worker and without etcd; it needs --fpm-runtime-backend-version, measures no "
+            f"power and runs no instrumentation bundle. dynamo starts Dynamo's vLLM worker, needs "
+            f"{DYNAMO_PRODUCER_IMAGE}, and is the producer for power, runtime instrumentation, the GLM-5.3-Flash and "
+            "DeepSeek-V4.1 adapters, Kimi K3.1 and a cell of several nodes. "
+            f"A new campaign takes {VLLM_PRODUCER_AISIM}; --resume keeps the producer of the campaign it resumes. "
+            "Only for --backend vllm."
+        ),
+    )
+    group.add_argument(
+        TIMING_SOURCE_OPTION,
+        choices=TIMING_SOURCES,
+        default=None,
+        help=(
+            f"Clock of every cell of a {USE_AISIM_PRODUCER} plan. auto, the default, takes it from the vLLM version "
+            "of the image: cuda-event (vLLM's GPU iteration timing, or the cell fails) for 0.35.0 and later, host for "
+            "an older release. The frozen plan holds cuda-event or host: one plan publishes on one clock."
         ),
     )
     group.add_argument(
@@ -1382,21 +1614,26 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Measure each point's GPU power over a separate window after its latency sample (Dynamo "
-            "--benchmark-power-window-s); on by default, included in the frozen plan, never run by --smoke. "
-            "Opt-in with SGLang 0.5.23 for the eager TP2 pilot points."
+            f"--benchmark-power-window-s); on by default with {USE_DYNAMO_PRODUCER}, included in the frozen plan, "
+            f"never run by --smoke. Off with {USE_AISIM_PRODUCER}, whose launcher has no power window: the option is "
+            "refused there, and --no-fpm-measure-power changes nothing. Opt-in with SGLang 0.5.23 for the eager TP2 "
+            "pilot points."
         ),
     )
     group.add_argument(
         "--fpm-benchmark-points-file",
         metavar="PATH",
         default=None,
-        help="Freeze a native Dynamo point manifest into the plan; cannot be combined with --smoke.",
+        help="Freeze a native point manifest into the plan; cannot be combined with --smoke.",
     )
     group.add_argument(
         "--fpm-decoder-replay",
         action="store_true",
         default=None,
-        help="Use true bounded decoder replay; requires verified runtime support.",
+        help=(
+            "Use true bounded decoder replay; requires verified runtime support. "
+            f"vLLM: DeepSeek-V4.1 only, with {USE_DYNAMO_PRODUCER}."
+        ),
     )
     group.add_argument(
         "--fpm-max-model-len",
@@ -1440,12 +1677,18 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument(
         "--fpm-moe-backend",
         default=None,
-        help="Engine MoE backend to pin (e.g. flashinfer_cutlass); default auto lets the engine decide.",
+        help=(
+            "Engine MoE backend to pin (e.g. flashinfer_cutlass); default auto lets the engine decide. "
+            f"For vLLM only with {USE_DYNAMO_PRODUCER}."
+        ),
     )
     group.add_argument(
         "--fpm-attention-backend",
         default=None,
-        help="Engine attention backend to pin; default auto lets the engine decide.",
+        help=(
+            "Engine attention backend to pin; default auto lets the engine decide. "
+            f"vLLM: Kimi K3.1 only, with {USE_DYNAMO_PRODUCER}."
+        ),
     )
     group.add_argument(
         "--fpm-enable-wideep",
@@ -1457,7 +1700,10 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         "--fpm-enable-eplb",
         choices=("true", "false"),
         default=None,
-        help="Expert-parallel load balancing on or off (boolean identity column; defaults to false).",
+        help=(
+            "Expert-parallel load balancing on or off (boolean identity column; defaults to false). "
+            f"For vLLM only with {USE_DYNAMO_PRODUCER}."
+        ),
     )
     group.add_argument(
         "--fpm-weight-quantizations",
@@ -1485,7 +1731,7 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         type=_nonnegative_int,
         default=None,
         help=(
-            "Dynamo scheduler global warmup decode iterations before the point sweep; "
+            "Global warmup decode iterations of the self-benchmark before the point sweep; "
             "does not repeat warmup for each point "
             f"(default: {FPM_WARMUP_ITERATIONS})."
         ),
@@ -1752,7 +1998,10 @@ def add_fpm_generator_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument(
         "--fpm-runtime-backend-version",
         default=None,
-        help="Observed backend package version, separate from the profile's custom data label.",
+        help=(
+            "Observed backend package version, separate from the profile's custom data label; required for SGLang "
+            "and for AISim's vLLM launcher (the default vLLM producer)."
+        ),
     )
     group.add_argument("--namespace", default=None)
     group.add_argument("--model-cache", default=None, metavar="NAME[:MOUNT[:SUBPATH]]")
@@ -1813,6 +2062,8 @@ def reject_fpm_arguments_without_fpm(args: argparse.Namespace) -> None:
         "fpm_decoder_replay",
         "fpm_enforce_eager",
         "fpm_measure_power",
+        "fpm_vllm_producer",
+        "fpm_timing_source",
         "fpm_benchmark_points_file",
         "fpm_executor",
         "fpm_slurm_container_image",

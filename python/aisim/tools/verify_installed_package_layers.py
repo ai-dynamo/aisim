@@ -352,6 +352,9 @@ def _verify_fpm_workflow() -> str:
                     "b200_sxm",
                     "--fpm-max-gpus",
                     "4",
+                    # A plan of AISim's own vLLM launcher, the default producer, names the release of its image.
+                    "--fpm-runtime-backend-version",
+                    "0.35.0",
                     "--plan-only",
                 ],
                 cwd=workdir,

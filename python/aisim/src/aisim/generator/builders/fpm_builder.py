@@ -52,7 +52,6 @@ _NODE_RANK_SENTINEL = "__FPM_NODE_RANK__"
 _FPM_BENCHMARK_MODES = FPM_BENCHMARK_MODES
 # Why a request for one of these backends takes no launch description.
 _NO_DECLARED_LAUNCH = {
-    "vllm": "a vLLM cell is rendered from the worker's argv and takes no launch description",
     "trtllm": (
         "a TRT-LLM worker takes its engine configuration from a YAML file that the worker script writes or a "
         "ConfigMap mounts, and this target keeps neither"

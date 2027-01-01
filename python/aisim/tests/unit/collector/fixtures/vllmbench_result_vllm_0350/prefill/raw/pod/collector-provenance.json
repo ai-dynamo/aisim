@@ -1,0 +1,1 @@
+{"attempt_id": "14b8d523cf6845d582f7f614754da45f", "backend_version": "0.35.0", "cell_id": "fpm-6b6237a2855d7995", "plan_sha256": "e028ca2fbc7dabd41897fe5f0a2131e6a9892204ca22d7a040865472c1476610", "runtime": {"backend": "vllm", "backend_version": "0.35.0"}, "schema_name": "aic_fpm_collector_provenance", "schema_version": 1}

@@ -1,0 +1,95 @@
+{
+  "content": {
+    "dataset": null,
+    "seed": "0",
+    "source": "auto"
+  },
+  "engine": {
+    "environment": {},
+    "graphs": {
+      "decode_batch_sizes": null,
+      "policy": "engine",
+      "prefill_token_sizes": null
+    },
+    "kv_cache_dtype": "bfloat16",
+    "limits": {
+      "context_length": 1024,
+      "max_num_batched_tokens": 256,
+      "max_num_seqs": 16
+    },
+    "memory_fraction": 0.45,
+    "options": {
+      "vllm": {
+        "async_scheduling": false,
+        "observer": "execution"
+      }
+    },
+    "prefix_cache": true
+  },
+  "measurement": {
+    "agreement": {
+      "max_repeats": 0,
+      "tolerance": null
+    },
+    "clock": "gpu",
+    "decode_repeats": null,
+    "gc_policy": "default",
+    "on_point_failure": "stop",
+    "point_timeout_seconds": null,
+    "power_window_seconds": null,
+    "warmup_iterations": 5
+  },
+  "run": {
+    "attempt_id": "14b8d523cf6845d582f7f614754da45f",
+    "cell_id": "fpm-6b6237a2855d7995",
+    "label": "fpm-6b6237a2855d7995-node0",
+    "output_path": "/results/benchmark.json",
+    "plan_sha256": "e028ca2fbc7dabd41897fe5f0a2131e6a9892204ca22d7a040865472c1476610",
+    "stop_grace_seconds": 30,
+    "time_budget_seconds": 11400
+  },
+  "schema": "aisim.selfbench.request",
+  "schema_version": 1,
+  "state": {
+    "decode_context": "auto",
+    "prefill_prefix": "real"
+  },
+  "target": {
+    "backend": "vllm",
+    "backend_version": "0.35.0",
+    "layout": {
+      "cp": 1,
+      "dp": 1,
+      "moe_ep": 1,
+      "moe_tp": 1,
+      "nodes": 1,
+      "pp": 1,
+      "tp": 1
+    },
+    "model": {
+      "has_expert_layers": false,
+      "path": "Qwen/Qwen3-0.6B",
+      "revision": null,
+      "served_name": "Qwen/Qwen3-0.6B"
+    }
+  },
+  "workload": {
+    "imbalanced": false,
+    "phases": [
+      "prefill"
+    ],
+    "points": {
+      "caps": {
+        "decode_batch_size_samples": 128,
+        "decode_context_token_samples": 128,
+        "decode_max_batch_size": null,
+        "prefill_batch_size_samples": 3,
+        "prefill_cached_token_samples": 15,
+        "prefill_new_token_samples": 64
+      },
+      "manifest": "{\"decode\":[{\"batch_size\":1,\"total_kv_read_tokens\":64},{\"batch_size\":2,\"total_kv_read_tokens\":512},{\"batch_size\":8,\"total_kv_read_tokens\":2048}],\"prefill\":[{\"batch_size\":1,\"total_kv_read_tokens\":0,\"total_prefill_tokens\":128},{\"batch_size\":2,\"total_kv_read_tokens\":0,\"total_prefill_tokens\":256},{\"batch_size\":1,\"total_kv_read_tokens\":192,\"total_prefill_tokens\":64}],\"schema_version\":1}",
+      "sha256": "d1592eaf73d85fb55f73adc71af1cea4607b0b8de3d57fb79642c3a6b582a3ca",
+      "source": "manifest"
+    }
+  }
+}

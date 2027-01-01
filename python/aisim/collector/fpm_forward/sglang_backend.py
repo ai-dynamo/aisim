@@ -10,7 +10,8 @@ its plan document, two defaults of planning, the capability table, the two check
 ``planner.build_collection_plan`` runs for an SGLang plan, what the collector's argument list of a cell gives
 the request of that cell (``read_collector_flags``), what the variables of an operator under the names that a
 request replaces are for a plan and what they give a cell (``check_plan_entries`` and ``read_cell_entries``,
-both by the table ``_OPERATOR_ENTRIES``, and both refuse for a key of the command that the pod spec holds),
+both by the table ``_OPERATOR_ENTRIES`` and the rules of ``selfbench_entries``, and both refuse for a key of the
+command that the pod spec holds),
 the launch of a cell from its request (``render``), what the results of a collected cell are held against
 beyond the contract (``validate_evidence``), and how the rows of a cell publish its points
 (``published_measurement``).
@@ -22,8 +23,8 @@ table can say stays code here, with its text.
 
 The SDK, the Generator's launch records (``aisim.fpm_contract``) and the runner are imported inside the
 functions that need them. The first two are installed beside the collector; without them the module loads
-with modules of the collector alone: the package's options module, ``selfbench_api`` and, of ``runtime/``,
-the contract, SGLang's rules and the modules the rules import.
+with modules of the collector alone: the package's options module, ``selfbench_api``, ``selfbench_entries``
+and, of ``runtime/``, the contract, the content module, SGLang's rules and the modules the rules import.
 
 Where the flag names come from
     The launcher takes one flag of its own, ``--request`` with the request file, and hands every word after
@@ -77,21 +78,16 @@ The sizes of a cell with data-parallel ranks (DEP)
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
-import math
-import re
-from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
-from .runtime import selfbench_content, selfbench_contract, sglbench_rules
+from . import selfbench_entries, selfbench_flags
+from .runtime import selfbench_contract, sglbench_rules
 from .selfbench_api import (
     ADAPTERS_WITHOUT_POWER,
-    CHANNEL_COLLECTOR,
-    CHANNEL_EXTRA_ENV,
-    CHANNEL_POD_COMMAND,
-    CHANNEL_POD_SPEC,
     REQUEST_FILENAME,
     EntryReading,
     Infrastructure,
@@ -100,6 +96,7 @@ from .selfbench_api import (
     PointGeneration,
     PublishedMeasurement,
 )
+from .selfbench_entries import Context, Decision, Entry, EntryTable
 
 if TYPE_CHECKING:
     from .capabilities import ModelCapabilityProfile
@@ -295,22 +292,6 @@ def _refuse(refusal: str | None) -> None:
         raise ValueError(refusal)
 
 
-def _differing_keys(found: Any, expected: Mapping[str, Any]) -> list[str]:
-    """The keys in which ``found`` is not the mapping ``expected``, their values compared as JSON text.
-
-    The keys of ``expected`` come first, in its order, and then those that ``found`` alone has. A key that
-    one of the two lacks differs, and what is no mapping differs in every key of ``expected``.
-    """
-    if not isinstance(found, Mapping):
-        return list(expected)
-    differing = [
-        key
-        for key in expected
-        if key not in found or json.dumps(found[key], sort_keys=True) != json.dumps(expected[key], sort_keys=True)
-    ]
-    return differing + sorted(str(key) for key in found if key not in expected)
-
-
 def _restated_limit_differences(engine: Mapping[str, Any]) -> list[str]:
     """The limits that the ``engine`` block of a result states with two values, each as a text with both names.
 
@@ -335,21 +316,6 @@ def _restated_limit_differences(engine: Mapping[str, Any]) -> list[str]:
     return differences
 
 
-def _coordinates(points: Any) -> Counter:
-    """How often each coordinate (batch size, new tokens, cached tokens) is among ``points``.
-
-    ``points`` are the entries of one phase of a points file or the points of a result. A decode entry of a
-    points file names no new tokens, which a decode point of a result has as 0. What is no list of entries
-    counts as no point.
-    """
-    entries = points if isinstance(points, list) else []
-    return Counter(
-        (entry.get("batch_size"), entry.get("total_prefill_tokens", 0), entry.get("total_kv_read_tokens"))
-        for entry in entries
-        if isinstance(entry, dict)
-    )
-
-
 # The switches of the two adapters of Dynamo's vLLM worker that run without a power window, which a plan that
 # measures power refuses (``SglangBackend.check_deployment``).
 _ADAPTERS_WITHOUT_POWER = ADAPTERS_WITHOUT_POWER
@@ -360,22 +326,9 @@ def _refused(reason: str) -> ValueError:
     return ValueError(f"SGLang self-benchmark cell refused: {reason}")
 
 
-def _positive_int(flag: str, value: str) -> int:
-    if not re.fullmatch(r"[0-9]+", value) or int(value) < 1:
-        raise _refused(f"{flag} {value}: a positive integer is required")
-    return int(value)
-
-
-def _whole_number(flag: str, value: str) -> int:
-    if not re.fullmatch(r"[0-9]+", value):
-        raise _refused(f"{flag} {value}: a whole number of at least 0 is required")
-    return int(value)
-
-
-def _phases(flag: str, value: str) -> list[str]:
-    if value not in selfbench_contract.PHASES:
-        raise _refused(f"{flag} {value}: a cell measures prefill or decode")
-    return [value]
+_positive_int = functools.partial(selfbench_flags.positive_int, _refused)
+_whole_number = functools.partial(selfbench_flags.whole_number, _refused)
+_phases = functools.partial(selfbench_flags.phases, _refused)
 
 
 def _context_length(flag: str, value: str) -> int | None:
@@ -390,13 +343,6 @@ def _context_length(flag: str, value: str) -> int | None:
     if value == "-1":
         return None
     return _positive_int(flag, value)
-
-
-def _manifest_source(flag: str, value: str) -> str:
-    # The collector's list holds the points file exactly when the cell measures the points of one (runner.py
-    # ``_cell_generator_overrides``). The value of the flag is where the vLLM worker reads the file in the
-    # pod; the request of an SGLang cell carries the text of the file itself.
-    return selfbench_contract.POINTS_MANIFEST
 
 
 def _collector_timeout(flag: str, value: str) -> None:
@@ -446,7 +392,7 @@ _COLLECTOR_FLAGS: dict[str, _Row] = {
     _MODE_FLAG: _Row(field="workload.phases", value=_phases),
     "--benchmark-warmup-iterations": _Row(field="measurement.warmup_iterations", value=_whole_number),
     "--max-model-len": _Row(field="engine.limits.context_length", value=_context_length),
-    _POINTS_FILE_FLAG: _Row(field="workload.points.source", value=_manifest_source),
+    _POINTS_FILE_FLAG: _Row(field="workload.points.source", value=selfbench_flags.manifest_source),
     # A plan without graphs (--fpm-enforce-eager). The request says it with the word of the plan's options
     # (config.py ``graph_policy_word``), which is the same word, and ``render`` writes SGLang's own switch.
     "--enforce-eager": _Row(
@@ -482,379 +428,45 @@ _COLLECTOR_FLAGS: dict[str, _Row] = {
 # The variables of an operator under the names that a request replaces
 # ---------------------------------------------------------------------------------------------------------------
 
-_CAP_PREFIX = "workload.points.caps."
-_CONTENT_FIELD = "content.source"
-_DATASET_FIELD = "content.dataset"
-# The keys of the text dataset of a request (runtime/selfbench_contract.py ``_DATASET_FIELDS``).
-_DATASET_KEYS = ("uri", "sha256", "cache_dir")
-# What a switch says after the blanks at its ends are dropped, in lower case.
-_TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
-_FALSE_WORDS = frozenset({"0", "false", "no", "off"})
-# What a state switch says, in lower case. The collector takes no other word of either switch when it loads
-# the deployment inputs (config.py ``with_kv_warmup_defaults``).
-_STATE_ON_WORDS = frozenset({"on", "1", "true"})
-# The two content words of an entry and the content of a request that each one is.
-_CONTENT_WORDS = {
-    "random": selfbench_contract.CONTENT_SEEDED_TOKEN_IDS,
-    "sharegpt_chain": selfbench_contract.CONTENT_DATASET_TEXT,
-}
-# The digest of a file as a request holds it (runtime/selfbench_contract.py ``_sha256``).
-_SHA256 = re.compile(r"[0-9a-f]{64}")
-# The one name of the two that ask for unequal requests of a point which decides when both are set.
-_IMBALANCED_NAME = "DYN_FPM_BENCH_COLLECT_IMBALANCED"
 
-_SHELL_REFUSED = "refused"
-_SHELL_NOTICE = "notice"
-# How a setting is given that the environment of the collector must not carry, by the words that end the
-# refusal of such a variable. A cap that a kind of cell takes from an entry has ``_CAP_CARRIER``. The two
-# prefill token caps have ``_CAP_WITHOUT_EFFECT_CARRIER``: no kind of cell takes an entry under either name
-# (``_cap_entry``), so their words send the operator to no entry.
-_NO_SETTING = "an SGLang cell has no such setting"
-_CAP_CARRIER = "the cap is given as an entry of K8sConfig.extra_env under the same name"
-_CAP_WITHOUT_EFFECT_CARRIER = "an entry of K8sConfig.extra_env under the same name has no effect on an SGLang cell"
-_SEED_CARRIER = "the seed is given by --fpm-content-seed or as an entry of K8sConfig.extra_env under the same name"
-_DATASET_CARRIER = (
-    "the dataset of a cell that sends dataset text is given by entries of K8sConfig.extra_env under the same names"
-)
-_LABEL_CARRIER = "the label is given as an entry of K8sConfig.extra_env under the same name"
-
-_TAKEN = "taken"
-_IGNORED_OUTCOME = "ignored"
-_REFUSED_OUTCOME = "refused"
-_DEFERRED_OUTCOME = "deferred"
-
-
-class _Decision(NamedTuple):
-    """What the rule of a row says of one entry of ``K8sConfig.extra_env``."""
-
-    outcome: str
-    # Taken: what the request field of the row holds.
-    value: Any = None
-    # Refused: why, and what the operator does about it. Neither holds the value of the entry.
-    reason: str = ""
-    way: str = ""
-
-
-# The entry has no effect in the cell and stays in the deployment inputs.
-_IGNORED = _Decision(_IGNORED_OUTCOME)
-# The rule needs the value of the entry, and the entry holds none.
-_DEFERRED = _Decision(_DEFERRED_OUTCOME)
-
-
-def _taken(value: Any) -> _Decision:
-    return _Decision(_TAKEN, value=value)
-
-
-def _entry_refused(reason: str, way: str = "Remove it") -> _Decision:
-    return _Decision(_REFUSED_OUTCOME, reason=reason, way=way)
-
-
-class _Kind(NamedTuple):
-    """The kind of a cell, as far as the rule of an entry depends on it."""
-
-    # The one phase of the cell.
-    phase: str
-    # The caps that the collector's argument list of the cell sets, by request field.
-    collector_caps: frozenset[str]
-    # Whether the cell measures the points of a points file.
-    points_from_file: bool
-    # Whether the model has expert layers, by SGLang's rule (``SglangBackend.request_facts``).
-    expert_layers: bool
-
-
-class _Context(NamedTuple):
-    """What the rule of a row reads beside the entry."""
-
-    kind: _Kind
-    # The content of the prompts of the cell as far as an option of the plan or the content entry says it:
-    # a content of a request, ``auto`` where neither says one, None where it is not known because the content
-    # entry holds no value or is refused.
-    content: str | None
-    # The names of the entries of ``K8sConfig.extra_env``.
-    extra_env: frozenset[str]
-
-
-@dataclasses.dataclass(frozen=True)
-class _Entry:
-    """What a variable under one retired name is for an SGLang cell (``_OPERATOR_ENTRIES``)."""
-
-    # Decides an entry of ``K8sConfig.extra_env`` under the name: from the name, this row, the value of the
-    # entry (None where it holds none) and the context of the cell.
-    rule: Callable[[str, _Entry, str | None, _Context], _Decision]
-    # The request field that a taken value is written to. None: no value of the name reaches a request.
-    field: str | None = None
-    # The name in the environment of the collector, which a cell on Slurm inherits: refused, or without an
-    # effect and named in a notice.
-    shell: str = _SHELL_NOTICE
-    # The words that end the refusal of the name in the environment of the collector.
-    carrier: str = _NO_SETTING
-    # A cap: the smallest value the grid takes (runtime/sglbench_grid.py ``SampleCaps``), and the phase whose
-    # grid it bounds.
-    minimum: int | None = None
-    phase: str | None = None
-    # A granularity name: the cap of ``workload.points.caps`` that bounds the same axis.
-    cap: str | None = None
-    # A switch: why an SGLang cell cannot be run with it switched on.
-    why: str | None = None
-
-
-def _without_effect(_name: str, _row: _Entry, _value: str | None, _context: _Context) -> _Decision:
-    # The request, the collector's argument list or the launcher decides what the name stood for, and nothing
-    # in an SGLang pod reads it.
-    return _IGNORED
-
-
-def _cap_entry(_name: str, row: _Entry, value: str | None, context: _Context) -> _Decision:
-    # A cap that the collector's list sets is the list's: the entry is not read. Every other cap is read as
-    # Python reads an integer and held to the minimum of the grid. It reaches the request where the grid of
-    # the cell uses it, which is a generated grid of the phase of the cap; elsewhere the request holds the
-    # default of the cap.
-    kind = context.kind
-    if row.field in kind.collector_caps:
-        return _IGNORED
-    if value is None:
-        return _DEFERRED
-    way = f"Give a whole number of at least {row.minimum}, or remove it"
-    try:
-        number = int(value)
-    except ValueError:
-        return _entry_refused("its value is not an integer", way)
-    if number < row.minimum:
-        record_field = sglbench_rules.CAP_FIELDS[row.field.removeprefix(_CAP_PREFIX)]
-        return _entry_refused(f"sample caps: {record_field} must be >= {row.minimum}", way)
-    if kind.points_from_file or row.phase != kind.phase:
-        return _IGNORED
-    return _taken(number)
-
-
-def _granularity_entry(_name: str, row: _Entry, _value: str | None, _context: _Context) -> _Decision:
-    return _entry_refused(
-        f"it is not supported: an SGLang cell is given the number of samples of an axis ({row.cap}) and not its step"
-    )
-
-
-def _switch_entry(_name: str, row: _Entry, value: str | None, _context: _Context) -> _Decision:
-    # Only a word that switches it on asks for something; every other value, the empty one too, is off.
-    if value is None:
-        return _DEFERRED
-    if value.strip().lower() in _TRUE_WORDS:
-        return _entry_refused(f"it is not supported: {row.why}", "Remove it, or set it to 0")
-    return _IGNORED
-
-
-def _imbalanced_entry(name: str, row: _Entry, value: str | None, context: _Context) -> _Decision:
-    # Beside an entry of the other name for unequal requests, that entry decides and this one is not read.
-    if _IMBALANCED_NAME in context.extra_env:
-        return _IGNORED
-    return _switch_entry(name, row, value, context)
-
-
-def _boolean_entry(_name: str, row: _Entry, value: str | None, _context: _Context) -> _Decision:
-    if value is None:
-        return _DEFERRED
-    word = value.strip().lower()
-    if word in _TRUE_WORDS:
-        return _entry_refused(f"it is not supported: {row.why}", "Remove it, or set it to 0")
-    if word in _FALSE_WORDS:
-        return _IGNORED
-    return _entry_refused(
-        "its value is not a boolean (1, true, yes, on, 0, false, no, off)", "Remove it, or set it to 0"
-    )
-
-
-def _result_file_entry(name: str, _row: _Entry, _value: str | None, _context: _Context) -> _Decision:
-    # The words of the collector for a cell of every backend (runner.py ``_cell_generator_overrides``).
-    return _entry_refused(
-        f"conflicting FPM environment value for {name}", "Remove it; the collector names the result file of a cell"
-    )
-
-
-def _power_window_entry(_name: str, _row: _Entry, _value: str | None, _context: _Context) -> _Decision:
-    # The words of the collector for a cell of every backend (runner.py ``_cell_generator_overrides``).
-    return _entry_refused(
-        "the power window must be supplied through --fpm-measure-power",
-        "Remove it; --fpm-measure-power of the plan decides whether a cell measures power",
-    )
-
-
-def _seed_entry(name: str, _row: _Entry, value: str | None, _context: _Context) -> _Decision:
-    # The seed is text and is taken as it is given. A request holds no empty seed and no text without a UTF-8
-    # form. Every other seed is held to the collector's check of that control, whose words the second refusal
-    # has (config.py ``validate_collection_control``): the collector takes no control character in the seed of
-    # any backend.
-    if value is None:
-        return _DEFERRED
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        encodable = False
-    else:
-        encodable = True
-    if not value or not encodable:
-        return _entry_refused("the seed must be a non-empty UTF-8 string", "Give a seed, or remove it for the seed 0")
-    from .config import validate_collection_control
-
-    try:
-        validate_collection_control(name, value)
-    except ValueError as error:
-        return _entry_refused(str(error), "Give a seed without a control character")
-    return _taken(value)
-
-
-def _content_entry(_name: str, _row: _Entry, value: str | None, context: _Context) -> _Decision:
-    # The two words are read exactly as they are written. The row of the capability table on seeded token ids
-    # refuses that content for a model with expert layers (runtime/sglbench_rules.py ``CAPABILITIES``).
-    if value is None:
-        return _DEFERRED
-    if not value:
-        return _IGNORED
-    source = _CONTENT_WORDS.get(value)
-    if source is None:
-        return _entry_refused(
-            "the launcher does not support its value (accepted: " + ", ".join(_CONTENT_WORDS) + ")",
-            "Give one of the two words, or --fpm-content",
-        )
-    if source == selfbench_contract.CONTENT_SEEDED_TOKEN_IDS and context.kind.expert_layers:
-        return _entry_refused(
+def _content_entry(name: str, row: Entry, value: str | None, context: Context) -> Decision:
+    # The row of the capability table on seeded token ids refuses that content for a model with expert layers
+    # (runtime/sglbench_rules.py ``CAPABILITIES``).
+    decision = selfbench_entries.content_entry(name, row, value, context)
+    if decision.value == selfbench_contract.CONTENT_SEEDED_TOKEN_IDS and context.kind.expert_layers:
+        return selfbench_entries.refused(
             "the launcher does not support seeded token ids for a model with expert layers, whose cells send "
             "dataset text"
         )
-    return _taken(source)
+    return decision
 
 
-def _pool_tag_entry(_name: str, _row: _Entry, value: str | None, _context: _Context) -> _Decision:
-    if value is None:
-        return _DEFERRED
-    return _entry_refused("it is not supported") if value else _IGNORED
-
-
-def _unsupported_entry(_name: str, _row: _Entry, _value: str | None, _context: _Context) -> _Decision:
-    return _entry_refused("it is not supported")
-
-
-def _state_entry(_name: str, _row: _Entry, value: str | None, _context: _Context) -> _Decision:
+def _state_row(field: str) -> Entry:
     # A word that switches real cached state on asks for what the request calls real. Every other word is
     # refused: the launcher stages no other state (the rows of ``state`` in ``sglbench_rules.CAPABILITIES``).
-    if value is None:
-        return _DEFERRED
-    if value.lower() in _STATE_ON_WORDS:
-        return _taken(selfbench_contract.STATE_REAL)
-    return _entry_refused(
-        "the launcher stages real cached state only (accepted: on, 1, true)", "Remove it, or set it to on"
+    #
+    # An entry that switches real state on is not taken beside ``--fpm-state auto``: the option leaves the state
+    # to the run, the entry asks for the state this run stages, and the request keeps the word of the option.
+    # The archive of a campaign holds such an entry for each switch whether or not one was written (config.py
+    # ``with_kv_warmup_defaults``), so a launch from the archive could not hold it against the option.
+    return Entry(
+        selfbench_entries.state_entry,
+        field=field,
+        words=dict.fromkeys(selfbench_entries.STATE_ON_WORDS, selfbench_contract.STATE_REAL),
+        why="the launcher stages real cached state only (accepted: on, 1, true)",
+        way="Remove it, or set it to on",
+        gives_way=lambda _value, option: option == selfbench_contract.AUTO,
     )
 
 
-def _dataset_value(value: str | None, context: _Context) -> _Decision | None:
-    """What holds for each of the three dataset names before its value is read; None for a value to read.
-
-    Only a cell that sends dataset text reads the dataset: one whose content is dataset text, or whose content
-    is left to the backend and whose model has expert layers. In every other cell the entry has no effect and
-    its value is not looked at. An empty value sets nothing. A value that holds a NUL character is refused:
-    the pod could not open a path with one, and no variable could carry it.
-    """
+def _sends_text(context: Context) -> bool | None:
+    # A cell sends dataset text when its content is dataset text, or when its content is left to the backend and
+    # its model has expert layers.
     if context.content is None:
-        return _DEFERRED
-    sends_text = context.content == selfbench_contract.CONTENT_DATASET_TEXT or (
+        return None
+    return context.content == selfbench_contract.CONTENT_DATASET_TEXT or (
         context.content == selfbench_contract.AUTO and context.kind.expert_layers
     )
-    if not sends_text:
-        return _IGNORED
-    if value is None:
-        return _DEFERRED
-    if not value:
-        return _IGNORED
-    if "\x00" in value:
-        return _entry_refused("its value holds a NUL character", "Give the value without it")
-    return None
-
-
-def _dataset_address_entry(_name: str, _row: _Entry, value: str | None, context: _Context) -> _Decision:
-    # The address is taken as it is given, and the request of every cell holds it in clear. So it is refused
-    # in the forms that could carry a secret (runtime/selfbench_content.py ``dataset_address_secret``, which
-    # says what they are; the launch in the pod holds its request to the same rule).
-    decided = _dataset_value(value, context)
-    if decided is not None:
-        return decided
-    form = selfbench_content.dataset_address_secret(value)
-    way = "Put the file into the pod and give its path, or put it into the cache folder under its own name and "
-    if form == selfbench_content.ADDRESS_AFTER_WHITE_SPACE:
-        return _entry_refused(
-            "the address of the dataset starts with white space, behind which an address with a scheme would be "
-            "read as a path",
-            "Give the value without the white space in front of it",
-        )
-    if form == selfbench_content.ADDRESS_WITH_QUERY:
-        return _entry_refused(
-            "the address of the dataset carries a query string, which the request of every cell would hold in clear",
-            way + "give the address without the query string",
-        )
-    if form == selfbench_content.ADDRESS_WITH_USER:
-        return _entry_refused(
-            "the address of the dataset carries user information before the host, which the request of every "
-            "cell would hold in clear",
-            way + "give the address without the user information",
-        )
-    return _taken(value)
-
-
-def _dataset_digest_entry(_name: str, _row: _Entry, value: str | None, context: _Context) -> _Decision:
-    decided = _dataset_value(value, context)
-    if decided is not None:
-        return decided
-    if _SHA256.fullmatch(value) is None:
-        return _entry_refused(
-            "its value is not a SHA-256 as a request holds it: 64 hexadecimal digits in lower case",
-            "Give the digest in that form, or remove it",
-        )
-    return _taken(value)
-
-
-def _dataset_folder_entry(_name: str, _row: _Entry, value: str | None, context: _Context) -> _Decision:
-    return _dataset_value(value, context) or _taken(value)
-
-
-def _label_entry(_name: str, _row: _Entry, value: str | None, _context: _Context) -> _Decision:
-    if value is None:
-        return _DEFERRED
-    if not value:
-        return _entry_refused("its value is empty", "Give a label, or remove it")
-    return _taken(value)
-
-
-def _port_entry(name: str, _row: _Entry, value: str | None, _context: _Context) -> _Decision:
-    # The port of the metrics endpoint is a public control of the collector, which the gate exports for a cell
-    # of every backend (selfbench_host.py ``_write_runtime_environment``). Nothing of an SGLang cell reads it.
-    # A value that the entry holds is held to the collector's check of that control, whose words the refusal
-    # has (config.py ``validate_collection_control``): the collector starts no cell of any backend with
-    # another port. A reference holds no value here, and the same check meets its variable when the collector
-    # reads it for a cell (config.py ``resolve_archived_generator_overrides``).
-    if value is not None:
-        from .config import validate_collection_control
-
-        try:
-            validate_collection_control(name, value)
-        except ValueError as error:
-            return _entry_refused(str(error), "Give a port from 1 through 65535, or remove it")
-    return _IGNORED
-
-
-def _cap_row(name: str, minimum: int, phase: str, *, carrier: str = _CAP_CARRIER) -> _Entry:
-    return _Entry(
-        _cap_entry,
-        field=_CAP_PREFIX + name,
-        shell=_SHELL_REFUSED,
-        carrier=carrier,
-        minimum=minimum,
-        phase=phase,
-    )
-
-
-def _granularity_row(cap: str) -> _Entry:
-    return _Entry(_granularity_entry, shell=_SHELL_REFUSED, cap=cap)
-
-
-def _dataset_row(rule: Callable[[str, _Entry, str | None, _Context], _Decision], key: str) -> _Entry:
-    return _Entry(rule, field=f"{_DATASET_FIELD}.{key}", shell=_SHELL_REFUSED, carrier=_DATASET_CARRIER)
 
 
 _PREFILL = selfbench_contract.PHASE_PREFILL
@@ -865,70 +477,82 @@ _UNEQUAL_REQUESTS = "every request of a point is the same here"
 # (``selfbench_contract.RETIRED_ENV_NAMES``; a test holds the keys to that list). The launcher in the pod reads
 # none of the names. A value that an SGLang cell takes goes into the request of the cell, and the entry is
 # taken out of the deployment inputs; an entry without an effect stays there, and the pod records its name
-# (``selfbench_contract.retired_names_set``); every other entry refuses the cell. ``_read_entries`` applies the
-# table.
-_OPERATOR_ENTRIES: dict[str, _Entry] = {
-    "DYN_BENCHMARK_MODE": _Entry(_without_effect),
-    "DYN_BENCHMARK_POINTS_FILE": _Entry(_without_effect),
-    "DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES": _cap_row(
-        "prefill_new_token_samples", 2, _PREFILL, carrier=_CAP_WITHOUT_EFFECT_CARRIER
+# (``selfbench_contract.retired_names_set``); every other entry refuses the cell. ``selfbench_entries.py`` holds
+# the rules and applies the table.
+_OPERATOR_ENTRIES: dict[str, Entry] = {
+    "DYN_BENCHMARK_MODE": Entry(selfbench_entries.without_effect),
+    "DYN_BENCHMARK_POINTS_FILE": Entry(selfbench_entries.without_effect),
+    "DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES": selfbench_entries.cap_row(
+        "prefill_new_token_samples", 2, _PREFILL, carrier=selfbench_entries.CAP_WITHOUT_EFFECT_CARRIER
     ),
-    "DYN_PREFILL_MAX_KV_READ_TOKEN_SAMPLES": _cap_row(
-        "prefill_cached_token_samples", 2, _PREFILL, carrier=_CAP_WITHOUT_EFFECT_CARRIER
+    "DYN_PREFILL_MAX_KV_READ_TOKEN_SAMPLES": selfbench_entries.cap_row(
+        "prefill_cached_token_samples", 2, _PREFILL, carrier=selfbench_entries.CAP_WITHOUT_EFFECT_CARRIER
     ),
-    "DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES": _cap_row("prefill_batch_size_samples", 1, _PREFILL),
-    "DYN_DECODE_MAX_KV_READ_TOKEN_SAMPLES": _cap_row("decode_context_token_samples", 2, _DECODE),
-    "DYN_DECODE_MAX_BATCH_SIZE_SAMPLES": _cap_row("decode_batch_size_samples", 2, _DECODE),
-    "DYN_BENCHMARK_MAX_BATCH_SIZE": _cap_row("decode_max_batch_size", 1, _DECODE),
-    "DYN_BENCHMARK_PREFILL_GRANULARITY": _granularity_row("prefill_new_token_samples"),
-    "DYN_BENCHMARK_PREFILL_KV_READ_GRANULARITY": _granularity_row("prefill_cached_token_samples"),
-    "DYN_BENCHMARK_PREFILL_BATCH_GRANULARITY": _granularity_row("prefill_batch_size_samples"),
-    "DYN_BENCHMARK_DECODE_LENGTH_GRANULARITY": _granularity_row("decode_context_token_samples"),
-    "DYN_BENCHMARK_DECODE_BATCH_GRANULARITY": _granularity_row("decode_batch_size_samples"),
-    "DYN_BENCHMARK_COLLECT_IMBALANCED": _Entry(_imbalanced_entry, shell=_SHELL_REFUSED, why=_UNEQUAL_REQUESTS),
-    _IMBALANCED_NAME: _Entry(_boolean_entry, shell=_SHELL_REFUSED, why=_UNEQUAL_REQUESTS),
-    "DYN_BENCHMARK_RANDOMIZE_KDA_STATE": _Entry(
-        _switch_entry, shell=_SHELL_REFUSED, why="every decode context here is computed by real requests"
+    "DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES": selfbench_entries.cap_row("prefill_batch_size_samples", 1, _PREFILL),
+    "DYN_DECODE_MAX_KV_READ_TOKEN_SAMPLES": selfbench_entries.cap_row("decode_context_token_samples", 2, _DECODE),
+    "DYN_DECODE_MAX_BATCH_SIZE_SAMPLES": selfbench_entries.cap_row("decode_batch_size_samples", 2, _DECODE),
+    "DYN_BENCHMARK_MAX_BATCH_SIZE": selfbench_entries.cap_row("decode_max_batch_size", 1, _DECODE),
+    "DYN_BENCHMARK_PREFILL_GRANULARITY": selfbench_entries.granularity_row("prefill_new_token_samples"),
+    "DYN_BENCHMARK_PREFILL_KV_READ_GRANULARITY": selfbench_entries.granularity_row("prefill_cached_token_samples"),
+    "DYN_BENCHMARK_PREFILL_BATCH_GRANULARITY": selfbench_entries.granularity_row("prefill_batch_size_samples"),
+    "DYN_BENCHMARK_DECODE_LENGTH_GRANULARITY": selfbench_entries.granularity_row("decode_context_token_samples"),
+    "DYN_BENCHMARK_DECODE_BATCH_GRANULARITY": selfbench_entries.granularity_row("decode_batch_size_samples"),
+    "DYN_BENCHMARK_COLLECT_IMBALANCED": Entry(
+        selfbench_entries.imbalanced_entry, shell=selfbench_entries.SHELL_REFUSED, why=_UNEQUAL_REQUESTS
     ),
-    "DYN_BENCHMARK_HYBRID_LIVE_STATE": _Entry(
-        _switch_entry, shell=_SHELL_REFUSED, why="models with a recurrent state are refused"
+    "DYN_FPM_BENCH_COLLECT_IMBALANCED": Entry(
+        selfbench_entries.boolean_entry, shell=selfbench_entries.SHELL_REFUSED, why=_UNEQUAL_REQUESTS
     ),
-    "DYN_BENCHMARK_WARMUP_ITERATIONS": _Entry(_without_effect),
-    "DYN_BENCHMARK_OUTPUT_PATH": _Entry(_without_effect),
-    "DYN_FPM_BENCHMARK_OUTPUT_PATH": _Entry(_result_file_entry),
-    "DYN_BENCHMARK_TIMEOUT": _Entry(_without_effect),
-    "DYN_BENCHMARK_POWER_WINDOW_S": _Entry(_power_window_entry),
-    "DYN_BENCH_CONTENT_SEED": _Entry(_seed_entry, field="content.seed", shell=_SHELL_REFUSED, carrier=_SEED_CARRIER),
-    "DYN_BENCH_PREFILL_CONTENT": _Entry(_content_entry, field=_CONTENT_FIELD),
-    "DYN_BENCH_POOL_TAG": _Entry(_pool_tag_entry, shell=_SHELL_REFUSED),
-    "DYN_BENCH_PREFILL_REAL_SEED": _Entry(_state_entry, field="state.prefill_prefix"),
-    "DYN_BENCH_KV_WARMUP": _Entry(_state_entry, field="state.decode_context"),
-    "DYN_BENCH_KV_WARMUP_DATASET": _dataset_row(_dataset_address_entry, "uri"),
-    "DYN_BENCH_KV_WARMUP_SHA256": _dataset_row(_dataset_digest_entry, "sha256"),
-    "DYN_BENCH_KV_WARMUP_CACHE_DIR": _dataset_row(_dataset_folder_entry, "cache_dir"),
-    "DYN_BENCH_GIANT_KV_REPEATS": _Entry(_unsupported_entry, shell=_SHELL_REFUSED),
-    "DYN_BENCH_GIANT_KV_THRESHOLD": _Entry(_unsupported_entry, shell=_SHELL_REFUSED),
-    "DYN_FPM_GC_POLICY": _Entry(_without_effect),
-    "DYN_FPM_GC_FREEZE_INTERVAL_S": _Entry(_without_effect),
-    "DYN_FPM_WORKER_ID": _Entry(_label_entry, field="run.label", shell=_SHELL_REFUSED, carrier=_LABEL_CARRIER),
-    "DYN_FORWARDPASS_METRIC_PORT": _Entry(_port_entry),
-    "DYN_BENCHMARK_TIMING_SOURCE": _Entry(_without_effect),
+    "DYN_BENCHMARK_RANDOMIZE_KDA_STATE": Entry(
+        selfbench_entries.switch_entry,
+        shell=selfbench_entries.SHELL_REFUSED,
+        why="every decode context here is computed by real requests",
+    ),
+    "DYN_BENCHMARK_HYBRID_LIVE_STATE": Entry(
+        selfbench_entries.switch_entry,
+        shell=selfbench_entries.SHELL_REFUSED,
+        why="models with a recurrent state are refused",
+    ),
+    "DYN_BENCHMARK_WARMUP_ITERATIONS": Entry(selfbench_entries.without_effect),
+    "DYN_BENCHMARK_OUTPUT_PATH": Entry(selfbench_entries.without_effect),
+    "DYN_FPM_BENCHMARK_OUTPUT_PATH": Entry(selfbench_entries.result_file_entry),
+    "DYN_BENCHMARK_TIMEOUT": Entry(selfbench_entries.without_effect),
+    "DYN_BENCHMARK_POWER_WINDOW_S": Entry(selfbench_entries.power_window_entry),
+    "DYN_BENCH_CONTENT_SEED": Entry(
+        selfbench_entries.seed_entry,
+        field="content.seed",
+        shell=selfbench_entries.SHELL_REFUSED,
+        carrier=selfbench_entries.SEED_CARRIER,
+    ),
+    "DYN_BENCH_PREFILL_CONTENT": Entry(_content_entry, field=selfbench_entries.CONTENT_FIELD),
+    "DYN_BENCH_POOL_TAG": Entry(selfbench_entries.pool_tag_entry, shell=selfbench_entries.SHELL_REFUSED),
+    "DYN_BENCH_PREFILL_REAL_SEED": _state_row("state.prefill_prefix"),
+    "DYN_BENCH_KV_WARMUP": _state_row("state.decode_context"),
+    "DYN_BENCH_KV_WARMUP_DATASET": selfbench_entries.dataset_row(selfbench_entries.dataset_address_entry, "uri"),
+    "DYN_BENCH_KV_WARMUP_SHA256": selfbench_entries.dataset_row(selfbench_entries.dataset_digest_entry, "sha256"),
+    "DYN_BENCH_KV_WARMUP_CACHE_DIR": selfbench_entries.dataset_row(selfbench_entries.dataset_folder_entry, "cache_dir"),
+    "DYN_BENCH_GIANT_KV_REPEATS": Entry(selfbench_entries.unsupported_entry, shell=selfbench_entries.SHELL_REFUSED),
+    "DYN_BENCH_GIANT_KV_THRESHOLD": Entry(selfbench_entries.unsupported_entry, shell=selfbench_entries.SHELL_REFUSED),
+    "DYN_FPM_GC_POLICY": Entry(selfbench_entries.without_effect),
+    "DYN_FPM_GC_FREEZE_INTERVAL_S": Entry(selfbench_entries.without_effect),
+    "DYN_FPM_WORKER_ID": Entry(
+        selfbench_entries.label_entry,
+        field="run.label",
+        shell=selfbench_entries.SHELL_REFUSED,
+        carrier=selfbench_entries.LABEL_CARRIER,
+    ),
+    "DYN_FORWARDPASS_METRIC_PORT": Entry(selfbench_entries.port_entry),
+    "DYN_BENCHMARK_TIMING_SOURCE": Entry(selfbench_entries.without_effect),
 }
 
-# The sentence of a key of the command in the pod spec (``CHANNEL_POD_COMMAND``): why the key is refused, and
-# what to do. The command of an SGLang cell is rendered from its request alone (``SglangBackend.render``), so
-# a cell that was rendered with such a key would run the command of the cell without it.
-# The key is refused for being there, whatever its list asks for, so the sentence is the same for every list.
-# It names four of the settings for which such a list can ask for a value that no option of the collector
+# What an operator does about a key of the command in the pod spec (``CHANNEL_POD_COMMAND``), which refuses a cell
+# for being there (selfbench_entries.py ``_COMMAND_REASON``).
+# The text names four of the settings for which such a list can ask for a value that no option of the collector
 # gives, and the collector README says under "SGLang cells" what a cell runs with for each: the name of the
 # file of the resolved arguments (runtime/selfbench_contract.py ``RESOLVED_ARGUMENTS_NAME``), the served name
 # (selfbench_host.py ``request_values``, ``target.model.served_name``), the cap of the new-token axis of a
 # prefill cell (``read_collector_flags``, ``_NEW_TOKEN_CAP_FIELD``) and the points of a points file, which
 # travel in the request (selfbench_host.py ``request_values``, ``workload.points``).
-_COMMAND_REASON = (
-    "the collector writes the whole command of an SGLang cell from the request of the cell, and "
-    "takes no word of it from the pod spec"
-)
 _COMMAND_WAY = (
     "Remove it; a setting of the engine is given by an option of the collector where there is one, the share of "
     "GPU memory by --fpm-gpu-memory-utilization, and a variable of the pod as an entry of K8sConfig.extra_env. "
@@ -937,149 +561,6 @@ _COMMAND_WAY = (
     "a points file at a path of the image or of a volume; a cell runs with what the collector sets for each, "
     'which python/aisim/collector/README.md gives under "SGLang cells"'
 )
-
-
-class _Outcome(NamedTuple):
-    """What ``_read_entries`` found of the entries of one kind of cell."""
-
-    # What the taken entries give a request, by request field.
-    taken: dict[str, Any]
-    # The names of the taken entries.
-    consumed: tuple[str, ...]
-    # The entries without an effect, and those whose rule needs a value that they do not hold.
-    ignored: tuple[OperatorEntry, ...]
-    undecided: tuple[OperatorEntry, ...]
-    # One sentence for each refused entry, in the order they were found, each once.
-    problems: tuple[str, ...]
-
-
-def _problem(channel: str, name: str, reason: str, way: str) -> str:
-    return f"{channel} sets {name}: {reason}. {way}."
-
-
-def _read_entries(entries: Sequence[OperatorEntry], kind: _Kind, option_values: Mapping[str, Any]) -> _Outcome:
-    """Read the variables an operator sets under retired names for a cell of ``kind``, by ``_OPERATOR_ENTRIES``,
-    and the keys of the command that the pod spec holds.
-
-    ``option_values`` is what the options of the plan ask of the request
-    (``FPMCollectionOptions.selfbench_request``). A variable under a name without a row is not read. In this
-    order:
-
-    1. Every entry of the pod spec and every entry of a backend policy is refused by its name, in the order the
-       entries stand in: a variable under a retired name, and a key of the command (``CHANNEL_POD_COMMAND``),
-       whose sentence gives the same reason in the inputs of the campaign and in a backend policy. An SGLang
-       cell takes a setting from ``K8sConfig.extra_env`` of the campaign and from the options alone, and its
-       command from its request.
-    2. A variable of the collector's environment is refused by its name where the row says so, and has no
-       effect otherwise.
-    3. The content of the cell is the option where one is given, else what the content entry says, else the
-       backend's choice.
-    4. Every entry of ``K8sConfig.extra_env`` is decided by the rule of its row: its value is taken for the
-       request field of the row, it has no effect, it is refused, or it is left undecided because the rule
-       needs a value that the entry does not hold.
-    5. A taken value and an option of the plan that set one request field must be equal. An entry that switches
-       real state on is not taken beside ``--fpm-state auto``: the option leaves the state to the run, the entry
-       asks for the state this run stages, and the request keeps the word of the option. The archive of a
-       campaign holds such an entry for each switch whether or not one was written (config.py
-       ``with_kv_warmup_defaults``), so a launch from the archive could not hold it against the option.
-    6. The three dataset names give the one field ``content.dataset``.
-
-    No sentence of ``problems`` holds the value of an entry.
-    """
-    from .config import SELFBENCH_PLAN_FIELDS
-
-    known = [(entry, _OPERATOR_ENTRIES[entry.name]) for entry in entries if entry.name in _OPERATOR_ENTRIES]
-    problems: list[str] = []
-    ignored: list[OperatorEntry] = []
-    undecided: list[OperatorEntry] = []
-    for entry in entries:
-        if entry.channel == CHANNEL_POD_COMMAND:
-            channel = f"{entry.channel} of the backend policy" if entry.policy else entry.channel
-            problems.append(_problem(channel, entry.name, _COMMAND_REASON, _COMMAND_WAY))
-        elif entry.name not in _OPERATOR_ENTRIES:
-            continue
-        elif entry.policy:
-            problems.append(
-                _problem(
-                    f"{entry.channel} of the backend policy",
-                    entry.name,
-                    "the backend policy of a cell sets no variable that the request of the cell replaces",
-                    "Remove it",
-                )
-            )
-        elif entry.channel == CHANNEL_POD_SPEC:
-            problems.append(
-                _problem(
-                    entry.channel,
-                    entry.name,
-                    "an SGLang cell takes no setting from the pod spec",
-                    "Remove it; a setting that an SGLang cell takes is given as an entry of K8sConfig.extra_env or "
-                    "by --fpm-content, --fpm-content-seed or --fpm-state",
-                )
-            )
-    for entry, row in known:
-        if entry.policy or entry.channel != CHANNEL_COLLECTOR:
-            continue
-        if row.shell == _SHELL_REFUSED:
-            problems.append(
-                _problem(
-                    entry.channel,
-                    entry.name,
-                    "a cell on Slurm inherits it, and an SGLang cell reads no such variable",
-                    f"Unset it before the collector is started; {row.carrier}",
-                )
-            )
-        else:
-            ignored.append(entry)
-
-    of_extra_env = [(entry, row) for entry, row in known if not entry.policy and entry.channel == CHANNEL_EXTRA_ENV]
-    names = frozenset(entry.name for entry, _row in of_extra_env)
-    content: str | None = option_values.get(_CONTENT_FIELD, selfbench_contract.AUTO)
-    if _CONTENT_FIELD not in option_values:
-        for entry, row in of_extra_env:
-            if row.field == _CONTENT_FIELD:
-                said = row.rule(entry.name, row, entry.value, _Context(kind, None, names))
-                content = {_TAKEN: said.value, _IGNORED_OUTCOME: selfbench_contract.AUTO}.get(said.outcome)
-    context = _Context(kind, content, names)
-
-    taken: dict[str, tuple[OperatorEntry, Any]] = {}
-    for entry, row in of_extra_env:
-        decision = row.rule(entry.name, row, entry.value, context)
-        if decision.outcome == _TAKEN:
-            if row.rule is _state_entry and option_values.get(row.field) == selfbench_contract.AUTO:
-                continue
-            taken[row.field] = (entry, decision.value)
-        elif decision.outcome == _IGNORED_OUTCOME:
-            ignored.append(entry)
-        elif decision.outcome == _DEFERRED_OUTCOME:
-            undecided.append(entry)
-        else:
-            problems.append(_problem(entry.channel, entry.name, decision.reason, decision.way))
-
-    options = {field: option for _name, field, option in SELFBENCH_PLAN_FIELDS}
-    for field, (entry, value) in taken.items():
-        if field in option_values and option_values[field] != value:
-            problems.append(
-                f"{entry.channel} sets {entry.name}, and {options[field]} gives {field} of the request another "
-                "value. Give the setting once."
-            )
-
-    values = {field: value for field, (_entry, value) in taken.items()}
-    dataset = {key: values.pop(f"{_DATASET_FIELD}.{key}", None) for key in _DATASET_KEYS}
-    if any(value is not None for value in dataset.values()):
-        values[_DATASET_FIELD] = dataset
-    return _Outcome(
-        taken=values,
-        consumed=tuple(entry.name for entry, _value in taken.values()),
-        ignored=tuple(ignored),
-        undecided=tuple(undecided),
-        problems=tuple(dict.fromkeys(problems)),
-    )
-
-
-def _caps(*names: str) -> frozenset[str]:
-    return frozenset(_CAP_PREFIX + name for name in names)
-
 
 # The caps of ``workload.points.caps`` that the collector's argument list of a cell sets, by the phase of the
 # cell, whether the run is a smoke run and whether the cell measures the points of a points file. The list of
@@ -1090,29 +571,23 @@ def _caps(*names: str) -> frozenset[str]:
 # kind. A smoke run takes no points file (config.py ``FPMCollectionOptions.from_args``), so the pair has no
 # key.
 _COLLECTOR_CAPS: dict[tuple[str, bool, bool], frozenset[str]] = {
-    (_PREFILL, False, False): _caps("prefill_new_token_samples", "prefill_cached_token_samples"),
-    (_PREFILL, True, False): _caps(
+    (_PREFILL, False, False): selfbench_entries.caps("prefill_new_token_samples", "prefill_cached_token_samples"),
+    (_PREFILL, True, False): selfbench_entries.caps(
         "prefill_new_token_samples", "prefill_cached_token_samples", "prefill_batch_size_samples"
     ),
-    (_PREFILL, False, True): _caps("prefill_cached_token_samples"),
-    (_DECODE, False, False): _caps(),
-    (_DECODE, True, False): _caps("decode_context_token_samples", "decode_batch_size_samples"),
-    (_DECODE, False, True): _caps(),
+    (_PREFILL, False, True): selfbench_entries.caps("prefill_cached_token_samples"),
+    (_DECODE, False, False): selfbench_entries.caps(),
+    (_DECODE, True, False): selfbench_entries.caps("decode_context_token_samples", "decode_batch_size_samples"),
+    (_DECODE, False, True): selfbench_entries.caps(),
 }
 
-# The line of ``SglangBackend.check_plan_entries`` for the entries of one channel that have no effect: the
-# channel and the names, joined by a comma and a blank. A name that has no effect in the cells of one phase
-# only is followed by the words of that phase.
-_PLAN_NOTICE = (
-    "fpm_forward: no effect on an SGLang cell: {channel} sets {names}. An SGLang cell reads none of them, and the "
-    "result of a cell names each one its pod held."
-)
-_PHASE_WORDS = {_PREFILL: " (in a prefill cell)", _DECODE: " (in a decode cell)"}
-# The line of ``SglangBackend.entries_notice`` for the entries of one channel that have no effect on a cell: the
-# cell, the channel and the names, joined by a comma and a blank.
-_CELL_NOTICE = (
-    "cell {cell_id}: no effect on this cell: {channel} sets {names}. An SGLang cell reads none of them, and its "
-    "result names each one its pod held."
+_ENTRY_TABLE = EntryTable(
+    cell="an SGLang cell",
+    rows=_OPERATOR_ENTRIES,
+    collector_caps=_COLLECTOR_CAPS,
+    cap_names=sglbench_rules.CAP_FIELDS,
+    sends_text=_sends_text,
+    command_way=_COMMAND_WAY,
 )
 
 
@@ -1238,12 +713,12 @@ class SglangBackend:
             if given:
                 raise ValueError(f"{flag} is a vLLM engine setting and is not supported with --backend sglang")
         # Deviation note (power is measured for two points of one layout, and only when asked for).
-        # What differs: a vLLM plan measures the GPU power of each point by default (--fpm-measure-power, Dynamo's
-        # --benchmark-power-window-s). An SGLang plan measures none unless the option is given (``power_by_default``
-        # above), and with the option it must be a plan without graphs and with a points file, of a dense model
-        # on two GPUs at one release (``check_plan`` holds the model, the layout and the release). The launcher
-        # measures the power window of two points of that file and reports the window of every other point
-        # as unavailable, so those rows carry a latency and no power.
+        # What differs: a plan of Dynamo's vLLM worker measures the GPU power of each point by default
+        # (--fpm-measure-power, Dynamo's --benchmark-power-window-s). An SGLang plan measures none unless the option is
+        # given (``power_by_default`` above), and with the option it must be a plan without graphs and with a points
+        # file, of a dense model on two GPUs at one release (``check_plan`` holds the model, the layout and the
+        # release). The launcher measures the power window of two points of that file and reports the window of every
+        # other point as unavailable, so those rows carry a latency and no power.
         # Direction of the error: none in a table. A row carries the power the launcher measured or none.
         # Why refused and not ignored outside that scope: a plan that held measure_power would say its rows
         # carry power when they carry none.
@@ -1474,57 +949,16 @@ class SglangBackend:
         capability: ModelCapabilityProfile,
         smoke: bool,
     ) -> tuple[str, ...]:
-        """Hold the variables an operator sets under retired names to the table of the names, for a whole plan.
-
-        ``entries`` are those variables, each with its channel; a reference to a variable of the caller and a
-        variable of the collector's environment hold no value. A key of the command that the pod spec holds
-        (``CHANNEL_POD_COMMAND``) comes with them and refuses the plan. They are read by ``_read_entries`` once for
-        each kind of cell that the plan can hold: one for each phase of the options, with the caps that the
-        collector's list of such a cell sets (``_COLLECTOR_CAPS``, by ``smoke`` and by whether the options
-        hold a points file) and with SGLang's answer on the expert layers of the model, as
-        ``read_cell_entries`` reads them for one cell. The plan is refused for an entry that any of those
-        kinds refuses, whichever cells a start then runs. An entry whose rule needs a value that it does not
-        hold is neither refused nor named here: its cell decides it.
-
-        Returns one line for each channel with an entry that has no effect in the cells of at least one phase,
-        which names those entries; a name without an effect in one phase only is followed by that phase.
-        Raises ``ValueError`` with one sentence for each refused entry, each once and in the order in which
-        the kinds found them; a sentence names the channel and the name of its entry and never its value.
-        A smoke run with a points file raises the text of the options for that pair.
+        """Hold the variables an operator sets under retired names to the table of the names, for a whole plan
+        (selfbench_entries.py ``check_plan_entries``), with SGLang's answer on the expert layers of the model.
         """
-        points_from_file = options.benchmark_points_json is not None
-        if smoke and points_from_file:
-            raise ValueError("--fpm-benchmark-points-file cannot be combined with --smoke")
-        expert_layers = sglbench_rules.has_expert_layers(capability.model_config.payload)
-        option_values = options.selfbench_request()
-        phases = options.workload_kinds
-        problems: list[str] = []
-        # The phases in whose cells an entry has no effect, by the channel and the name of the entry.
-        without_effect: dict[tuple[str, str], set[str]] = {}
-        for phase in phases:
-            kind = _Kind(
-                phase=phase,
-                collector_caps=_COLLECTOR_CAPS[(phase, smoke, points_from_file)],
-                points_from_file=points_from_file,
-                expert_layers=expert_layers,
-            )
-            outcome = _read_entries(entries, kind, option_values)
-            problems += outcome.problems
-            for entry in outcome.ignored:
-                without_effect.setdefault((entry.channel, entry.name), set()).add(phase)
-        if problems:
-            raise ValueError(" ".join(dict.fromkeys(problems)))
-        # The channels and their names in the order in which the entries were given.
-        named: dict[str, list[str]] = {}
-        for entry in entries:
-            found = without_effect.pop((entry.channel, entry.name), None)
-            if found is None:
-                continue
-            words = ""
-            if len(found) < len(phases):
-                words = "".join(_PHASE_WORDS[phase] for phase in phases if phase in found)
-            named.setdefault(entry.channel, []).append(entry.name + words)
-        return tuple(_PLAN_NOTICE.format(channel=channel, names=", ".join(names)) for channel, names in named.items())
+        return selfbench_entries.check_plan_entries(
+            _ENTRY_TABLE,
+            entries,
+            options=options,
+            smoke=smoke,
+            expert_layers=sglbench_rules.has_expert_layers(capability.model_config.payload),
+        )
 
     def read_collector_flags(self, cli_args: Sequence[str]) -> dict[str, Any]:
         """What the collector's vLLM argument list of a cell gives the request of that cell.
@@ -1532,10 +966,9 @@ class SglangBackend:
         ``cli_args`` is ``params.agg.extra_cli_args`` of the overrides that runner.py
         ``_cell_generator_overrides`` returns for the cell as a vLLM cell: the flags of Dynamo's vLLM worker
         that the collector, and a backend policy of the cell, add to the command the Generator writes. The
-        list is read flag by flag against the closed table ``_COLLECTOR_FLAGS``. A flag may carry its value as
-        the next word or after ``=``. A flag without a row refuses the cell by its name, and so does a flag
-        that is given twice: the parsers that take such a list each read the last one, and this function
-        would have to guess the same.
+        list is read flag by flag against the closed table ``_COLLECTOR_FLAGS`` (selfbench_flags.py
+        ``read_words``): a flag without a row refuses the cell by its name, and so does a flag that is given
+        twice.
 
         Returns request fields by their dotted names, each with the value a request holds:
         ``workload.phases`` (the one phase of the cell) and ``workload.points.source`` always;
@@ -1545,32 +978,17 @@ class SglangBackend:
         holds no cap of the new-token axis gets that cap from its token budget (the note at
         ``_NEW_TOKEN_CAP_FLAG``). Raises ``ValueError`` with the refusal of the cell.
         """
-        tokens = [str(token) for token in cli_args]
-        given: dict[str, str | None] = {}
+        given: set[str] = set()
         values: dict[str, Any] = {}
-        position = 0
-        while position < len(tokens):
-            flag, joined, value = tokens[position].partition("=")
-            position += 1
-            row = _COLLECTOR_FLAGS.get(flag)
-            if row is None:
-                raise _refused(f"the vLLM flag {flag} has no SGLang translation")
-            if flag in given:
-                raise _refused(f"{flag} is given twice")
-            if not row.takes_value:
-                if joined:
-                    raise _refused(f"{flag} takes no value, got {value!r}")
-                given[flag] = None
-                if row.field is not None:
-                    values[row.field] = row.constant
-                continue
-            if not joined:
-                if position == len(tokens) or tokens[position].startswith("--"):
-                    raise _refused(f"{flag} has no value")
-                value = tokens[position]
-                position += 1
-            given[flag] = value
-            held = value if row.value is None else row.value(flag, value)
+        for flag, value in selfbench_flags.read_words(
+            _refused,
+            cli_args,
+            _COLLECTOR_FLAGS,
+            without_row=lambda flag: f"the vLLM flag {flag} has no SGLang translation",
+        ):
+            given.add(flag)
+            row = _COLLECTOR_FLAGS[flag]
+            held = row.constant if value is None else value if row.value is None else row.value(flag, value)
             if row.field is not None:
                 values[row.field] = held
 
@@ -1627,38 +1045,21 @@ class SglangBackend:
         cell: FPMCell,
         collector_fields: Mapping[str, Any],
     ) -> EntryReading:
-        """What the variables an operator sets under retired names give ``cell``, by the table of the names.
-
-        ``entries`` are those variables and the keys of the command that the pod spec holds, each with its
-        channel, and ``collector_fields`` what ``read_collector_flags`` returned for the cell. The kind of the
-        cell is its phase, the caps that the collector's list sets, whether its points come from a points file
-        and whether the model has expert layers (``request_facts``); the entries are read for that kind by
-        ``_read_entries``, which refuses the cell for a key of the command.
-
-        Returns the request fields of the taken entries, the names of those entries, the names of the entries
-        of ``K8sConfig.extra_env`` without an effect in this cell, and the names of those whose rule needs a
-        value that the entry does not hold. Raises ``ValueError`` with the cell and one sentence for each
-        refused entry, which names its channel and its name and never its value.
+        """What the variables an operator sets under retired names give ``cell``, by the table of the names
+        (selfbench_entries.py ``read_cell_entries``), with the expert layers of ``request_facts``.
         """
-        kind = _Kind(
-            phase=cell.workload_kind,
-            collector_caps=frozenset(field for field in collector_fields if field.startswith(_CAP_PREFIX)),
-            points_from_file=collector_fields["workload.points.source"] == selfbench_contract.POINTS_MANIFEST,
+        return selfbench_entries.read_cell_entries(
+            _ENTRY_TABLE,
+            entries,
+            plan=plan,
+            cell=cell,
+            collector_fields=collector_fields,
             expert_layers=self.request_facts(plan, cell)["target.model.has_expert_layers"],
-        )
-        outcome = _read_entries(entries, kind, plan.options.selfbench_request())
-        if outcome.problems:
-            raise ValueError(f"cell {cell.cell_id}: " + " ".join(outcome.problems))
-        return EntryReading(
-            request_values=outcome.taken,
-            consumed=frozenset(outcome.consumed),
-            ignored=frozenset(entry.name for entry in outcome.ignored if entry.channel == CHANNEL_EXTRA_ENV),
-            undecided=frozenset(entry.name for entry in outcome.undecided),
         )
 
     def entries_notice(self, cell: FPMCell, channel: str, names: Sequence[str]) -> str:
         """The line for the entries ``names`` of ``channel`` that have no effect on ``cell``."""
-        return _CELL_NOTICE.format(cell_id=cell.cell_id, channel=channel, names=", ".join(names))
+        return selfbench_entries.cell_notice(_ENTRY_TABLE, cell, channel, names)
 
     def sampling_facts(self, plan: FPMCollectionPlan, cell: FPMCell, *, generated: bool) -> dict[str, str]:
         """What the sampling record of an SGLang cell says beyond its request. Nothing of it depends on the plan.
@@ -1958,22 +1359,15 @@ class SglangBackend:
         - Nothing is held of the power blocks here. The contract validator holds that the step records of
           a result carry a power block exactly when its request asks for a power window, and the host
           combines the blocks of the ranks (selfbench_host.py ``validate_collection``).
-        - ``run.measured_seconds`` of every rank result is the sum over the points, in the order of the rows,
-          of the largest time any rank took for the point, as the pod writes it
-          (runtime/selfbench_artifact.py ``build_rank_result``). The contract validator holds the number only
-          to be at most the elapsed time. The tolerance is that of the same check on a rank artifact outside
-          the registry (native_artifact.py ``validate_native_collection``).
+        - ``run.measured_seconds`` of every rank result is the sum that the pod writes there
+          (``selfbench_host.hold_measured_seconds``).
         - The request of a plan whose model the planner takes for one with expert layers says that the model
           has them. The other direction is not held: ``check_plan`` admits a model that the planner plans as
           a dense one and in which SGLang finds expert layers, and its request says so.
         - The request of a plan that measures power asks for a power window. Every cell of such an SGLang
           plan measures one: the plan has a points file, so it has no smoke start. Without this a request
           file that lost its window would publish the latency of a run without graphs as rows without power.
-        - The points are those of the plan (``native_artifact.plan_points_source``): the generated grid, or
-          the points file by its digest. For a points file the measured coordinates are also counted against
-          those of the frozen file for the phase of the cell. A matching digest alone does not say which
-          points ran, and the order of the rows is that of the run, so the coordinates are counted and not
-          compared in order.
+        - The points are those of the plan (``selfbench_host.hold_points``).
         - The limits record of every rank result (``engine.native.limits``) holds the values that
           ``engine.limits`` and ``engine.graphs`` restate of it (runtime/sglbench_rules.py
           ``RESTATED_LIMITS``). The pod writes both from one record. The fact rules hold the request against
@@ -2004,53 +1398,13 @@ class SglangBackend:
             metric = result["protocol"]["timing"]["metric"]
             if metric != _PUBLISHED_METRIC:
                 raise ValueError(refusal("metric", rank=rank, found=metric, expected=_PUBLISHED_METRIC))
-        summed = 0.0
-        for index in range(len(results[0]["results"])):
-            summed += max(result["results"][index]["fpms"][0][_PUBLISHED_METRIC] for result in results)
-        for rank, result in enumerate(results):
-            measured = result["run"]["measured_seconds"]
-            if not math.isclose(measured, summed, rel_tol=1e-9, abs_tol=1e-12):
-                raise ValueError(refusal("measured_seconds", rank=rank, found=measured, expected=summed))
+        selfbench_host.hold_measured_seconds(results)
 
         if evidence.has_expert_layers is True and not request["target"]["model"]["has_expert_layers"]:
             raise ValueError(refusal("expert_layers", found=request["target"]["model"]["has_expert_layers"]))
         if evidence.measures_power is True and request["measurement"]["power_window_seconds"] is None:
             raise ValueError(refusal("no_power_window"))
-        points = request["workload"]["points"]
-        expected_points = evidence.points
-        if expected_points is not None:
-            if expected_points.source == selfbench_contract.POINTS_MANIFEST:
-                wanted = f"the points file with the digest {expected_points.sha256!r}"
-                matches = points["source"] == selfbench_contract.POINTS_MANIFEST and (
-                    points["sha256"] == expected_points.sha256
-                )
-            else:
-                wanted = "the generated grid"
-                matches = expected_points.source == points["source"] == selfbench_contract.POINTS_GENERATED
-            if not matches:
-                raise ValueError(
-                    refusal(
-                        "points_source",
-                        expected=wanted,
-                        found_source=points["source"],
-                        found_digest=points["sha256"],
-                    )
-                )
-            if expected_points.source == selfbench_contract.POINTS_MANIFEST:
-                frozen = expected_points.manifest
-                if not isinstance(frozen, dict):
-                    raise ValueError(refusal("points_manifest"))
-                wanted_points = _coordinates(frozen.get(cell.workload_kind))
-                found_points = _coordinates([row["point"] for row in results[0]["results"]])
-                if found_points != wanted_points:
-                    raise ValueError(
-                        refusal(
-                            "points_coordinates",
-                            phase=cell.workload_kind,
-                            missing=dict(wanted_points - found_points),
-                            unexpected=dict(found_points - wanted_points),
-                        )
-                    )
+        selfbench_host.hold_points(evidence, cell)
 
         for rank, result in enumerate(results):
             engine = result["engine"]
@@ -2063,14 +1417,14 @@ class SglangBackend:
                     refusal("prompt_above_context", rank=rank, found=record["max_req_input_len"], context=context)
                 )
             try:
-                manifest = points["manifest"]
+                manifest = request["workload"]["points"]["manifest"]
                 if manifest is not None:
                     manifest = sglbench_rules.sglbench_grid.parse_points_manifest(manifest)
                 given = sglbench_rules.grid_inputs(evidence.request, result["engine"]["native"]["limits"], manifest)
                 expected_inputs = sglbench_rules.grid(given)["inputs"]
             except (TypeError, ValueError) as error:
                 raise ValueError(refusal("grid_request_inputs", rank=rank, error=error)) from error
-            differing = _differing_keys(result["grid"]["inputs"], expected_inputs)
+            differing = selfbench_host.differing_keys(result["grid"]["inputs"], expected_inputs)
             if differing:
                 raise ValueError(refusal("grid_request", rank=rank, keys=", ".join(differing)))
 

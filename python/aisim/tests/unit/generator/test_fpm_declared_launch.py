@@ -5,8 +5,8 @@
 
 A self-benchmark backend that declares its launch (``aisim.fpm_contract.FpmLaunchSpec``) gets the
 infrastructure of its own worker and its own command in ``run.sh``; the target reads no engine flag. These
-tests render an SGLang cell in each layout the SGLang launcher supports and exercise each refusal of the
-declared path. Cells without a description are covered by ``test_fpm_artifacts.py``.
+tests render an SGLang and a vLLM cell in each layout and exercise each refusal of the declared path. Cells
+without a description are covered by ``test_fpm_artifacts.py`` and ``test_fpm_stored_cells.py``.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from aisim.generator.request import from_legacy_params
 
 from .test_fpm_artifacts import (
     _ARTIFACT_TRIO,
+    _BACKEND_VERSION,
     _FOREGROUND_EXEC_LINE,
     _clean_env,
     _consumed_fpm_variables,
@@ -51,6 +52,7 @@ from .test_fpm_artifacts import _render as _render_from_argv
 pytestmark = pytest.mark.unit
 
 _SGLANG_VERSION = "0.5.11"
+_VERSIONS = {"sglang": _SGLANG_VERSION, "vllm": _BACKEND_VERSION}
 _IMAGE = "example.invalid/sglang:test"
 _WORKER_ID_ENV = "DYN_FPM_WORKER_ID"
 # What a backend declares: its own launcher with its own flags. The Generator reads none of them, also not the
@@ -67,6 +69,29 @@ _COMMAND = (
     "--benchmark-output-path",
     "/results/benchmark.json",
 )
+# A vLLM command holds every flag that the argv path reads, adds or rewrites, with a value that the argv path
+# would refuse or change: a rank count that is not the cell's, the node rank placeholder and a JSON value.
+_VLLM_COMMAND = (
+    "python3",
+    "/tmp/fpm-bench/vllmbench_launcher.py",
+    "--request",
+    "/tmp/fpm-bench/request.json",
+    "--",
+    "--model",
+    "/workspace/model_cache/GLM-5",
+    "--data-parallel-size",
+    "3",
+    "--data-parallel-backend",
+    "ray",
+    "--headless",
+    "--dump-config-to",
+    "/tmp/node__FPM_NODE_RANK__.yaml",
+    "--compilation-config",
+    '{"cudagraph_mode": "FULL", "note": "it\'s $HOME"}',
+    "--benchmark-timeout",
+    "0",
+)
+_COMMANDS = {"sglang": _COMMAND, "vllm": _VLLM_COMMAND}
 
 
 def _layout(**sizes: int) -> FpmLayout:
@@ -80,7 +105,7 @@ def _launch(layout: FpmLayout | None = None, **fields) -> FpmLaunchSpec:
         "output_path": "/results/benchmark.json",
         "wait_timeout_seconds": 16980,
         "layout": layout or _layout(tp=4),
-        "engine_command": _COMMAND,
+        "engine_command": _COMMANDS[fields.get("backend", "sglang")],
         "exits_when_done": True,
         "discovery": "none",
         "result_schema_versions": (2,),
@@ -90,7 +115,10 @@ def _launch(layout: FpmLayout | None = None, **fields) -> FpmLaunchSpec:
 
 
 def _sglang_params(*, is_moe: bool = False, gpus: int = 4, **sizes: int) -> dict:
-    """The request of an SGLang cell: the fixture of the vLLM tests with an SGLang image and no vLLM flags."""
+    """The request of a declared cell: the fixture of the vLLM tests with another image and no vLLM flags.
+
+    It names no engine, so it is the request of a declared cell of either backend.
+    """
     params = _params()
     params["K8sConfig"]["k8s_image"] = _IMAGE
     params["WorkerConfig"]["agg_gpus_per_worker"] = gpus
@@ -111,9 +139,9 @@ def _render(params: dict | None = None, launch: FpmLaunchSpec | None = None, bac
     return render_backend_templates(
         copy.deepcopy(params or _sglang_params(tensor_parallel_size=4)),
         backend,
-        version=_SGLANG_VERSION,
+        version=_VERSIONS[backend],
         deployment_target="fpm",
-        fpm_launch=launch or _launch(),
+        fpm_launch=launch or _launch(backend=backend),
     )
 
 
@@ -152,7 +180,7 @@ def _is_with_one_run_of_lines_taken_out(shorter: list[str], longer: list[str]) -
 
 
 # The four layouts of the SGLang launcher, as the request states them and as the backend declares them. The
-# SGLang rule folds the MoE widths into the worker's GPU limit, which the declared layout must equal.
+# rule of either backend folds the MoE widths into the worker's GPU limit, which the declared layout must equal.
 _LAYOUTS = [
     pytest.param(False, {"tensor_parallel_size": 4}, {"tp": 4}, 4, id="dense-tp"),
     pytest.param(
@@ -182,18 +210,46 @@ _LAYOUTS = [
         id="moe-dep",
     ),
 ]
+# Two layouts more that vLLM has: data-parallel ranks of a dense model, and DP attention with a tensor-parallel
+# size above 1 inside a rank.
+_VLLM_LAYOUTS = [
+    *_LAYOUTS,
+    pytest.param(False, {"tensor_parallel_size": 1, "data_parallel_size": 4}, {"dp": 4}, 4, id="dense-dp"),
+    pytest.param(
+        True,
+        {
+            "tensor_parallel_size": 2,
+            "data_parallel_size": 2,
+            "moe_tensor_parallel_size": 1,
+            "moe_expert_parallel_size": 4,
+        },
+        {"tp": 2, "dp": 2, "moe_ep": 4},
+        4,
+        id="moe-dep-tp",
+    ),
+]
 
 
 @pytest.mark.parametrize(("is_moe", "sizes", "layout", "gpus"), _LAYOUTS)
 def test_declared_sglang_cell_renders_in_each_launcher_layout(is_moe, sizes, layout, gpus):
-    launch = _launch(_layout(**layout))
+    _assert_declared_cell("sglang", is_moe, sizes, layout, gpus)
 
-    artifacts = _render(_sglang_params(is_moe=is_moe, gpus=gpus, **sizes), launch)
+
+@pytest.mark.parametrize(("is_moe", "sizes", "layout", "gpus"), _VLLM_LAYOUTS)
+def test_declared_vllm_cell_renders_in_each_layout(is_moe, sizes, layout, gpus):
+    _assert_declared_cell("vllm", is_moe, sizes, layout, gpus)
+
+
+def _assert_declared_cell(backend, is_moe, sizes, layout, gpus):
+    command = _COMMANDS[backend]
+    launch = _launch(_layout(**layout), backend=backend)
+
+    artifacts = _render(_sglang_params(is_moe=is_moe, gpus=gpus, **sizes), launch, backend)
 
     assert set(artifacts) == _ARTIFACT_TRIO
 
-    # The resource Pod is the SGLang worker's infrastructure without its command and its working directory,
-    # and that infrastructure is the vLLM worker's: the collection runtime finds the same Pod under both.
+    # The resource Pod is the worker's infrastructure without its command and its working directory, and that
+    # infrastructure is the vLLM worker's: the collection runtime finds the same Pod under every declared cell.
     container = _main_container(_pod(artifacts))
     assert container["resources"]["limits"]["nvidia.com/gpu"] == str(gpus)
     assert "workingDir" not in container
@@ -222,7 +278,7 @@ def test_declared_sglang_cell_renders_in_each_launcher_layout(is_moe, sizes, lay
     run_script = artifacts[FPM_RUN_SCRIPT_FILENAME]
     lines = run_script.splitlines()
     assert [line for line in lines if "engine_command" in line] == [
-        f"engine_command=({shlex.join(_COMMAND)})",
+        f"engine_command=({shlex.join(command)})",
         _FOREGROUND_EXEC_LINE,
     ]
     assert lines[-1] == _FOREGROUND_EXEC_LINE
@@ -235,6 +291,22 @@ def test_declared_sglang_cell_renders_in_each_launcher_layout(is_moe, sizes, lay
     for name in (FPM_ENV_FILENAME, FPM_RUN_SCRIPT_FILENAME):
         syntax = subprocess.run(["bash", "-n"], input=artifacts[name], text=True, capture_output=True, check=False)
         assert syntax.returncode == 0, f"{name}: {syntax.stderr}"
+
+
+def test_a_vllm_cell_without_a_description_does_not_change_beside_a_declared_one():
+    # The words of the request decide nothing: the same request is one cell or the other by the description alone.
+    before = _render_from_argv()
+    params = _params()
+    params["params"]["agg"]["extra_cli_args"] = []
+
+    declared = _render(params, _launch(backend="vllm"), "vllm")
+
+    assert _render_from_argv() == before
+    assert "dynamo.vllm" in before[FPM_RUN_SCRIPT_FILENAME]
+    assert "dynamo.vllm" not in declared[FPM_RUN_SCRIPT_FILENAME]
+    # Without a description the request is still held to the flags of Dynamo's worker.
+    with pytest.raises(ValueError, match="FPM V1 requires --benchmark-mode"):
+        _render_from_argv(params)
 
 
 def test_declared_values_reach_fpm_env():
@@ -359,28 +431,39 @@ def test_vllm_cell_with_a_second_worker_keeps_its_refusal():
         _render_from_argv(params)
 
 
-def test_launch_description_is_refused_on_other_targets():
+@pytest.mark.parametrize(("backend", "target"), [("sglang", "dynamo-j2"), ("vllm", "slurm")])
+def test_launch_description_is_refused_on_other_targets(backend, target):
+    # A cell on Slurm is rendered by the FPM target too; the Slurm target is a serving bundle.
     with pytest.raises(ValueError, match="accepted for deployment_target 'fpm' only"):
         render_backend_templates(
             _sglang_params(tensor_parallel_size=4),
-            "sglang",
-            version=_SGLANG_VERSION,
-            deployment_target="dynamo-j2",
-            fpm_launch=_launch(),
+            backend,
+            version=_VERSIONS[backend],
+            deployment_target=target,
+            fpm_launch=_launch(backend=backend),
         )
 
 
 @pytest.mark.parametrize(
-    ("backend", "version", "reason"),
+    ("declared", "backend", "version", "reason"),
     [
-        pytest.param("vllm", "0.20.1", "a vLLM cell is rendered from the worker's argv", id="vllm"),
-        pytest.param("trtllm", "1.3.0rc23", "takes its engine configuration from a YAML file", id="trtllm"),
+        pytest.param("sglang", "vllm", "0.20.1", "", id="vllm"),
+        pytest.param("vllm", "sglang", _SGLANG_VERSION, "", id="sglang"),
+        pytest.param(
+            "vllm",
+            "trtllm",
+            "1.3.0rc23",
+            ": a TRT-LLM worker takes its engine configuration from a YAML file .*",
+            id="trtllm",
+        ),
     ],
 )
-def test_other_backends_take_no_launch_description(backend, version, reason):
-    # A vLLM cell cannot enter the declared path, and TRT-LLM stays refused with its reason.
-    with pytest.raises(ValueError, match=f"is for backend 'sglang', not for '{backend}': .*{reason}"):
-        render_backend_templates(_params(), backend, version=version, deployment_target="fpm", fpm_launch=_launch())
+def test_a_backend_takes_no_launch_description_of_another(declared, backend, version, reason):
+    # TRT-LLM can declare no launch at all, and stays refused with its reason.
+    with pytest.raises(ValueError, match=f"is for backend '{declared}', not for '{backend}'{reason}$"):
+        render_backend_templates(
+            _params(), backend, version=version, deployment_target="fpm", fpm_launch=_launch(backend=declared)
+        )
 
 
 def _with_extra_cli_args(params: dict) -> None:
@@ -388,7 +471,7 @@ def _with_extra_cli_args(params: dict) -> None:
 
 
 def _with_moe_sizes_left_out(params: dict) -> None:
-    # The SGLang rule folds the width of a MoE model to moe_tp * moe_ep, so this worker gets one GPU.
+    # The rule of either backend folds the width of a MoE model to moe_tp * moe_ep, so this worker gets one GPU.
     params["ModelConfig"]["is_moe"] = True
     params["params"]["agg"].update({"moe_tensor_parallel_size": 1, "moe_expert_parallel_size": 1})
 
@@ -416,10 +499,11 @@ def _with_two_replicas(params: dict) -> None:
 
 
 def _with_router(params: dict) -> None:
-    # The SGLang rule switches the router on for a model with a prefix cache.
+    # The rule of either backend switches the router on for a model with a prefix cache.
     params["ModelConfig"]["prefix"] = 1
 
 
+@pytest.mark.parametrize("backend", ["sglang", "vllm"])
 @pytest.mark.parametrize(
     ("change", "launch_fields", "message"),
     [
@@ -446,10 +530,10 @@ def _with_router(params: dict) -> None:
         pytest.param(_with_router, {}, "router or planner", id="router"),
     ],
 )
-def test_declared_path_refuses(change, launch_fields, message):
+def test_declared_path_refuses(change, launch_fields, message, backend):
     params = _sglang_params(tensor_parallel_size=4)
     change(params)
     layout = _layout(**launch_fields.get("layout", {"tp": 4}))
 
     with pytest.raises(ValueError, match=message):
-        _render(params, _launch(**{**launch_fields, "layout": layout}))
+        _render(params, _launch(**{**launch_fields, "layout": layout, "backend": backend}), backend)

@@ -61,7 +61,14 @@ NATIVE_MEDIAN_POLICIES = {
         "sglang_native_fpm_rank0_device_timer_wall_time",
     ),
 }
-NATIVE_CUDA_POLICIES = {"vllm_native_fpm_model_step_cuda_v1", "vllm_native_ar_model_step_cuda_v1"}
+NATIVE_CUDA_POLICIES = {
+    "vllm_native_fpm_model_step_cuda_v1",
+    "vllm_native_ar_model_step_cuda_v1",
+    "vllm_selfbench_ar_model_step_cuda_v1",
+}
+# The CUDA policies for full text autoregressive execution: no config-bound and no speculative-round rows. The native
+# one requires real_kv on decode and cached prefill; the self-benchmark one keeps the single-sample KV seed regimes.
+AUTOREGRESSIVE_CUDA_POLICIES = {"vllm_native_ar_model_step_cuda_v1", "vllm_selfbench_ar_model_step_cuda_v1"}
 # The Python data library supports the vLLM schema-8 pair.
 POWER_WINDOW_POLICY = "dynamo_native_single_sample_power_window_v1"
 ROLE_LEGACY_MANIFEST = "legacy-configuration-manifest"
@@ -208,6 +215,7 @@ class FpmLibraryMetadataV7(FpmLibraryMetadata):
         "sglang_native_fpm_radix_seed_median_v1",
         "vllm_native_fpm_model_step_cuda_v1",
         "vllm_native_ar_model_step_cuda_v1",
+        "vllm_selfbench_ar_model_step_cuda_v1",
     ]
     system: str
     backend: str

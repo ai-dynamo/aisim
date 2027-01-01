@@ -26,6 +26,8 @@ pytestmark = [
     pytest.mark.unit,
     # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
     pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
+    # These tests exercise the cells of Dynamo's vLLM worker.
+    pytest.mark.usefixtures("dynamo_vllm_producer"),
 ]
 
 # Synthetic geometry and explicit illustrative bounds, not checkpoint measurements.
@@ -1179,6 +1181,11 @@ _OBSERVED_PENDING_MEMORY_DETAILS = {
     "0.33.0": (
         "Identity, precision, topology and cache geometry are declared. Runtime memory is collected during worker "
         "initialization for supported vLLM 0.33.0 layouts. No activation or non-KV byte declaration is required. "
+        "Run onboard finalize after successful collection, then review the resolved profile."
+    ),
+    "0.35.0": (
+        "Identity, precision, topology and cache geometry are declared. Runtime memory is collected during worker "
+        "initialization for supported vLLM 0.35.0 layouts. No activation or non-KV byte declaration is required. "
         "Run onboard finalize after successful collection, then review the resolved profile."
     ),
 }

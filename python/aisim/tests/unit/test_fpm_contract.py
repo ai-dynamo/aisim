@@ -366,8 +366,10 @@ def test_launch_description_is_an_immutable_value():
 @pytest.mark.parametrize(
     ("fields", "match"),
     [
-        # vLLM keeps the argv path; the Generator target names the reason. The whole text holds the allow-list.
-        pytest.param({"backend": "vllm"}, "launch backend must be one of: sglang; got 'vllm'", id="backend-vllm"),
+        # The Generator target names the reason for TRT-LLM. The whole text holds the allow-list.
+        pytest.param(
+            {"backend": "trtllm"}, "launch backend must be one of: sglang, vllm; got 'trtllm'", id="backend-trtllm"
+        ),
         pytest.param({"phase": "warmup"}, "launch phase must be one of: agg, prefill, decode", id="phase"),
         # An enum member that is also a str passes a membership test and is written by its member name.
         pytest.param({"backend": _Word.SGLANG}, "launch backend must be one of", id="backend-str-subclass"),

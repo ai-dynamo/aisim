@@ -27,6 +27,8 @@ pytestmark = [
     pytest.mark.unit,
     # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
     pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
+    # These tests exercise the cells of Dynamo's vLLM worker.
+    pytest.mark.usefixtures("dynamo_vllm_producer"),
 ]
 
 _REQUIRED = {
@@ -861,6 +863,8 @@ def test_formal_collection_rejects_observed_runtime_drift_from_frozen_pin(tmp_pa
 def test_formal_collection_preserves_custom_version_and_runtime_evidence_on_resume(
     tmp_path, monkeypatch, capsys, smoke, declared, observed, timing_ready
 ):
+    # The first process that looks for a model configuration says this notice once on stderr, whichever test it runs.
+    monkeypatch.setattr("aisim_core.data._external_materials._shown", True)
     executions = _synthetic_collector(monkeypatch, observed)
     command = _local_collection_command(tmp_path, framework_version=declared, observed_version=observed)
     root = tmp_path / "plan"
@@ -1323,7 +1327,8 @@ def test_collector_import_failures_keep_public_cli_exit_codes(tmp_path, monkeypa
 def test_malformed_resumed_checkpoint_fails_cleanly_without_launching_collection(tmp_path, capsys):
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA
 
-    command = _local_collection_command(tmp_path)
+    # The previewed collector command runs in a child process below, so the request names its producer.
+    command = _local_collection_command(tmp_path, vllm_producer="dynamo")
     capsys.readouterr()
     assert cli.main([argument for argument in command if argument != "--execute"]) == 0
     preview = shlex.split(capsys.readouterr().out)
@@ -1385,7 +1390,8 @@ def test_malformed_resumed_checkpoint_fails_cleanly_without_launching_collection
 def test_real_collector_artifact_symlink_rejected_before_first_write(tmp_path, monkeypatch, capsys):
     from collector.fpm_forward import runner
 
-    command = _local_collection_command(tmp_path)
+    # The previewed collector command runs in a child process below, so the request names its producer.
+    command = _local_collection_command(tmp_path, vllm_producer="dynamo")
     capsys.readouterr()
     assert cli.main([argument for argument in command if argument != "--execute"]) == 0
     preview = shlex.split(capsys.readouterr().out)

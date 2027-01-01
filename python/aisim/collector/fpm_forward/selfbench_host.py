@@ -26,7 +26,9 @@ result file was collected, ``timing_summary`` gives the record of a cell its ran
 ``environment_summary`` gives it the retired names that reached its pod from outside the inputs of the plan, and
 ``validate_collection`` validates the result files of a cell against the contract, the request file, the
 record of the launch, the cell and the plan, and returns the measurements that the publication reads. All
-four open the result files by the names the request gives them. ``refusal`` words every refusal of that part.
+four open the result files by the names the request gives them. ``hold_measured_seconds`` and ``hold_points`` are
+the checks that the evidence checks of the backends share (``Backend.validate_evidence``). ``refusal`` words every
+refusal of that part.
 
 The planner, the runner, the options module, the reader of rank artifacts and the Generator are imported inside
 the functions that need them, so this module loads with the registry and the contract alone
@@ -40,9 +42,11 @@ import dataclasses
 import hashlib
 import json
 import logging
+import math
 import re
 import shlex
 from collections import Counter
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -60,13 +64,11 @@ from .selfbench_api import (
     Launch,
     OperatorEntry,
 )
-from .selfbench_registry import selfbench_backend
+from .selfbench_registry import plan_backend
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
-
     from .capabilities import ModelCapabilityProfile
     from .config import FPMCollectionOptions
     from .native_artifact import NativeCollection, SglangPointsSource
@@ -125,7 +127,8 @@ def _as_the_collectors_own(plan: FPMCollectionPlan) -> FPMCollectionPlan:
     The collector writes the argument list, the environment and the points of a cell for Dynamo's vLLM worker
     (runner.py ``_cell_generator_overrides`` and ``_cell_points``), and takes another branch for a plan of a
     registry backend. The host reads what the request of a cell holds from those settings, so it hands the
-    functions the plan under the backend they are written for. Nothing else of the plan is changed.
+    functions the plan under the backend they are written for. Nothing else of the plan is changed: a vLLM plan
+    of a registry backend keeps its point source, for which none of these functions asks.
     """
     return dataclasses.replace(plan, backend="vllm")
 
@@ -329,7 +332,7 @@ def request_values(
     from . import runner
     from .config import SELFBENCH_PLAN_FIELDS, graph_policy_word
 
-    backend = selfbench_backend(plan.backend)
+    backend = plan_backend(plan)
     if backend is None:
         raise ValueError(
             f"the request of a cell is built for a backend of the self-benchmark registry, not {plan.backend!r}"
@@ -943,7 +946,7 @@ def render_cell(
     from . import runner
     from .config import FPM_KV_WARMUP_DEFAULTS, archive_generator_overrides, resolve_archived_generator_overrides
 
-    backend = selfbench_backend(plan.backend)
+    backend = plan_backend(plan)
     if backend is None:
         raise ValueError(
             f"a cell is rendered from its request for a backend of the self-benchmark registry, not {plan.backend!r}"
@@ -1185,6 +1188,33 @@ _REFUSALS = {
         "rank result {rank}: engine.native.limits.max_req_input_len of the result is {found}, which is not below "
         "engine.limits.context_length, {context}"
     ),
+    "random_state": (
+        "the recurrent state of the model was filled at random in this run, and no table holds rows of such a run"
+    ),
+    "planning_restated": (
+        "rank result {rank}: engine.native.planning of the result, from which its grid was planned, contradicts the "
+        "engine block: {differences}"
+    ),
+    "warm_up": (
+        "rank result {rank}: engine.native.planning.warmup of the result is none of a run of the launcher: {problem}"
+    ),
+    "unplanned_context": (
+        "rank result {rank}: the decode points with benchmark_id {points} say that their cached context was computed, "
+        "and the warm-up that the run planned does not reach them"
+    ),
+    "no_planning": (
+        "rank result {rank}: engine.native.planning of the result is null, so nothing says what its grid was planned "
+        "from"
+    ),
+    "rank_end": (
+        "rank result {rank}: the status of the GPU times of the data-parallel rank {dp_rank} at the end of its run is "
+        "{status!r}"
+    ),
+    "step_records": "the step records of the results are not those of a run of the cell: {error}",
+    "decode_context": (
+        "a decode cell of the strategy {strategy} is published with a computed decode context, and the run resolved "
+        "it to {found!r} (reason: {reason!r})"
+    ),
     # The points of a result against the grid rules of the backend: its text is one of those below.
     "grid": "the result files of cell {cell_id} in {folder} do not hold the points of their grid: {error}",
     "grid_request": (
@@ -1193,6 +1223,14 @@ _REFUSALS = {
     ),
     "grid_request_inputs": (
         "rank result {rank}: no grid inputs follow from the request of the cell and engine.native.limits of the "
+        "result: {error}"
+    ),
+    "grid_planning": (
+        "rank result {rank}: grid.inputs of the result is not what the request of the cell and "
+        "engine.native.planning of the result give: they differ in {keys}"
+    ),
+    "grid_planning_inputs": (
+        "rank result {rank}: no grid inputs follow from the request of the cell and engine.native.planning of the "
         "result: {error}"
     ),
     "grid_inputs": (
@@ -1226,6 +1264,17 @@ _SEED_REGIMES = {
     (selfbench_contract.PHASE_DECODE, selfbench_contract.STATE_SYNTHETIC): "fake_fallback",
 }
 _SEED_REGIME_NOT_APPLICABLE = "not_applicable"
+# How a ``state_method`` starts that names the reason for which no cached state was prepared. The publication knows
+# such a word as a seed regime of its own (database.py ``aggregate_cell``).
+_SKIPPED_STATE = "skip:"
+
+
+def _seed_regime(row: Mapping[str, Any]) -> str:
+    """The word of ``NativePointMeasurement.kv_seed_regime`` for one row of a result."""
+    method = row["state_method"]
+    if method is not None and method.startswith(_SKIPPED_STATE):
+        return method
+    return _SEED_REGIMES.get((row["point"]["point_type"], row["state"]), _SEED_REGIME_NOT_APPLICABLE)
 
 
 def refusal(name: str, /, **values: Any) -> str:
@@ -1534,6 +1583,103 @@ def hold_evidence(evidence: CellEvidence, cell: FPMCell) -> None:
             )
 
 
+def hold_measured_seconds(rank_results: Sequence[Mapping[str, Any]]) -> None:
+    """Refuse results whose ``run.measured_seconds`` is not what the pod writes there (runtime/selfbench_artifact.py
+    ``build_rank_result``): the sum over the points, in the order of the rows, of the largest wall time that any rank
+    took for the point, on either clock.
+
+    The contract validator holds the number only to be at most the elapsed time. The tolerance is that of the same
+    check on a rank artifact outside the registry (native_artifact.py ``validate_native_collection``).
+    """
+    wall_time = selfbench_contract.METRIC_WALL_TIME
+    summed = 0.0
+    for index in range(len(rank_results[0]["results"])):
+        summed += max(result["results"][index]["fpms"][0][wall_time] for result in rank_results)
+    for rank, result in enumerate(rank_results):
+        measured = result["run"]["measured_seconds"]
+        if not math.isclose(measured, summed, rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError(refusal("measured_seconds", rank=rank, found=measured, expected=summed))
+
+
+def _coordinates(points: Any, measured_context: Callable[[int, int], int] | None = None) -> Counter:
+    """How often each coordinate (batch size, new tokens, cached tokens) is among ``points``.
+
+    ``points`` are the entries of one phase of a points file or the points of a result. A decode entry of a points file
+    may name no new tokens, which a decode point of a result has as 0. ``measured_context`` gives for the batch size and
+    the cached tokens of a decode entry those that its step measures. What is no list of entries counts as no point.
+    """
+    counted: Counter = Counter()
+    for entry in points if isinstance(points, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        batch_size, cached = entry.get("batch_size"), entry.get("total_kv_read_tokens")
+        new = entry.get("total_prefill_tokens", 0)
+        if measured_context is not None and new == 0:
+            cached = measured_context(batch_size, cached)
+        counted[(batch_size, new, cached)] += 1
+    return counted
+
+
+def hold_points(
+    evidence: CellEvidence, cell: FPMCell, *, measured_context: Callable[[int, int], int] | None = None
+) -> None:
+    """Refuse results whose points are not those of the plan (``native_artifact.plan_points_source``), where the caller
+    names them: the generated grid, or the points file by its digest.
+
+    For a points file the measured coordinates are also counted against those of the frozen file for the phase of the
+    cell. A matching digest alone does not say which points ran, and the order of the rows is that of the run, so the
+    coordinates are counted and not compared in order. ``measured_context`` is for a backend whose decode step
+    measures other cached tokens than a file may name: it gives the cached tokens of the result for the batch size and
+    the cached tokens of the file.
+    """
+    expected = evidence.points
+    if expected is None:
+        return
+    manifest = selfbench_contract.POINTS_MANIFEST
+    points = selfbench_contract.read_request(evidence.request)["workload"]["points"]
+    if expected.source == manifest:
+        wanted = f"the points file with the digest {expected.sha256!r}"
+        matches = points["source"] == manifest and points["sha256"] == expected.sha256
+    else:
+        wanted = "the generated grid"
+        matches = expected.source == points["source"] == selfbench_contract.POINTS_GENERATED
+    if not matches:
+        raise ValueError(
+            refusal("points_source", expected=wanted, found_source=points["source"], found_digest=points["sha256"])
+        )
+    if expected.source != manifest:
+        return
+    if not isinstance(expected.manifest, dict):
+        raise ValueError(refusal("points_manifest"))
+    frozen = _coordinates(expected.manifest.get(cell.workload_kind), measured_context)
+    found = _coordinates([row["point"] for row in evidence.rank_results[0]["results"]])
+    if found != frozen:
+        raise ValueError(
+            refusal(
+                "points_coordinates",
+                phase=cell.workload_kind,
+                missing=dict(frozen - found),
+                unexpected=dict(found - frozen),
+            )
+        )
+
+
+def differing_keys(found: Any, expected: Mapping[str, Any]) -> list[str]:
+    """The keys in which ``found`` is not the mapping ``expected``, their values compared as JSON text.
+
+    The keys of ``expected`` come first, in its order, and then those that ``found`` alone has. A key that
+    one of the two lacks differs, and what is no mapping differs in every key of ``expected``.
+    """
+    if not isinstance(found, Mapping):
+        return list(expected)
+    differing = [
+        key
+        for key in expected
+        if key not in found or json.dumps(found[key], sort_keys=True) != json.dumps(expected[key], sort_keys=True)
+    ]
+    return differing + sorted(str(key) for key in found if key not in expected)
+
+
 def _planned_text(point: Mapping[str, Any]) -> str:
     """The JSON text of what the grid rules plan of a point: the point without the stamps of its cached state."""
     reasons = [reason for reason in point["sample_reasons"] if reason not in selfbench_contract.STATE_STAMPS]
@@ -1656,12 +1802,15 @@ def validate_collection(
     ``native_artifact._InvalidGlmMeasurement``: the files are there and contradict the cell, which fails the cell.
 
     The collection holds what a result has no key for, in the words the publication reads: the seed regime
-    of each point from the state of its row (``_SEED_REGIMES``), the points in the order of their ids, the
-    warm-up record of a decode cell (enabled and eligible, without a skip reason, with the method of
-    ``protocol.state.decode_context`` and the dataset record of ``protocol.content``), no execution mode and
+    of each point from the state of its row and from a method that says why no state was prepared
+    (``_seed_regime``), the points in the order of their ids, how many samples the time of each rank was reduced
+    from, the warm-up record of a decode cell, no execution mode and
     no input provenance, and the release and the attempt of the provenance file. The time of each rank of
     a point is the one the results name (``protocol.timing.metric``, one name for the ranks of a run, which
-    share a clock), and the collection carries that name (``measurement_metric``).
+    share a clock), and the collection carries that name (``measurement_metric``). The warm-up record is read
+    from ``protocol.state.decode_context`` and holds the dataset record of ``protocol.content``: it is enabled
+    unless the request asks for a synthetic context, its skip reason is the reason of the record, and the cell
+    was eligible where there is none.
 
     8. The power of each point, for a cell whose request asks for a power window. The contract has held
        that every step record of such a cell holds a power block and that no step record of any other cell
@@ -1826,7 +1975,7 @@ def validate_collection(
     measurements = []
     power_statuses: Counter[str] = Counter()
     for index in sorted(range(len(rows)), key=lambda index: rows[index]["point"]["benchmark_id"]):
-        point, state = rows[index]["point"], rows[index]["state"]
+        point = rows[index]["point"]
         power_w = None
         if power_window:
             try:
@@ -1845,8 +1994,12 @@ def validate_collection(
                 rank_wall_times=tuple(
                     (rank, float(payload["results"][index]["fpms"][0][metric])) for rank, payload in enumerate(payloads)
                 ),
-                kv_seed_regime=_SEED_REGIMES.get((point["point_type"], state), _SEED_REGIME_NOT_APPLICABLE),
+                kv_seed_regime=_seed_regime(rows[index]),
                 power_w=power_w,
+                rank_sample_counts=tuple(
+                    (rank, len(payload["results"][index]["fpms"][0]["estimate"]["sample_indices"]))
+                    for rank, payload in enumerate(payloads)
+                ),
             )
         )
     if power_statuses:
@@ -1862,11 +2015,12 @@ def validate_collection(
     kvwarm_meta = None
     if cell.workload_kind == contract.PHASE_DECODE:
         protocol = payloads[0]["protocol"]
+        context = protocol["state"]["decode_context"]
         kvwarm_meta = {
-            "enabled": True,
-            "warm_eligible": True,
-            "skip_reason": None,
-            "method": protocol["state"]["decode_context"]["method"],
+            "enabled": context["requested"] != contract.STATE_SYNTHETIC,
+            "warm_eligible": context["reason"] is None,
+            "skip_reason": context["reason"],
+            "method": context["method"],
         }
         if protocol["content"]["dataset"] is not None:
             kvwarm_meta["dataset"] = copy.deepcopy(protocol["content"]["dataset"])

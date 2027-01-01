@@ -10,10 +10,14 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import uuid
 from functools import partial
 from pathlib import Path
 
+from aisim.fpm_contract import FPM_DYNAMO_PRODUCER_IMAGE
+
+from .producer import LAUNCHER_IMAGE, USE_DYNAMO, needs_runtime_version
 from .schema import FPMDeployment, SupportRequest
 
 _BINDING = "runtime-version.json"
@@ -498,8 +502,13 @@ def resolve_runtime_request(
     request: SupportRequest,
     deployment: FPMDeployment | None,
     output_dir: str | Path,
+    *,
+    smoke: bool = False,
 ) -> tuple[SupportRequest, Path]:
-    """Observe runtime, then freeze a separate plan; never rewrite registration."""
+    """Observe runtime, then freeze a separate plan; never rewrite registration.
+
+    ``smoke`` says which cells the start runs; only the check of the collector's plan reads it.
+    """
     from .plan import check_plan, create_plan, plan_lock, request_id
 
     root = Path(output_dir).expanduser().resolve()
@@ -519,6 +528,25 @@ def resolve_runtime_request(
         actual = observed.get("backend_version")
         if not isinstance(actual, str) or not actual.strip():
             raise ValueError("target runtime backend version detection returned no version")
+        if request.collection.producer == "aisim" and observed.get("dynamo_version") is not None:
+            # The launcher needs no Dynamo. The one who passes a Dynamo image may expect its worker to collect.
+            print(
+                f"Note: image {deployment.image} holds ai-dynamo {observed['dynamo_version']}, and AISim's vLLM "
+                f"launcher collects this request (collection.vllm_producer: aisim). Use {LAUNCHER_IMAGE}. To collect "
+                f"with Dynamo's worker, {USE_DYNAMO}.",
+                file=sys.stderr,
+            )
+        if (
+            request.identity.framework == "vllm"
+            and request.collection.producer == "dynamo"
+            and observed.get("dynamo_version") is None
+        ):
+            print(
+                f"Note: image {deployment.image} reports no ai-dynamo package, and Dynamo's vLLM worker collects this "
+                f"request. It needs {FPM_DYNAMO_PRODUCER_IMAGE}; the pod refuses another image before it loads the "
+                "model.",
+                file=sys.stderr,
+            )
         payload = request.model_dump(mode="json")
         label = request.identity.framework_version or actual
         payload["identity"].update(framework_version=label, runtime_framework_version=actual)
@@ -539,6 +567,12 @@ def resolve_runtime_request(
                     holder["provenance"] = json.dumps(provenance, sort_keys=True)
         resolved = SupportRequest.model_validate(payload)
         resolved_root = root / "runtime-resolved"
+        if needs_runtime_version(request):
+            # No earlier step could plan the cells of AISim's launcher. What the collector refuses must not bind the
+            # directory to this image and deployment: the user can then correct it and start again here.
+            from .fpm import require_collector_plan
+
+            require_collector_plan(resolved, deployment, resolved_root, smoke=smoke)
         # Interrupted creation is recoverable only if all existing child bytes
         # match this same fully resolved request (create_plan verifies them).
         create_plan(resolved, resolved_root, overwrite=resolved_root.exists())

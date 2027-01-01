@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
 
+from .config import POINT_SOURCE_AISIM_VLLM, POINT_SOURCE_DYNAMO
 from .model_capability import ResolvedModelConfig, kimi_k31_native_attention_backend
 from .native_artifact import COLLECTOR_PROVENANCE_FILENAME, validate_native_collection
 from .planner import (
@@ -40,6 +41,7 @@ from .runtime.fpm_memory_observer import (
     SPEC_KINDS,
     audited_release,
 )
+from .runtime.vllmbench_rules import added_capture_sizes
 from .types import ParallelTopology
 
 if TYPE_CHECKING:
@@ -138,6 +140,8 @@ def cell_from_dict(payload: dict[str, Any]) -> FPMCell:
             execution_identity=execution,
             glm_producer_digests=digests,
             input_text_sha256=input_text_sha256,
+            # Every saved cell names it, and the cell refuses a name it does not know.
+            point_source=payload["point_source"],
         )
     except (KeyError, TypeError) as error:
         raise ValueError(f"invalid saved FPM cell: {error}") from error
@@ -182,7 +186,7 @@ def saved_plan_sha256(payload: dict[str, Any]) -> str:
                 "cells",
             )
         }
-        canonical["point_generation"] = "dynamo_native_self_benchmark"
+        canonical["point_generation"] = POINT_SOURCE_DYNAMO
         canonical["policies"] = payload["backend_policies"]
         canonical["topologies"] = [
             {name: item[name] for name in ("tp", "pp", "dp", "moe_tp", "moe_ep", "cp")}
@@ -228,6 +232,9 @@ class _SavedOptions:
     worker_type: str | None = None
     benchmark_points_sha256: str | None = None
     slurm_container_image: str = ""
+    # The clock that a plan of AISim's vLLM producer freezes; a committed pair is held against it (database.py
+    # ``_validate_committed_clock``). None for every other plan, which saves no such key.
+    timing_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,6 +295,7 @@ def saved_plan_identity(payload: dict[str, Any]) -> SavedCollectionIdentity:
             measure_power=payload["options"].get("measure_power") is True,
             benchmark_points_sha256=points["sha256"] if points is not None else None,
             slurm_container_image=payload["options"].get("slurm_container_image") or "",
+            timing_source=payload["options"].get("timing_source"),
         ),
         cells=tuple(cell_from_dict(item) for item in payload["cells"]),
         capability=_SavedCapability(
@@ -472,8 +480,25 @@ def _validate_no_offload(payload: dict[str, Any], config: dict[str, Any]) -> Non
         raise ValueError("runtime memory requires the supported automatic HBM-only no-offload policy")
 
 
-def validate_requested_graph(payload: dict[str, Any], config: dict[str, Any], expected: dict[str, Any]) -> None:
-    """Compare accepted engine settings before independently checked backend downgrades."""
+def captures_as_asked(asked: Any, captured: Any, max_num_seqs: Any) -> bool:
+    """Whether an engine of AISim's vLLM launcher captures the asked sizes, and none beside them but the one that
+    vLLM adds by rule: from 0.34.0 on ``max_num_seqs``, when a size of the list lies above it."""
+    return (
+        isinstance(asked, list)
+        and isinstance(captured, list)
+        and set(asked) <= set(captured)
+        and not added_capture_sizes(asked, captured, max_num_seqs)
+    )
+
+
+def validate_requested_graph(
+    payload: dict[str, Any], config: dict[str, Any], expected: dict[str, Any], *, added_max_num_seqs: bool = False
+) -> None:
+    """Compare accepted engine settings before independently checked backend downgrades.
+
+    ``added_max_num_seqs`` accepts the capture size that vLLM adds by rule (``captures_as_asked``), as AISim's
+    launcher does.
+    """
     if not expected:
         return
     initial = _validate_graph(
@@ -484,8 +509,14 @@ def validate_requested_graph(payload: dict[str, Any], config: dict[str, Any], ex
         tokens=config["scheduler_config"]["max_num_batched_tokens"],
     )
     for name, value in expected.items():
-        if initial.get(name) != value:
-            raise ValueError(f"initialized {name} differs from the reviewed serving role")
+        found = initial.get(name)
+        if found == value or (
+            added_max_num_seqs
+            and name == "cudagraph_capture_sizes"
+            and captures_as_asked(value, found, config["scheduler_config"]["max_num_seqs"])
+        ):
+            continue
+        raise ValueError(f"initialized {name} differs from the reviewed serving role")
 
 
 def _validate_scheduler_config(worker: dict[str, Any], scheduler: dict[str, Any]) -> None:
@@ -1020,7 +1051,12 @@ def resolve_runtime_resources(
             fraction=float(fraction),
         )
         _validate_revision(config, expected_model_revision)
-        validate_requested_graph(payload, config, expected_compilation_config or {})
+        validate_requested_graph(
+            payload,
+            config,
+            expected_compilation_config or {},
+            added_max_num_seqs=cell.point_source == POINT_SOURCE_AISIM_VLLM,
+        )
         dp = payload.get("dp_rank")
         if type(dp) is not int or not 0 <= dp < cell.topology.dp:
             raise ValueError(f"runtime memory has an invalid DP rank: {path}")

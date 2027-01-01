@@ -447,11 +447,13 @@ model. The resolved default names match their guides and need no guard.
 ## FPM resource workload
 
 Without a launch description, the FPM target supports exactly one aggregated
-vLLM worker replica, which may span nodes. With one, it supports the single
-aggregated worker of the backend that declares its launch, on one node (see
-the last paragraph before "FPM generator input"). It emits only
-`k8s_deploy.yaml`, `fpm_env.sh` and `run.sh`. A single
-node uses a Pod; multiple nodes use LeaderWorkerSet by default or Grove when
+replica of Dynamo's vLLM worker, which may span nodes. That is the cell of the
+collector's `--fpm-vllm-producer dynamo`, not of its default
+[vLLM producer](../perf-model/fpm-self-service/implementation.md#vllm-producers).
+With one, it supports the single aggregated worker of the backend that declares
+its launch, on one node (see the last paragraph before "FPM generator input").
+It emits only `k8s_deploy.yaml`, `fpm_env.sh` and `run.sh`. A single node uses a
+Pod; multiple nodes use LeaderWorkerSet by default or Grove when
 `K8sConfig.fpm_orchestrator: grove` is selected. Runtime collection phase
 (`--benchmark-mode agg|prefill|decode`) does not change this topology.
 
@@ -472,10 +474,10 @@ request or as the `fpm_launch` argument of `generate_backend_artifacts` and
 `render_backend_templates`. With it a backend declares the launch of its own
 cell: the phase, the output path, the wait, the parallel layout, the complete
 engine command, whether the engine exits by itself when it is done, the
-discovery service it needs and the result versions its checker accepts. Only
-`sglang` is accepted. The target then takes the image, resources, volumes and
-environment of that backend's worker, leaves out the worker's working
-directory (also one the request sets), writes the declared command into
+discovery service it needs and the result versions its checker accepts.
+`sglang` and `vllm` are accepted. The target then takes the image, resources,
+volumes and environment of that backend's worker, leaves out the worker's
+working directory (also one the request sets), writes the declared command into
 `run.sh` unchanged and the declared values into `fpm_env.sh`, and exports
 `FPM_EXITS_WHEN_DONE` and `FPM_DISCOVERY` beside them. Of the four variables
 that the FPM part of `run.sh` chooses for the engine of a request without a
@@ -488,12 +490,13 @@ reads no engine
 flag, so `extra_cli_args` and the argument rules under "FPM generator input"
 below are not applied: a request with a non-empty `extra_cli_args` is refused,
 and so are a layout whose GPU count differs from the worker's GPU limit and a
-cell on more than one node. A vLLM request takes no description and is
-rendered as this section and its subsections say. TRT-LLM stays refused: its
+cell on more than one node. A vLLM request without a description is rendered
+as this section and its subsections say. TRT-LLM stays refused: its
 worker takes the engine configuration from a YAML file that the worker script
 writes or a ConfigMap mounts, and the target keeps neither. `render-artifacts`
 cannot pass a description. The FPM collector passes one for each cell of an
-SGLang plan (`--backend sglang`) and none for a cell of another backend.
+SGLang plan (`--backend sglang`) and of a vLLM plan of AISim's own producer
+(`--fpm-vllm-producer aisim`), and none for any other cell.
 
 ### FPM generator input
 

@@ -18,7 +18,7 @@ from typing import Any
 from aisim.fpm_profile import FpmResourceProfile
 
 from .config_profile import _linear_layout_gap, _unique_object, linear_runtime_resources
-from .plan import _plan_documents, check_plan, plan_lock, prefix_caching_note, request_id
+from .plan import _plan_documents, check_plan, launcher_memory_note, plan_lock, prefix_caching_note, request_id
 from .schema import FPMDeployment, SupportRequest
 
 _SCHEMA = "aisimulate-onboarding-finalization/v1"
@@ -474,7 +474,7 @@ def _verify_collection(
     ):
         raise ValueError("saved collection observed runtime version differs from onboarding")
     scheduler = request.scheduler_limits()
-    from .fpm import fpm_cli_args
+    from .fpm import execution_command, fpm_cli_args
     from .runtime import runtime_probe_manifest, verify_collection_runtime
 
     probe_manifest = runtime_probe_manifest(request)
@@ -483,7 +483,7 @@ def _verify_collection(
         raise ValueError("memory revision requires the original imported runtime profile")
 
     # Normalize the reviewed inputs through the same local collector options
-    # parser. This does not resolve a model or regenerate Dynamo's runtime grid.
+    # parser. This does not resolve a model or regenerate the runtime grid.
     saved_options = dict(payload["options"])
     # Deployment is selected at collection, after the request is saved. Retain
     # its verified frozen values while deriving runtime/grid limits from the
@@ -502,14 +502,17 @@ def _verify_collection(
         )
     reviewed_collection = FPMCollectionOptions.from_args(
         _parser().parse_args(
-            fpm_cli_args(
+            execution_command(
                 request,
-                output_dir=root,
-                checkpoint_dir=checkpoint_path.parent,
-                plan_only=True,
-                resume=True,
-                deployment=collection_deployment,
-                _finalized_source=_finalized_source,
+                fpm_cli_args(
+                    request,
+                    output_dir=root,
+                    checkpoint_dir=checkpoint_path.parent,
+                    plan_only=True,
+                    resume=True,
+                    deployment=collection_deployment,
+                    _finalized_source=_finalized_source,
+                ),
             )[3:]
         )
     )
@@ -528,6 +531,9 @@ def _verify_collection(
             generator_overrides=generator_overrides,
         )
         snapshots[overrides_path] = _digest(overrides_bytes)
+    # A plan of AISim's launcher freezes the clock that the collector derives from the observed vLLM version, which is
+    # held against the request above.
+    reviewed_collection = reviewed_collection.resolve_timing_source(getattr(frozen, "runtime_backend_version", None))
     reviewed_options = reviewed_collection.to_dict()
     for options in (reviewed_options, saved_options):
         options.setdefault("gpu_memory_utilization", request.collection.memory_fraction)
@@ -725,6 +731,11 @@ def finalize(
         raise ValueError("resolved output directory must be new; existing artifacts cannot be replaced")
     with plan_lock(root):
         check_plan(request, root)
+        memory_note = launcher_memory_note(request)
+        if memory_note is not None:
+            # No memory observer ran in this collection, so it holds no record that resolves the pending memory. The
+            # plan of the request said so; the same text answers here.
+            raise ValueError(memory_note)
         memory_revision = None
         if memory_config is not None:
             from .runtime import verify_runtime_acceptance

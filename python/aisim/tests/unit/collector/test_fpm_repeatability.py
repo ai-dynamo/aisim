@@ -44,7 +44,7 @@ from .test_fpm_profile_collection import _plan, _profile, no_models_or_timing_da
 from .test_fpm_runner import _native_payload, _staged_run, _write_provenance
 from .test_fpm_runtime_memory import _glm_short_request_plan, _probe_backed_glm_plan, _vllm_config
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 def _point(coordinates, phase, index):

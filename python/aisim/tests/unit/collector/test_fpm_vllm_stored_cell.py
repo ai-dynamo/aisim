@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""One cell of a default vLLM collection renders, through the collector, as its stored copy, byte for byte.
+"""One cell of Dynamo's vLLM worker renders, through the collector, as its stored copy, byte for byte.
 
 ``tests/unit/generator/test_fpm_stored_cells.py`` holds a cell of the request of the Generator's own tests,
 which is not one a collection builds: there the Generator derives the limits of the engine, and the flags that
 a collection sets are absent. The cell of this file goes the way of a collection. ``build_collection_plan``
-plans a FAKE model with expert layers on up to two GPUs with no other option, and ``runner._render_cell``
-writes the folder of the prefill cell with tp 1 and dp 2 on one node, through
+plans a FAKE model with expert layers on up to two GPUs with Dynamo's producer and no other option, and
+``runner._render_cell`` writes the folder of the prefill cell with tp 1 and dp 2 on one node, through
 ``runner._cell_generator_overrides``: no template version, the limits and the flags of the collector as engine
 arguments, a KV-cache dtype and expert parallelism. No GPU, no cluster and no model file are involved, and no
 model configuration is looked up by name.
@@ -45,7 +45,7 @@ from collector.fpm_forward.planner import build_collection_plan
 from aisim.generator import api as generator_api
 from aisim_core.sdk import hf_model_files, perf_database
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 AISIM_ROOT = Path(__file__).resolve().parents[3]
 STORED_CELL = AISIM_ROOT / "tests/unit/collector/fixtures/vllm_collection_cell.yaml"
@@ -260,7 +260,7 @@ def _keys(document) -> set[str]:
     return set()
 
 
-def test_a_default_vllm_collection_cell_renders_as_stored(tmp_path, monkeypatch):
+def test_a_collection_cell_of_dynamos_vllm_worker_renders_as_stored(tmp_path, monkeypatch):
     stored = _stored()
     plan = _plan(tmp_path)
     cell = _cell(plan)
@@ -331,7 +331,7 @@ def test_a_default_vllm_collection_cell_renders_as_stored(tmp_path, monkeypatch)
 
 
 def test_the_memory_share_option_adds_one_flag_to_the_stored_command(tmp_path):
-    """The memory share is an option of a collection that the default cell does not carry.
+    """The memory share is an option of a collection that the stored cell does not carry.
 
     With it the engine command is the stored one with one flag more, and every other line of ``run.sh`` is the
     stored one. The option is part of the plan hash and not of the cell id.

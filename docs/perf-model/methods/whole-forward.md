@@ -30,6 +30,7 @@ online correction (or when correction is disabled). Enabled correction can
 change the public estimate. This does not establish support for visual inputs
 or KDA speculative verification.
 
+K3.1 is collected by Dynamo's vLLM worker alone (`--fpm-vllm-producer dynamo`).
 FP8 collection requires `--fpm-attention-backend=flashmla` or `trtllm_mla`.
 For the K3.1 vLLM runtime these request `FLASHMLA_SPARSE` and
 `FLASHINFER_MLA_SPARSE`, respectively, with FP8 indexer keys. The model-facing
@@ -302,6 +303,68 @@ listed above. Decode and cached-prefill rows must carry
 `kv_seed_regime: real_kv`. This policy records the complete model step,
 including sampling. It cannot supply speculative-round timing. Keep these
 observations separate from Dynamo scheduler wall-time measurements.
+
+AISim's vLLM self-benchmark publishes its GPU-timed rows under a third schema-7
+policy, `vllm_selfbench_ar_model_step_cuda_v1`. Its `latency_ms` is one
+CUDA-event interval of one engine step, from the start of the worker's
+`execute_model` to the return of `sample_tokens`, as vLLM 0.35.0 and later
+report it in their iteration records. A prefill row is its one step. A decode
+row is the last steady step (`single_sample`, count 1) or the upper median of
+several steady steps, three by default (`actual_upper_median`, count at least
+2). The steady steps of one point are adjacent steps of the same requests, each
+with one more KV token per request than the step before. An
+`actual_upper_median` row of this policy carries the workload coordinates of the
+first of them and the upper median of their times, so its time can be that of
+the second or the third step.
+
+The sidecar and row contract is the one of `vllm_native_ar_model_step_cuda_v1`,
+except for those coordinates of an upper median:
+backend `vllm`, schema 7, `timing_scope: model_step_cuda` on the sidecar and on
+every row, the sample fields listed above, the full text AR execution identity,
+and no speculative-round timing. Neither policy prices the verify step of a
+draft scheme (an FPM target with an operation-level draft); readiness and the
+query reject it. Beside that, the two policies differ in KV provenance only.
+The self-benchmark times single steps on state that it seeds itself, not a
+continuous serving window, so this policy admits every `kv_seed_regime` that a
+`dynamo_native_single_sample_v1` row of a full text cell may carry:
+
+| `kv_seed_regime` | Decode state |
+|---|---|
+| `real_kv` | Reached through real forward passes |
+| `skip:<reason>` | A warm-up that the protocol leaves out on purpose, such as the fabricated KV of a dense model (`skip:dense_model_content_insensitive`) |
+| `fake_fallback` | Fabricated where the real warm-up was not reached, or because the run was asked for fabricated contexts |
+| `legacy`, null or no column | No recorded warm-up |
+
+The loader handles these rows as it handles single-sample rows. A
+`fake_fallback` decode row is replaced in memory by a linear extrapolation from
+the two `real_kv` rows below it at the same batch size, when they exist, and
+`method: direct` leaves it out. Every other row is stored as recorded. The
+policy is latency-only: schema 8, another backend, a config-bound cell
+(DeepSeek V4.1, GLM-5.3-Flash) and a speculative-round row are rejected. Rows
+that the self-benchmark times with the host clock stay under
+`dynamo_native_single_sample_v1`; one pair holds one policy, and renaming the
+clock of existing rows is not a valid conversion.
+
+The two clocks of the self-benchmark time different intervals of the same step:
+
+| Clock | Rows | Interval |
+|---|---|---|
+| Host clock | `dynamo_native_single_sample_v1` | `time.monotonic` in vLLM's EngineCore process. A prefill step runs from the return of `schedule()` to the arrival of its output. The steady step of a decode point is the interval between the arrival of the previous output and the arrival of its own. |
+| CUDA events | `vllm_selfbench_ar_model_step_cuda_v1` | The time between two CUDA events that vLLM records on the stream of the worker that returns the output: one on entry to `execute_model`, one after `sample_tokens` returns. It is the distance between the two events as the GPU reaches them on that stream, not a host interval between two calls. |
+
+The host clock therefore holds the hand-over of the step to the workers and of
+its output back to the engine. The CUDA-event time holds the forward pass and
+sampling with the gaps in which the host submits the step, and no scheduling,
+hand-over, waiting or detokenization. In the
+[GPU runs of two small models](../../../benchmarks/evidence/fpm_vllmbench_selfbench_api_20270101/README.md#the-two-clocks)
+the two were close for prefill and for decode with async scheduling, and the GPU
+time of a decode step was clearly the shorter one with the synchronous scheduling
+of a memory observation.
+
+A decode interval of the host clock is the time between two outputs. It is the
+steady step, because every vLLM cell runs its model workers in processes of
+their own (`--distributed-executor-backend mp`, for either producer): the engine
+only waits for the output of the step.
 
 ### Consuming a measured round
 
@@ -652,8 +715,9 @@ Detailed per-query support and weights are described in the [Python API](../api/
 
 ## Measured power (schema 8)
 
-Schema 8 adds measured GPU power to vLLM and SGLang self-benchmark tables
-and to the pinned TRT-LLM 1.3.0rc29 observer tables. It is the only whole-forward table
+Schema 8 adds measured GPU power to self-benchmark tables of Dynamo's vLLM worker
+and of SGLang, and to the pinned TRT-LLM 1.3.0rc29 observer tables. AISim's own
+vLLM launcher measures no power. It is the only whole-forward table
 that supplies operation energy. Where V1 publishes that power, and where it
 does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
 

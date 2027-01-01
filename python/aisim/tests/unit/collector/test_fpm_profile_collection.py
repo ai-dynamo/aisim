@@ -16,7 +16,7 @@ from collector.fpm_forward import capabilities, cli, memory_admission, planner, 
 from collector.fpm_forward.config import FPMCollectionOptions, reject_fpm_arguments_without_fpm
 from collector.fpm_forward.model_capability import load_model_config
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 def _profile():

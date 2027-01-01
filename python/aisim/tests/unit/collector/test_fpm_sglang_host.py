@@ -255,7 +255,14 @@ def test_readiness_and_holdout_validation_are_given_the_backend_and_expert_flag_
 
     monkeypatch.setattr(native_artifact, "validate_native_collection", validate)
     cell = SimpleNamespace(cell_id="cell-1", to_dict=lambda: {"cell_id": "cell-1"})
-    plan = SimpleNamespace(backend=backend, sha256="0" * 64, cells=[cell], capability=SimpleNamespace(is_moe=True))
+    plan = SimpleNamespace(
+        backend=backend,
+        backend_version=None,
+        sha256="0" * 64,
+        cells=[cell],
+        capability=SimpleNamespace(is_moe=True),
+        options=SimpleNamespace(),
+    )
 
     _cell_report(plan, cell, tmp_path, {"attempt_id": "attempt-1"})
     with pytest.raises(_ValidatorWasCalled):
@@ -525,13 +532,27 @@ def test_the_vllm_engine_settings_of_a_plan_are_refused_by_name(tmp_path, option
         ({"backend": "sglang", "fpm_measure_power": None}, False),
         ({"backend": "sglang", "fpm_measure_power": False}, False),
         ({"backend": "sglang", "fpm_measure_power": True}, True),
-        ({"backend": "vllm"}, True),
-        ({"backend": "vllm", "fpm_measure_power": False}, False),
+        # A new vLLM plan is one of AISim's launcher, which has no power window.
+        ({"backend": "vllm"}, False),
+        ({"backend": "vllm", "fpm_vllm_producer": "aisim"}, False),
+        ({"backend": "vllm", "fpm_vllm_producer": "dynamo"}, True),
+        ({"backend": "vllm", "fpm_vllm_producer": "dynamo", "fpm_measure_power": False}, False),
+        # Options that are built without a backend are no vLLM plan and keep the default they had.
         ({}, True),
     ],
-    ids=["sglang", "sglang-unset", "sglang-off", "sglang-on", "vllm", "vllm-off", "no-backend"],
+    ids=[
+        "sglang",
+        "sglang-unset",
+        "sglang-off",
+        "sglang-on",
+        "vllm",
+        "vllm-aisim",
+        "vllm-dynamo",
+        "vllm-dynamo-off",
+        "no-backend",
+    ],
 )
-def test_the_power_option_is_off_by_default_for_sglang_alone(arguments, measured):
+def test_the_power_option_is_on_by_default_for_dynamos_vllm_worker_alone(arguments, measured):
     values = {"fpm_max_gpus": 2, "fpm_prefill_cudagraph_policy": "runtime", **arguments}
 
     assert FPMCollectionOptions.from_args(argparse.Namespace(**values)).measure_power is measured
