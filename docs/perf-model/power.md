@@ -425,19 +425,27 @@ These report no numeric FPM watts in V1. Latency is unaffected.
 | A multimodal model with `fpm_interpolation.text_only` | Watts withheld whenever the model has encoder operations, including runs without images and the decode worker of a disaggregated run. |
 | EPD with FPM language-model workers (`language_only`) | Watts withheld, because the deployment would mix op-level encoder energy with FPM energy. |
 | Schema-6 and 7 tables, including every table published before schema 8 | `power_w: null`. |
-| GLM-5.3-Flash native-median, SGLang native-FPM metrics client and native-CUDA (`model_step_cuda`) tables | Latency-only. |
+| GLM-5.3-Flash native-median, SGLang native-FPM metrics client and native-CUDA (`model_step_cuda`) tables, among them the GPU-timed tables of AISim's vLLM launcher (`vllm_selfbench_ar_model_step_cuda_v1`) | Latency-only. |
 | DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed adapter cells | Collected without a power window. |
 | Decode points of hybrid, sliding-window and Mamba KV-warmup shadow layouts | Power unavailable per point. |
 
 ### Collection requirement
 
-The FPM collector measures power by default for vLLM plans
-(`--backend vllm`). A power-measuring plan needs a
-Dynamo image whose self-benchmark accepts `--benchmark-power-window-s`, and
+For vLLM, only Dynamo's vLLM worker measures power. Select it with
+`--fpm-vllm-producer dynamo`, or with `onboard init --vllm-producer dynamo`
+(`collection.vllm_producer: dynamo`) in guided onboarding. Power is then on by
+default. Such a plan needs a Dynamo vLLM runtime image whose worker has
+`--benchmark-mode` and accepts `--benchmark-power-window-s`, and
 fails before model loading on an older image. Opt out with
 `--no-fpm-measure-power`, or `collection.measure_power: false` in guided
 onboarding; see the
 [onboarding guide](fpm-self-service/implementation.md#how-the-collection-grid-is-determined).
+
+The default vLLM producer, AISim's own launcher, measures no power, and its rows
+carry no `power_w`. `--fpm-measure-power` is refused with it, and so is
+`collection.measure_power: true` in a request that names
+`collection.vllm_producer: aisim`. See
+[vLLM producers](fpm-self-service/implementation.md#vllm-producers).
 
 SGLang power collection is off by default. Use `--fpm-measure-power`
 with the SGLang 0.5.23 eager TP2 pilot points described in the
@@ -446,7 +454,8 @@ with the SGLang 0.5.23 eager TP2 pilot points described in the
 An archived latency-only campaign has power disabled, including when its
 saved plan predates the `measure_power` field. Guided readiness rejects it
 against a request with `collection.measure_power: true` (also the default
-when omitted). Set the request field explicitly to `false` to reuse that
+when omitted, unless the request names `collection.vllm_producer: aisim`).
+Set the request field explicitly to `false` to reuse that
 campaign. Guided readiness supports this reuse only for schema-v11 plans;
 it rejects other schema versions before checking `collection.measure_power`.
 To retain power collection, re-plan and collect in a new campaign

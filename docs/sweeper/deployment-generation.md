@@ -447,11 +447,13 @@ model. The resolved default names match their guides and need no guard.
 ## FPM resource workload
 
 Without a launch description, the FPM target supports exactly one aggregated
-vLLM worker replica, which may span nodes. With one, it supports the single
-aggregated worker of the backend that declares its launch, on one node (see
-the last paragraph before "FPM generator input"). It emits only
-`k8s_deploy.yaml`, `fpm_env.sh` and `run.sh`. A single
-node uses a Pod; multiple nodes use LeaderWorkerSet by default or Grove when
+replica of Dynamo's vLLM worker, which may span nodes. That is the cell of the
+collector's `--fpm-vllm-producer dynamo`, not of its default
+[vLLM producer](../perf-model/fpm-self-service/implementation.md#vllm-producers).
+With one, it supports the single aggregated worker of the backend that declares
+its launch, on one node (see the last paragraph before "FPM generator input").
+It emits only `k8s_deploy.yaml`, `fpm_env.sh` and `run.sh`. A single node uses a
+Pod; multiple nodes use LeaderWorkerSet by default or Grove when
 `K8sConfig.fpm_orchestrator: grove` is selected. Runtime collection phase
 (`--benchmark-mode agg|prefill|decode`) does not change this topology.
 
