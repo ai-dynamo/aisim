@@ -61,8 +61,9 @@ BACKEND = "vllm"
 
 # The oldest release the scheduler has branches for, as ``vllmbench_timing.parse_version`` reads a version.
 MIN_SUPPORTED_RELEASE = (0, 33, 0)
-# The releases the benchmark was run and compared on. Every other one from the floor on runs with a warning.
-TESTED_RELEASES: tuple[str, ...] = ()
+# The releases that the benchmark was run on with a GPU, prefill and decode. Every other one from the floor on runs
+# with a warning.
+TESTED_RELEASES: tuple[str, ...] = ("0.33.0", "0.34.0", "0.35.0", "0.36.0")
 
 # The clock words of a request and those of ``vllmbench_timing``, which the plan option and the scheduler use.
 CLOCK_WORDS = {

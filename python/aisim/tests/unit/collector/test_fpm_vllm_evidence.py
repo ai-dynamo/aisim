@@ -47,10 +47,6 @@ PLAN_SHA256 = "a" * 64
 ATTEMPT = "attempt-0001"
 DENSE_SKIP = "dense_model_content_insensitive"
 POINT_KEYS = ("point_type", "benchmark_id", "batch_size", "total_prefill_tokens", "total_kv_read_tokens")
-UNTESTED = (
-    "vLLM 0.35.0 is not a release AISim's vLLM self-benchmark was tested with (none is recorded yet); the rows carry "
-    "that release"
-)
 # What no vLLM cell records.
 NEVER_OBSERVED = [
     "capture_versus_replay",
@@ -1346,7 +1342,7 @@ def test_the_execution_evidence_is_the_observation_of_the_workers(kind, tmp_path
     evidence = _executed(cell)
 
     assert (evidence["status"], evidence["missing_evidence"], evidence["failures"]) == ("qualified", [], [])
-    assert (evidence["source"], evidence["warnings"]) == ("worker_observations", [UNTESTED])
+    assert (evidence["source"], evidence["warnings"]) == ("worker_observations", [])
     # The reports compare the workers of two launches. An identity beside them would say that there are none.
     assert "identity" not in evidence
     ranks = len(cell.launch.facts)
