@@ -1619,6 +1619,11 @@ def _cell_generator_overrides(
             # Use the prefill collection requirement for both phases when
             # deriving one serving memory profile. Existing declared profiles
             # retain their established phase-specific scheduling policies.
+            # Deviation note: vLLM serves with async scheduling by default, so the decode rows of such a
+            # collection read long, on every system and for either vLLM producer. Medians of AISim's launcher on an
+            # RTX 6000 Ada: about 0.6 ms a step on the GPU clock, and 1.1 to 1.3 ms on the host clock, the only clock
+            # of Dynamo's worker (benchmarks/evidence/fpm_vllmbench_memory_observation_20261228).
+            # To retire it, finalization has to accept an async decode cell (runtime_memory.py, _validate_config).
             model_args.append("--no-async-scheduling")
         model_args.extend(
             [

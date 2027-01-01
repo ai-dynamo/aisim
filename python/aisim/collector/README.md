@@ -571,12 +571,13 @@ give the setting by its option or entry. The other nine are only reported:
 `DYN_FORWARDPASS_METRIC_PORT`, `DYN_BENCH_PREFILL_REAL_SEED` and
 `DYN_BENCH_KV_WARMUP`.
 
-**Refused when the plan is made**, each with a message that says what to do:
+**Refused when the plan is made**, each with a message that gives the reason:
 power; an instrumentation bundle; eager execution and disabled graphs; decoder
 replay; a pinned MoE or attention backend; EPLB and wide EP; a release below
 0.33.0; a cell with more GPUs than one node holds; speculative decoding. A points
-file is refused when a phase of the plan has no point in it, or when two decode
-points of it are measured at one coordinate. An entry of `K8sConfig.extra_env`
+file is refused when a phase of the plan has no point in it, when a prefill point
+asks for a split of its own (`partition`, or `rows` that are not the balanced
+split), or when two decode points of it are measured at one coordinate. An entry of `K8sConfig.extra_env`
 that changes how vLLM computes a step (`VLLM_BATCH_INVARIANT`) refuses the cell
 when it is rendered.
 

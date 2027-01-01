@@ -1394,9 +1394,16 @@ vLLM image, with no Dynamo image, no etcd and no `--vllm-producer` flag.
 on Slurm, so the rows hold the GPU time of the step. The stages are those of
 [Example B](#example-b-collect-a-minimax-m27-tp4-profile); this example gives
 the inputs and says what differs. Its values belong to this campaign and are
-not defaults for another model. The commands of G1 and G2 were tried without a
-GPU. What this page expects from G3 on follows from the code; no GPU run of this
-version stands behind it yet.
+not defaults for another model.
+
+The inputs of G1 were run from `onboard init` to the `aisim predict` of G5 on
+1 January 2027, as the campaign `g8-guided-declared` of the
+[evidence record](../../../benchmarks/evidence/fpm_vllmbench_selfbench_api_20270101/README.md).
+`validate-collection` (G4) and `aisim recommend` (G5) were not part of that run.
+That run used the Kubernetes executor with a stand-in for `kubectl` and an
+installed vLLM 0.35.0 in place of the image, on an RTX 6000 Ada under the system
+name `l40s`. The Slurm commands below were only previewed, without a GPU, and no
+stock image was started.
 
 For a collection without the guided steps, one command of the collector is
 enough; see
@@ -1516,7 +1523,9 @@ block under its `raw/` folder; the
 the exit codes.
 
 **Expected from the formal run:** both cells publish, into the pair under
-`systems/data/l40s/vllm/0.35.0/`.
+`systems/data/l40s/vllm/0.35.0/`. The recorded run published 271 prefill and 83
+decode rows; each cell took about a minute and a half, the start of the engine
+included.
 
 ### G4. Inspect the published pair
 
@@ -1564,6 +1573,15 @@ env HF_HUB_OFFLINE=1 HF_HUB_CACHE=/models/hub VLLM_CACHE_ROOT=/vllm-cache \
 
 Do not `export` them: `/models/hub` is the path in the container, and a later
 command of this shell would look for the model there.
+
+Do not expect every gate to pass. The recorded campaign `g7-guided-pending` has
+the model and the engine limits of this example, but observes its memory. Its
+`interpolation` gate failed for prefill, and its `repeatability` gate passed only
+with opened limits. The
+[record](../../../benchmarks/evidence/fpm_vllmbench_selfbench_api_20270101/README.md#cells-through-the-host-path-g2-to-g5-g7-g8)
+has the numbers and says where the errors lie. A table with a failed gate can be
+used, but it is
+[not qualified accuracy evidence](implementation.md#validate-collection-and-serving-accuracy).
 
 ### G5. Run Replay
 

@@ -1,0 +1,584 @@
+{
+  "runtime_files_sha256": {
+    "before": {
+      "vllmbench_artifact.py": "581051468fe22b64e764d47863a908c7289817b4d2a961bf1e29a013a2e95b5b",
+      "vllmbench_fpm.py": "70d95129a3d361c36e3449507a2241c09021d349cf0c468181496efdb9e5f950",
+      "vllmbench_kv_groups.py": "44d273557c4c055c42c26e0f6646582a43e33a488a547e52d51b9dcde6a737f1",
+      "vllmbench_launcher.py": "49809ead30a8bb348b409975b0690795fae55dc7151eea31e02c567c078682ee",
+      "vllmbench_points.py": "3073596d8cf7146341d54c499c6c98c17b8e9202b1ad4dd6747c81fd7b8eda13",
+      "vllmbench_preflight.py": "05fe8ec021130c681cfadae0b91604f36af82603b0fca853d111ab87e103f30b",
+      "vllmbench_scheduler.py": "c7abb960ad4afed73f9857f8343c2a9b978d9487c2080598fba171017d51fd5c",
+      "vllmbench_sync.py": "a80474836ef49e906628d13c0a0cc8c054e6a2f54a4321e6f5eab899787b92bb",
+      "vllmbench_timing.py": "f530c30f03eb7d6f2203ff8edb197ca3f98a3cca71417b5865c234ee5e95db0a",
+      "vllmbench_types.py": "7ca737cc8b00f886486c2bb0751dc34b0514ddfde5d265fd9ceb79b7d656de0a",
+      "vllmbench_worker.py": "3831885699939ec76f2f4f81c46eed01693b82fd223a119db296c34438da8e65"
+    },
+    "after": {
+      "vllmbench_artifact.py": "581051468fe22b64e764d47863a908c7289817b4d2a961bf1e29a013a2e95b5b",
+      "vllmbench_fpm.py": "70d95129a3d361c36e3449507a2241c09021d349cf0c468181496efdb9e5f950",
+      "vllmbench_kv_groups.py": "44d273557c4c055c42c26e0f6646582a43e33a488a547e52d51b9dcde6a737f1",
+      "vllmbench_launcher.py": "b3860b1bef99076b07b5480e9dd62aec9ad6c3c92f4db011a964e36f9e96a643",
+      "vllmbench_points.py": "bc1073de78de8e9be2208983d716807e6bcbf5e30cffc4d1563a44d819e80c0a",
+      "vllmbench_preflight.py": "05fe8ec021130c681cfadae0b91604f36af82603b0fca853d111ab87e103f30b",
+      "vllmbench_scheduler.py": "d8c5dac8d520f51f6ae1bf0e69f6af5b9e5ed7905712ce45bfedb7dd0f02774d",
+      "vllmbench_sync.py": "a80474836ef49e906628d13c0a0cc8c054e6a2f54a4321e6f5eab899787b92bb",
+      "vllmbench_timing.py": "f530c30f03eb7d6f2203ff8edb197ca3f98a3cca71417b5865c234ee5e95db0a",
+      "vllmbench_types.py": "7ca737cc8b00f886486c2bb0751dc34b0514ddfde5d265fd9ceb79b7d656de0a",
+      "vllmbench_worker.py": "3831885699939ec76f2f4f81c46eed01693b82fd223a119db296c34438da8e65"
+    }
+  },
+  "runs": [
+    {
+      "run": "old-decode-1",
+      "runtime_files": "before",
+      "mode": "decode",
+      "status": "complete",
+      "gpu_timing": "complete",
+      "points": 83,
+      "torch_compile_seconds": 18.61,
+      "num_gpu_blocks": 2272,
+      "log_seconds": 69,
+      "engine": {
+        "vllm_version": "0.35.0",
+        "tensor_parallel_size": 1,
+        "max_num_batched_tokens": 256,
+        "max_num_seqs": 16,
+        "async_scheduling": true,
+        "enable_chunked_prefill": true,
+        "long_prefill_token_threshold": 0,
+        "enable_prefix_caching": true,
+        "block_size": 64,
+        "dtype": "bfloat16",
+        "cache_dtype": "bfloat16",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32
+        ],
+        "synthetic_prompts": "salted_random",
+        "warmup_iterations": 5,
+        "executor_backend": "mp"
+      },
+      "rank_file_sha256": "04cca13a439e797b7503c110bd237871535604e5b714ab16cab1e287de8a8f13"
+    },
+    {
+      "run": "old-decode-2",
+      "runtime_files": "before",
+      "mode": "decode",
+      "status": "complete",
+      "gpu_timing": "complete",
+      "points": 83,
+      "torch_compile_seconds": 19.27,
+      "num_gpu_blocks": 2272,
+      "log_seconds": 69,
+      "engine": {
+        "vllm_version": "0.35.0",
+        "tensor_parallel_size": 1,
+        "max_num_batched_tokens": 256,
+        "max_num_seqs": 16,
+        "async_scheduling": true,
+        "enable_chunked_prefill": true,
+        "long_prefill_token_threshold": 0,
+        "enable_prefix_caching": true,
+        "block_size": 64,
+        "dtype": "bfloat16",
+        "cache_dtype": "bfloat16",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32
+        ],
+        "synthetic_prompts": "salted_random",
+        "warmup_iterations": 5,
+        "executor_backend": "mp"
+      },
+      "rank_file_sha256": "72267e312994aec3847c3ce85ed4f0d79a2bef4a1c37c5103d7c264ff968a65f"
+    },
+    {
+      "run": "old-prefill",
+      "runtime_files": "before",
+      "mode": "prefill",
+      "status": "complete",
+      "gpu_timing": "complete",
+      "points": 271,
+      "torch_compile_seconds": 17.94,
+      "num_gpu_blocks": 2272,
+      "log_seconds": 78,
+      "engine": {
+        "vllm_version": "0.35.0",
+        "tensor_parallel_size": 1,
+        "max_num_batched_tokens": 256,
+        "max_num_seqs": 16,
+        "async_scheduling": true,
+        "enable_chunked_prefill": true,
+        "long_prefill_token_threshold": 0,
+        "enable_prefix_caching": true,
+        "block_size": 64,
+        "dtype": "bfloat16",
+        "cache_dtype": "bfloat16",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32
+        ],
+        "synthetic_prompts": "salted_random",
+        "warmup_iterations": 5,
+        "executor_backend": "mp"
+      },
+      "rank_file_sha256": "329527bf13989820bf553aaba7e824d38d4350c7b9373a44463dbae3f145a7d0"
+    },
+    {
+      "run": "new-decode-1",
+      "runtime_files": "after",
+      "mode": "decode",
+      "status": "complete",
+      "gpu_timing": "complete",
+      "points": 83,
+      "torch_compile_seconds": 18.09,
+      "num_gpu_blocks": 2272,
+      "log_seconds": 67,
+      "engine": {
+        "vllm_version": "0.35.0",
+        "tensor_parallel_size": 1,
+        "max_num_batched_tokens": 256,
+        "max_num_seqs": 16,
+        "async_scheduling": true,
+        "enable_chunked_prefill": true,
+        "long_prefill_token_threshold": 0,
+        "enable_prefix_caching": true,
+        "block_size": 64,
+        "dtype": "bfloat16",
+        "cache_dtype": "bfloat16",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32
+        ],
+        "synthetic_prompts": "salted_random",
+        "warmup_iterations": 5,
+        "executor_backend": "mp"
+      },
+      "rank_file_sha256": "ce3538a61e5f3843a9baed509fb86ea3e97f104278f53809b7b9ddb26fadea02"
+    },
+    {
+      "run": "new-decode-2",
+      "runtime_files": "after",
+      "mode": "decode",
+      "status": "complete",
+      "gpu_timing": "complete",
+      "points": 83,
+      "torch_compile_seconds": 0.46,
+      "num_gpu_blocks": 2344,
+      "log_seconds": 41,
+      "engine": {
+        "vllm_version": "0.35.0",
+        "tensor_parallel_size": 1,
+        "max_num_batched_tokens": 256,
+        "max_num_seqs": 16,
+        "async_scheduling": true,
+        "enable_chunked_prefill": true,
+        "long_prefill_token_threshold": 0,
+        "enable_prefix_caching": true,
+        "block_size": 64,
+        "dtype": "bfloat16",
+        "cache_dtype": "bfloat16",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32
+        ],
+        "synthetic_prompts": "salted_random",
+        "warmup_iterations": 5,
+        "executor_backend": "mp"
+      },
+      "rank_file_sha256": "eb73798becf890d805d21ccef384e297e9f6485930e2d9b7a0b0b41fa1b24524"
+    },
+    {
+      "run": "new-prefill",
+      "runtime_files": "after",
+      "mode": "prefill",
+      "status": "complete",
+      "gpu_timing": "complete",
+      "points": 271,
+      "torch_compile_seconds": 0.47,
+      "num_gpu_blocks": 2344,
+      "log_seconds": 52,
+      "engine": {
+        "vllm_version": "0.35.0",
+        "tensor_parallel_size": 1,
+        "max_num_batched_tokens": 256,
+        "max_num_seqs": 16,
+        "async_scheduling": true,
+        "enable_chunked_prefill": true,
+        "long_prefill_token_threshold": 0,
+        "enable_prefix_caching": true,
+        "block_size": 64,
+        "dtype": "bfloat16",
+        "cache_dtype": "bfloat16",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32
+        ],
+        "synthetic_prompts": "salted_random",
+        "warmup_iterations": 5,
+        "executor_backend": "mp"
+      },
+      "rank_file_sha256": "eef81c64d463c7ed399107b031ed75cd26cb3ede14470eec68edd2101126b17f"
+    },
+    {
+      "run": "new-decode-3",
+      "runtime_files": "after",
+      "mode": "decode",
+      "status": "complete",
+      "gpu_timing": "complete",
+      "points": 83,
+      "torch_compile_seconds": 0.4,
+      "num_gpu_blocks": 2344,
+      "log_seconds": 41,
+      "engine": {
+        "vllm_version": "0.35.0",
+        "tensor_parallel_size": 1,
+        "max_num_batched_tokens": 256,
+        "max_num_seqs": 16,
+        "async_scheduling": true,
+        "enable_chunked_prefill": true,
+        "long_prefill_token_threshold": 0,
+        "enable_prefix_caching": true,
+        "block_size": 64,
+        "dtype": "bfloat16",
+        "cache_dtype": "bfloat16",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32
+        ],
+        "synthetic_prompts": "salted_random",
+        "warmup_iterations": 5,
+        "executor_backend": "mp"
+      },
+      "rank_file_sha256": "5d6d44896a3b08b60435dbf68cbadba394a6fbee1131d12636228d4c88d900da"
+    }
+  ],
+  "decode_gpu_time": [
+    {
+      "run": "new-decode-2",
+      "against": "new-decode-1",
+      "common_points": 83,
+      "points": [
+        83,
+        83
+      ],
+      "gpu_time_ratio": {
+        "p10": 0.999,
+        "p50": 1.0,
+        "p90": 1.002
+      }
+    },
+    {
+      "run": "new-decode-3",
+      "against": "new-decode-1",
+      "common_points": 83,
+      "points": [
+        83,
+        83
+      ],
+      "gpu_time_ratio": {
+        "p10": 1.0,
+        "p50": 1.001,
+        "p90": 1.002
+      }
+    },
+    {
+      "run": "old-decode-2",
+      "against": "old-decode-1",
+      "common_points": 83,
+      "points": [
+        83,
+        83
+      ],
+      "gpu_time_ratio": {
+        "p10": 1.0,
+        "p50": 1.001,
+        "p90": 1.002
+      }
+    },
+    {
+      "run": "new-decode-1",
+      "against": "old-decode-1",
+      "common_points": 83,
+      "points": [
+        83,
+        83
+      ],
+      "gpu_time_ratio": {
+        "p10": 0.999,
+        "p50": 1.001,
+        "p90": 1.002
+      }
+    }
+  ],
+  "prefill_gpu_time": [
+    {
+      "run": "new-prefill",
+      "against": "old-prefill",
+      "common_points": 271,
+      "points": [
+        271,
+        271
+      ],
+      "gpu_time_ratio": {
+        "p10": 0.853,
+        "p50": 0.995,
+        "p90": 1.389
+      }
+    }
+  ],
+  "collector_revision": "fd8e9f8f34d2d0bfd6d621f3f488e810e8b756d5",
+  "guided_flow": [
+    {
+      "launch": "smoke",
+      "phase": "prefill",
+      "status": "complete",
+      "points": 4,
+      "torch_compile_seconds": 16.22,
+      "loaded_compiled_model": false,
+      "num_gpu_blocks": 2880,
+      "engine": {
+        "vllm_version": "0.35.0",
+        "tensor_parallel_size": 1,
+        "max_num_batched_tokens": 256,
+        "max_num_seqs": 16,
+        "async_scheduling": false,
+        "enable_chunked_prefill": true,
+        "long_prefill_token_threshold": 0,
+        "enable_prefix_caching": true,
+        "block_size": 64,
+        "dtype": "bfloat16",
+        "cache_dtype": "bfloat16",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32
+        ],
+        "synthetic_prompts": "salted_random",
+        "warmup_iterations": 5,
+        "executor_backend": "mp"
+      },
+      "rank_file_sha256": "daa655880f774d03f6fb2934a2d95ef6bba3dd14d680ba631ec3261b4f7bcd25"
+    },
+    {
+      "launch": "smoke",
+      "phase": "decode",
+      "status": "complete",
+      "points": 4,
+      "torch_compile_seconds": 0.94,
+      "loaded_compiled_model": true,
+      "num_gpu_blocks": 2912,
+      "engine": {
+        "vllm_version": "0.35.0",
+        "tensor_parallel_size": 1,
+        "max_num_batched_tokens": 256,
+        "max_num_seqs": 16,
+        "async_scheduling": false,
+        "enable_chunked_prefill": true,
+        "long_prefill_token_threshold": 0,
+        "enable_prefix_caching": false,
+        "block_size": 64,
+        "dtype": "bfloat16",
+        "cache_dtype": "bfloat16",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32
+        ],
+        "synthetic_prompts": "salted_random",
+        "warmup_iterations": 5,
+        "executor_backend": "mp"
+      },
+      "rank_file_sha256": "eea19db7d57d8ab7253399d0214bc8f1167c72cced85ac952bd8913c6ea57163"
+    },
+    {
+      "launch": "formal",
+      "phase": "prefill",
+      "status": "complete",
+      "points": 271,
+      "torch_compile_seconds": 1.01,
+      "loaded_compiled_model": true,
+      "num_gpu_blocks": 2912,
+      "engine": {
+        "vllm_version": "0.35.0",
+        "tensor_parallel_size": 1,
+        "max_num_batched_tokens": 256,
+        "max_num_seqs": 16,
+        "async_scheduling": false,
+        "enable_chunked_prefill": true,
+        "long_prefill_token_threshold": 0,
+        "enable_prefix_caching": true,
+        "block_size": 64,
+        "dtype": "bfloat16",
+        "cache_dtype": "bfloat16",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32
+        ],
+        "synthetic_prompts": "salted_random",
+        "warmup_iterations": 5,
+        "executor_backend": "mp"
+      },
+      "rank_file_sha256": "75583fd7597225307f0e375c6efd975f89289f4dd9c4da0cf33047cf663635f6"
+    },
+    {
+      "launch": "formal",
+      "phase": "decode",
+      "status": "complete",
+      "points": 83,
+      "torch_compile_seconds": 1.01,
+      "loaded_compiled_model": true,
+      "num_gpu_blocks": 2912,
+      "engine": {
+        "vllm_version": "0.35.0",
+        "tensor_parallel_size": 1,
+        "max_num_batched_tokens": 256,
+        "max_num_seqs": 16,
+        "async_scheduling": false,
+        "enable_chunked_prefill": true,
+        "long_prefill_token_threshold": 0,
+        "enable_prefix_caching": false,
+        "block_size": 64,
+        "dtype": "bfloat16",
+        "cache_dtype": "bfloat16",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32
+        ],
+        "synthetic_prompts": "salted_random",
+        "warmup_iterations": 5,
+        "executor_backend": "mp"
+      },
+      "rank_file_sha256": "0c993921e2a4a2c9f8e28afb38ef25e9460c01412cabbd5975e05e9040c7c9a4"
+    },
+    {
+      "launch": "repeat",
+      "phase": "prefill",
+      "status": "complete",
+      "points": 271,
+      "torch_compile_seconds": 0.97,
+      "loaded_compiled_model": true,
+      "num_gpu_blocks": 2912,
+      "engine": {
+        "vllm_version": "0.35.0",
+        "tensor_parallel_size": 1,
+        "max_num_batched_tokens": 256,
+        "max_num_seqs": 16,
+        "async_scheduling": false,
+        "enable_chunked_prefill": true,
+        "long_prefill_token_threshold": 0,
+        "enable_prefix_caching": true,
+        "block_size": 64,
+        "dtype": "bfloat16",
+        "cache_dtype": "bfloat16",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32
+        ],
+        "synthetic_prompts": "salted_random",
+        "warmup_iterations": 5,
+        "executor_backend": "mp"
+      },
+      "rank_file_sha256": "69649d49f143c6e9bebd876806e476bbba8c2ced4388bbf1ee90ac5eab72855a"
+    }
+  ],
+  "compiled_models_in_the_cache": 1,
+  "repeat_points": {
+    "[\"prefill\", \"comparable\"]": 271
+  },
+  "formal_cell_seconds": {
+    "prefill": 64.367,
+    "decode": 59.892
+  },
+  "validate_collection": {
+    "status": "failed",
+    "gates": {
+      "execution": "passed",
+      "interpolation": "failed",
+      "point_validity": "passed",
+      "repeatability": "failed"
+    }
+  },
+  "repeat_against_source": {
+    "points": 271,
+    "abs(repeat / source - 1)": {
+      "p10": 0.006,
+      "p50": 0.032,
+      "p90": 0.107
+    },
+    "threshold": 0.05,
+    "points_above_threshold": 101,
+    "launches_run": 1,
+    "launches_planned": 10
+  }
+}

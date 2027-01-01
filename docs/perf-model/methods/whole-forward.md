@@ -355,7 +355,11 @@ The two clocks of the self-benchmark time different intervals of the same step:
 The host clock therefore holds the hand-over of the step to the workers and of
 its output back to the engine. The CUDA-event time holds the forward pass and
 sampling with the gaps in which the host submits the step, and no scheduling,
-hand-over, waiting or detokenization.
+hand-over, waiting or detokenization. In the
+[GPU runs of two small models](../../../benchmarks/evidence/fpm_vllmbench_selfbench_api_20270101/README.md#the-two-clocks)
+the two were close for prefill and for decode with async scheduling, and the GPU
+time of a decode step was clearly the shorter one with the synchronous scheduling
+of a memory observation.
 
 A decode interval of the host clock is the time between two outputs. It is the
 steady step, because every vLLM cell runs its model workers in processes of
